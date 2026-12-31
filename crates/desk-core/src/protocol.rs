@@ -31,6 +31,7 @@ pub struct MonitorRect {
 pub enum QualityPreset {
     #[default]
     Auto,
+    Ultra,
     High,
     Balanced,
     LowBandwidth,
@@ -39,24 +40,26 @@ pub enum QualityPreset {
 impl QualityPreset {
     pub fn jpeg_quality(self) -> u8 {
         match self {
-            Self::High => 90,
+            Self::Ultra => 94,
+            Self::High => 86,
             Self::Auto => 80,
-            Self::Balanced => 76,
-            Self::LowBandwidth => 55,
+            Self::Balanced => 74,
+            Self::LowBandwidth => 50,
         }
     }
 
     pub fn scale_factor(self) -> f32 {
         match self {
-            Self::High | Self::Auto | Self::Balanced => 1.0,
+            Self::Ultra | Self::High | Self::Auto | Self::Balanced => 1.0,
             Self::LowBandwidth => 0.75,
         }
     }
 
     pub fn target_fps(self) -> u64 {
         match self {
+            Self::Ultra => 30,
             Self::High => 30,
-            Self::Auto => 25,
+            Self::Auto => 30,
             Self::Balanced => 24,
             Self::LowBandwidth => 18,
         }
@@ -122,6 +125,8 @@ pub enum ControlMessage {
         caller_alias: Option<String>,
         caller_hostname: String,
         auth: AuthPayload,
+        #[serde(default)]
+        supports_cursor: bool,
     },
     HelloResponse {
         accepted: bool,
@@ -150,6 +155,9 @@ pub enum ControlMessage {
     },
     FrameAck {
         seq: u64,
+    },
+    CursorShape {
+        shape: String,
     },
     Disconnect {
         reason: String,
@@ -216,6 +224,7 @@ mod tests {
             caller_alias: Some("murat@myldesk".into()),
             caller_hostname: "EV-PC".into(),
             auth: AuthPayload::Interactive,
+            supports_cursor: true,
         };
         let json = serde_json::to_string(&msg).unwrap();
         let back: ControlMessage = serde_json::from_str(&json).unwrap();

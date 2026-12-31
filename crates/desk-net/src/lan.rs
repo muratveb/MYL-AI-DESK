@@ -22,6 +22,14 @@ pub struct LanPeer {
     pub hostname: String,
     #[serde(default)]
     pub last_seen_ms: u64,
+    #[serde(default)]
+    pub quic_port: Option<u16>,
+    #[serde(default)]
+    pub direct_addrs: Vec<String>,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub source_ip: Option<String>,
 }
 
 #[derive(Clone)]
@@ -31,6 +39,7 @@ pub struct LanDiscovery {
     encoded_beacon: Arc<RwLock<Vec<u8>>>,
     change_tx: watch::Sender<u64>,
     change_rx: watch::Receiver<u64>,
+    burst_notify: Arc<tokio::sync::Notify>,
     local_endpoint_id: String,
 }
 
@@ -71,6 +80,7 @@ impl LanDiscovery {
             encoded_beacon: Arc::new(RwLock::new(encoded)),
             change_tx,
             change_rx,
+            burst_notify: Arc::new(tokio::sync::Notify::new()),
             local_endpoint_id: local_eid,
         }
     }
@@ -85,6 +95,33 @@ impl LanDiscovery {
             if let Ok(mut enc) = self.encoded_beacon.write() {
                 *enc = encode_beacon(&b);
             }
+        }
+        self.burst_notify.notify_one();
+    }
+
+    pub fn update_network_addrs(
+        &self,
+        quic_port: Option<u16>,
+        direct_addrs: Vec<String>,
+        relay_url: Option<String>,
+    ) {
+        let mut changed = false;
+        if let Ok(mut b) = self.self_beacon.write() {
+            if b.quic_port != quic_port
+                || b.direct_addrs != direct_addrs
+                || b.relay_url != relay_url
+            {
+                b.quic_port = quic_port;
+                b.direct_addrs = direct_addrs;
+                b.relay_url = relay_url;
+                if let Ok(mut enc) = self.encoded_beacon.write() {
+                    *enc = encode_beacon(&b);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.burst_notify.notify_one();
         }
     }
 
@@ -148,7 +185,7 @@ impl LanDiscovery {
             loop {
                 tokio::select! {
                     recv = listen_sock.recv_from(&mut buf) => {
-                        let Ok((len, _addr)) = recv else {
+                        let Ok((len, src_addr)) = recv else {
                             tokio::time::sleep(Duration::from_millis(500)).await;
                             continue;
                         };
@@ -161,6 +198,16 @@ impl LanDiscovery {
                         if peer.endpoint_id == self_eid || peer.endpoint_id.len() != 64 {
                             continue;
                         }
+                        let src_ip = src_addr.ip();
+                        if !src_ip.is_unspecified() && !src_ip.is_loopback() {
+                            peer.source_ip = Some(src_ip.to_string());
+                            if let Some(port) = peer.quic_port {
+                                let inferred = SocketAddr::new(src_ip, port).to_string();
+                                if !peer.direct_addrs.iter().any(|a| a == &inferred) {
+                                    peer.direct_addrs.insert(0, inferred);
+                                }
+                            }
+                        }
                         peer.last_seen_ms = now_ms();
                         let changed = if let Ok(mut map) = peers.write() {
                             match map.get_mut(&peer.endpoint_id) {
@@ -171,6 +218,10 @@ impl LanDiscovery {
                                     existing.alias = peer.alias;
                                     existing.hostname = peer.hostname;
                                     existing.device_id = peer.device_id;
+                                    existing.quic_port = peer.quic_port;
+                                    existing.direct_addrs = peer.direct_addrs;
+                                    existing.relay_url = peer.relay_url;
+                                    existing.source_ip = peer.source_ip;
                                     existing.last_seen_ms = peer.last_seen_ms;
                                     meta_changed
                                 }
@@ -208,6 +259,7 @@ impl LanDiscovery {
         // Broadcaster task: 2 fast bursts on startup, then calm 8s interval using pre-encoded buffer.
         let send_sock = Arc::clone(&sock);
         let encoded_beacon = Arc::clone(&self.encoded_beacon);
+        let burst_notify = Arc::clone(&self.burst_notify);
         tokio::spawn(async move {
             let bcast: SocketAddr = SocketAddrV4::new(Ipv4Addr::BROADCAST, LAN_PORT).into();
             let loopback: SocketAddr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, LAN_PORT).into();
@@ -222,8 +274,33 @@ impl LanDiscovery {
                 } else {
                     Duration::from_secs(IDLE_BROADCAST_SECS)
                 };
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = burst_notify.notified() => {}
+                }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_peer_backward_compat_deserialization() {
+        let old_json = r#"{
+            "device_id": "1234567890123456",
+            "alias": "mac@myldesk",
+            "endpoint_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "hostname": "MacBook-Pro"
+        }"#;
+        let peer: LanPeer = serde_json::from_str(old_json).expect("deserialize old LanPeer");
+        assert_eq!(peer.device_id, "1234567890123456");
+        assert_eq!(peer.alias.as_deref(), Some("mac@myldesk"));
+        assert!(peer.quic_port.is_none());
+        assert!(peer.direct_addrs.is_empty());
+        assert!(peer.relay_url.is_none());
+        assert!(peer.source_ip.is_none());
     }
 }

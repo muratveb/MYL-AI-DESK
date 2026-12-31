@@ -16,6 +16,7 @@ import type {
   RemoteTab,
   SavedDevice,
   SessionClosedEvent,
+  SessionCursorEvent,
   SessionStatsEvent,
   UpdateInfo,
   UpdateProgress,
@@ -246,6 +247,19 @@ export default function App() {
       );
     }).then((u) => unsubs.push(u));
 
+    void listen<SessionCursorEvent>("session-cursor", (ev) => {
+      const tabId = sessionToTabRef.current.get(ev.payload.session_id);
+      if (!tabId) return;
+      const nextCursor = ev.payload.cursor || "default";
+      setTabs((prev) => {
+        const idx = prev.findIndex((tab) => tab.tabId === tabId);
+        if (idx === -1 || prev[idx].cursor === nextCursor) return prev;
+        const copy = [...prev];
+        copy[idx] = { ...copy[idx], cursor: nextCursor };
+        return copy;
+      });
+    }).then((u) => unsubs.push(u));
+
     void listen<SessionClosedEvent>("session-closed", (ev) => {
       const tabId = sessionToTabRef.current.get(ev.payload.session_id);
       if (!tabId) return;
@@ -380,7 +394,7 @@ export default function App() {
               canvas.height = fullH;
               canvas.dispatchEvent(new Event("myl-resize"));
             }
-            const ctx = canvas.getContext("2d");
+            const ctx = canvas.getContext("2d", { alpha: false });
             if (ctx) {
               ctx.imageSmoothingEnabled = true;
               ctx.imageSmoothingQuality = "high";
@@ -406,7 +420,7 @@ export default function App() {
           q.length = 0;
           q.push(buf);
         } else {
-          if (q.length >= 24) {
+          if (q.length >= 48) {
             q.shift();
           }
           q.push(buf);
@@ -431,6 +445,9 @@ export default function App() {
             .catch(() => {});
         }
         sessionToTabRef.current.set(started.session_id, tabId);
+        if (newTab.quality !== "auto") {
+          void api.setSessionQuality(started.session_id, newTab.quality);
+        }
         setTabs((prev) =>
           prev.map((t) =>
             t.tabId === tabId

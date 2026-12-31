@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::str::FromStr;
 
 use desk_core::{
@@ -8,7 +9,40 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use thiserror::Error;
 
 use crate::directory::DirectoryService;
-use crate::lan::LanDiscovery;
+use crate::lan::{LanDiscovery, LanPeer};
+
+#[derive(Debug, Clone)]
+pub struct ResolvedTarget {
+    pub endpoint_id: String,
+    pub device_id: Option<String>,
+    pub relay_url: Option<String>,
+    pub direct_addrs: Vec<SocketAddr>,
+    pub transport: TransportKind,
+}
+
+fn parse_lan_addrs(peer: &LanPeer) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for raw in &peer.direct_addrs {
+        if let Ok(sa) = raw.parse::<SocketAddr>()
+            && !sa.ip().is_loopback()
+            && !sa.ip().is_unspecified()
+            && !out.contains(&sa)
+        {
+            out.push(sa);
+        }
+    }
+    if let (Some(ip_str), Some(port)) = (&peer.source_ip, peer.quic_port)
+        && let Ok(ip) = ip_str.parse::<std::net::IpAddr>()
+        && !ip.is_loopback()
+        && !ip.is_unspecified()
+    {
+        let sa = SocketAddr::new(ip, port);
+        if !out.contains(&sa) {
+            out.insert(0, sa);
+        }
+    }
+    out
+}
 
 const MAX_CONTROL_MSG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -294,67 +328,107 @@ impl DeskEndpoint {
             .map(|u| u.to_string())
     }
 
+    pub fn local_direct_addrs(&self) -> (Option<u16>, Vec<String>) {
+        let mut first_port = None;
+        let mut addrs = Vec::new();
+        for sa in self.endpoint.addr().ip_addrs() {
+            if first_port.is_none() {
+                first_port = Some(sa.port());
+            }
+            if !sa.ip().is_loopback() && !sa.ip().is_unspecified() {
+                let s = sa.to_string();
+                if !addrs.contains(&s) {
+                    addrs.push(s);
+                }
+            }
+        }
+        (first_port, addrs)
+    }
+
     /// Resolves a `ConnectTarget` using LAN cache first, then global Pkarr HTTPS Relays / DHT.
-    /// Returns `(endpoint_id_hex, device_id, relay_url, transport)`.
     pub async fn resolve_target(
         target: &ConnectTarget,
         lan: &LanDiscovery,
         dir: Option<&DirectoryService>,
-    ) -> Result<(String, Option<String>, Option<String>, TransportKind), NetError> {
+    ) -> Result<ResolvedTarget, NetError> {
         match target {
-            ConnectTarget::EndpointId(eid) => Ok((eid.clone(), None, None, TransportKind::P2p)),
+            ConnectTarget::EndpointId(eid) => Ok(ResolvedTarget {
+                endpoint_id: eid.clone(),
+                device_id: None,
+                relay_url: None,
+                direct_addrs: Vec::new(),
+                transport: TransportKind::P2p,
+            }),
             ConnectTarget::EndpointWithRelay {
                 endpoint_id,
                 relay_url,
-            } => Ok((
-                endpoint_id.clone(),
-                None,
-                Some(relay_url.clone()),
-                TransportKind::P2p,
-            )),
+            } => Ok(ResolvedTarget {
+                endpoint_id: endpoint_id.clone(),
+                device_id: None,
+                relay_url: Some(relay_url.clone()),
+                direct_addrs: Vec::new(),
+                transport: TransportKind::P2p,
+            }),
             ConnectTarget::DirectAddr(addr) => Err(NetError::Connect(format!(
                 "Doğrudan IP:Port ({addr}) yerine 16 haneli ID veya @myldesk adresi kullanın."
             ))),
             ConnectTarget::DeviceId(id) => {
                 if let Some(peer) = lan.resolve_by_id(id.as_str()) {
-                    return Ok((peer.endpoint_id, Some(peer.device_id), None, TransportKind::Lan));
+                    let direct_addrs = parse_lan_addrs(&peer);
+                    return Ok(ResolvedTarget {
+                        endpoint_id: peer.endpoint_id,
+                        device_id: Some(peer.device_id),
+                        relay_url: peer.relay_url,
+                        direct_addrs,
+                        transport: TransportKind::Lan,
+                    });
                 }
                 if let Some(dir) = dir
                     && let Some(peer) = dir.resolve("id", id.as_str()).await
                 {
-                    return Ok((
-                        peer.endpoint_id,
-                        Some(peer.device_id),
-                        peer.relay_url,
-                        TransportKind::P2p,
-                    ));
+                    return Ok(ResolvedTarget {
+                        endpoint_id: peer.endpoint_id,
+                        device_id: Some(peer.device_id),
+                        relay_url: peer.relay_url,
+                        direct_addrs: Vec::new(),
+                        transport: TransportKind::P2p,
+                    });
                 }
                 Err(NetError::NotFound(id.formatted()))
             }
             ConnectTarget::Alias(alias) => {
                 if let Some(peer) = lan.resolve_by_alias(alias.as_str()) {
-                    return Ok((peer.endpoint_id, Some(peer.device_id), None, TransportKind::Lan));
+                    let direct_addrs = parse_lan_addrs(&peer);
+                    return Ok(ResolvedTarget {
+                        endpoint_id: peer.endpoint_id,
+                        device_id: Some(peer.device_id),
+                        relay_url: peer.relay_url,
+                        direct_addrs,
+                        transport: TransportKind::Lan,
+                    });
                 }
                 if let Some(dir) = dir
                     && let Some(peer) = dir.resolve("alias", alias.as_str()).await
                 {
-                    return Ok((
-                        peer.endpoint_id,
-                        Some(peer.device_id),
-                        peer.relay_url,
-                        TransportKind::P2p,
-                    ));
+                    return Ok(ResolvedTarget {
+                        endpoint_id: peer.endpoint_id,
+                        device_id: Some(peer.device_id),
+                        relay_url: peer.relay_url,
+                        direct_addrs: Vec::new(),
+                        transport: TransportKind::P2p,
+                    });
                 }
                 Err(NetError::NotFound(alias.to_string()))
             }
         }
     }
 
-    /// Connects to a remote peer by 64-char hex `EndpointId` (optionally hinted with its `RelayUrl`).
-    pub async fn connect_hex_with_relay(
+    /// Connects to a remote peer by 64-char hex `EndpointId` with optional relay URL and direct LAN socket hints.
+    pub async fn connect_hex_with_hints(
         &self,
         endpoint_id_hex: &str,
         relay_url: Option<&str>,
+        direct_addrs: &[SocketAddr],
     ) -> Result<Connection, NetError> {
         let bytes: [u8; 32] = hex::decode(endpoint_id_hex)
             .map_err(|e| NetError::Protocol(format!("Geçersiz EndpointId hex: {e}")))?
@@ -363,16 +437,35 @@ impl DeskEndpoint {
         let eid = EndpointId::from_bytes(&bytes)
             .map_err(|e| NetError::Protocol(format!("Geçersiz EndpointId: {e}")))?;
 
-        let conn = if let Some(r_str) = relay_url
+        let mut addr = EndpointAddr::new(eid);
+        let mut has_hint = false;
+        for sa in direct_addrs {
+            addr = addr.with_ip_addr(*sa);
+            has_hint = true;
+        }
+        if let Some(r_str) = relay_url
             && let Ok(r_url) = RelayUrl::from_str(r_str)
         {
-            let addr = EndpointAddr::new(eid).with_relay_url(r_url);
+            addr = addr.with_relay_url(r_url);
+            has_hint = true;
+        }
+
+        let conn = if has_hint {
             self.endpoint.connect(addr, ALPN).await
         } else {
             self.endpoint.connect(eid, ALPN).await
         }
         .map_err(|e| NetError::Connect(e.to_string()))?;
         Ok(conn)
+    }
+
+    /// Connects to a remote peer by 64-char hex `EndpointId` (optionally hinted with its `RelayUrl`).
+    pub async fn connect_hex_with_relay(
+        &self,
+        endpoint_id_hex: &str,
+        relay_url: Option<&str>,
+    ) -> Result<Connection, NetError> {
+        self.connect_hex_with_hints(endpoint_id_hex, relay_url, &[]).await
     }
 
     /// Connects to a remote peer by 64-char hex `EndpointId` over end-to-end encrypted QUIC.

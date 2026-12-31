@@ -857,6 +857,7 @@ export const SettingsModal: React.FC<{
               className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-slate-100"
             >
               <option value="auto">Otomatik</option>
+              <option value="ultra">En Yüksek (Orijinal)</option>
               <option value="high">Yüksek</option>
               <option value="balanced">Dengeli</option>
               <option value="low_bandwidth">Düşük Bant</option>

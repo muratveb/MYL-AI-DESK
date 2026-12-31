@@ -54,6 +54,7 @@ async fn quic_loopback_handshake_and_frame() {
             caller_alias: Some("caller@myldesk".into()),
             caller_hostname: "CLIENT-PC".into(),
             auth: AuthPayload::Interactive,
+            supports_cursor: true,
         },
     )
     .await

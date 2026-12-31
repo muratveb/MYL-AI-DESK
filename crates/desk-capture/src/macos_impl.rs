@@ -268,7 +268,7 @@ impl ScreenCapturer for MacosCapturer {
         let opts = CaptureOptions {
             jpeg_quality: quality.jpeg_quality(),
             max_width: max_width_override,
-            sharp_chroma_444: matches!(quality, QualityPreset::High),
+            sharp_chroma_444: matches!(quality, QualityPreset::Ultra | QualityPreset::High),
             allow_dirty_rect: false,
         };
         self.capture_frame_with_options(monitor_index, opts, last_hash)
@@ -296,8 +296,8 @@ impl ScreenCapturer for MacosCapturer {
         let src_h = img.height() as usize;
         let raw_rgba = img.into_raw();
 
-        // Cap Retina 2x physical dimensions (e.g. 3024x1964) cleanly at max_width (default 1920).
-        let cap_w = opts.max_width.unwrap_or(1920);
+        // Cap Retina 2x physical dimensions (e.g. 3024x1964) cleanly at 2560px for crisp Ultra/High or 1920px default.
+        let cap_w = opts.max_width.unwrap_or(if opts.sharp_chroma_444 { 2560 } else { 1920 });
         let (enc_w, enc_h) = if src_w > cap_w {
             let scale = cap_w as f32 / src_w as f32;
             let mut nw = ((src_w as f32 * scale).round() as usize).max(16);
@@ -380,6 +380,82 @@ impl ScreenCapturer for MacosCapturer {
             hash,
             dirty_rect,
         }))
+    }
+
+    fn capture_tiles_with_options(
+        &mut self,
+        monitor_index: usize,
+        opts: CaptureOptions,
+        last_hash: Option<[u8; 32]>,
+        max_chunk_bytes: usize,
+    ) -> Result<Vec<CapturedFrame>, CaptureError> {
+        let Some(frame) = self.capture_frame_with_options(monitor_index, opts, last_hash)? else {
+            return Ok(Vec::new());
+        };
+        if max_chunk_bytes == 0 || frame.jpeg_bytes.len() <= max_chunk_bytes {
+            return Ok(vec![frame]);
+        }
+
+        let (base_x, base_y, reg_w, reg_h) = match frame.dirty_rect {
+            Some(r) => (r.x as usize, r.y as usize, r.width as usize, r.height as usize),
+            None => (0usize, 0usize, frame.width as usize, frame.height as usize),
+        };
+        if reg_w == 0 || reg_h == 0 || self.rgb_buf.len() < reg_w * reg_h * 3 {
+            return Ok(vec![frame]);
+        }
+
+        let strips = ((frame.jpeg_bytes.len().saturating_mul(13) / 10 + max_chunk_bytes - 1)
+            / max_chunk_bytes)
+            .clamp(2, 8);
+        let raw_strip_h = (reg_h + strips - 1) / strips;
+        let strip_h = ((raw_strip_h + 7) & !7).max(8);
+        let row_bytes = reg_w * 3;
+        let sampling = if opts.sharp_chroma_444 {
+            SamplingFactor::F_1_1
+        } else {
+            SamplingFactor::F_2_2
+        };
+
+        let mut tiles = Vec::with_capacity(strips);
+        let mut sy = 0usize;
+        while sy < reg_h {
+            let sh = strip_h.min(reg_h - sy);
+            let start = sy * row_bytes;
+            let end = (sy + sh) * row_bytes;
+            let slice = &self.rgb_buf[start..end];
+
+            let mut jpeg_bytes = Vec::with_capacity(max_chunk_bytes.min(96 * 1024));
+            let mut encoder = Encoder::new(&mut jpeg_bytes, opts.jpeg_quality);
+            encoder.set_sampling_factor(sampling);
+            encoder
+                .encode(slice, reg_w as u16, sh as u16, ColorType::Rgb)
+                .map_err(|e| CaptureError::Encode(e.to_string()))?;
+
+            if jpeg_bytes.len() > max_chunk_bytes {
+                jpeg_bytes.clear();
+                let fallback_q = opts.jpeg_quality.saturating_sub(12).max(50);
+                let mut encoder = Encoder::new(&mut jpeg_bytes, fallback_q);
+                encoder.set_sampling_factor(sampling);
+                encoder
+                    .encode(slice, reg_w as u16, sh as u16, ColorType::Rgb)
+                    .map_err(|e| CaptureError::Encode(e.to_string()))?;
+            }
+
+            tiles.push(CapturedFrame {
+                width: frame.width,
+                height: frame.height,
+                jpeg_bytes,
+                hash: frame.hash,
+                dirty_rect: Some(DirtyRect {
+                    x: base_x as u16,
+                    y: (base_y + sy) as u16,
+                    width: reg_w as u16,
+                    height: sh as u16,
+                }),
+            });
+            sy += sh;
+        }
+        Ok(tiles)
     }
 }
 

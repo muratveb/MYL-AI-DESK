@@ -1,6 +1,6 @@
 export type ThemeMode = "dark" | "light";
 export type LookMode = "classic" | "neon" | "cabin";
-export type QualityPreset = "auto" | "high" | "balanced" | "low_bandwidth";
+export type QualityPreset = "auto" | "ultra" | "high" | "balanced" | "low_bandwidth";
 export type TransportKind = "p2p" | "relay" | "lan";
 
 export interface IdentityView {
@@ -239,6 +239,11 @@ export interface SessionClosedEvent {
   reason: string;
 }
 
+export interface SessionCursorEvent {
+  session_id: string;
+  cursor: string;
+}
+
 export interface IncomingRequestPayload {
   request_id: string;
   caller_id: string;
@@ -289,4 +294,5 @@ export interface RemoteTab {
   fps: number;
   transport: TransportKind;
   hostId?: string;
+  cursor?: string;
 }

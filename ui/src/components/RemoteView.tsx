@@ -81,7 +81,8 @@ export const RemoteView: React.FC<Props> = ({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const now = performance.now();
-    if (now - lastMoveRef.current < 20) return;
+    const minDelta = e.buttons !== 0 ? 16 : 32;
+    if (now - lastMoveRef.current < minDelta) return;
     lastMoveRef.current = now;
     const pos = toNormalized(e);
     if (pos) sendInput({ kind: "mouse_move", x: pos.x, y: pos.y });
@@ -230,6 +231,7 @@ export const RemoteView: React.FC<Props> = ({
             title={t.quality}
           >
             <option value="auto">{t.qAuto}</option>
+            <option value="ultra">{t.qUltra}</option>
             <option value="high">{t.qHigh}</option>
             <option value="balanced">{t.qBalanced}</option>
             <option value="low_bandwidth">{t.qLow}</option>
@@ -290,7 +292,8 @@ export const RemoteView: React.FC<Props> = ({
           onKeyUp={handleKeyUp}
           onBlur={handleBlur}
           onContextMenu={(e) => e.preventDefault()}
-          className={`outline-none cursor-default touch-none select-none shrink-0 ${
+          style={{ cursor: tab.cursor || "default" }}
+          className={`outline-none touch-none select-none shrink-0 ${
             tab.status === "connected" ? "block" : "hidden"
           }`}
         />

@@ -89,6 +89,27 @@ pub trait ScreenCapturer: Send {
         let _ = opts;
         self.capture_frame_if_changed(monitor_index, QualityPreset::Balanced, last_hash, opts.max_width)
     }
+
+    /// Captures and encodes a frame, automatically splitting oversized frames horizontally
+    /// into dirty-rect tiles so each chunk fits cleanly under `max_chunk_bytes`.
+    fn capture_tiles_with_options(
+        &mut self,
+        monitor_index: usize,
+        opts: CaptureOptions,
+        last_hash: Option<[u8; 32]>,
+        max_chunk_bytes: usize,
+    ) -> Result<Vec<CapturedFrame>, CaptureError> {
+        let _ = max_chunk_bytes;
+        Ok(self
+            .capture_frame_with_options(monitor_index, opts, last_hash)?
+            .into_iter()
+            .collect())
+    }
+
+    /// Returns the current host cursor shape as a CSS `cursor` keyword, if supported.
+    fn cursor_css_shape(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 pub fn create_capturer() -> Box<dyn ScreenCapturer> {

@@ -43,6 +43,12 @@ pub struct SessionClosedEvent {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionCursorEvent {
+    pub session_id: String,
+    pub cursor: String,
+}
+
 pub struct ClientSession {
     pub control_tx: mpsc::Sender<ControlMessage>,
     pub abort_handle: tokio::task::AbortHandle,
@@ -97,61 +103,76 @@ pub async fn connect_to_peer(
     let registry_url = state.current_settings().registry_url;
 
     // Resolution order: 1) LAN cache (<10ms) -> 2) Registry DB -> 3) Pkarr HTTPS relays / DHT
-    let (endpoint_id_hex, resolved_device_id, relay_url, mut transport) =
-        match DeskEndpoint::resolve_target(&target, &lan, None).await {
-            Ok(found) => found,
-            Err(_) => {
-                if let Some(reg_peer) =
-                    crate::registry::resolve_target(&registry_url, &target_input).await
-                {
-                    if reg_peer.banned {
-                        return Err(ConnectErrorPayload {
-                            code: "banned".into(),
-                            message: "Bu cihaz yönetici tarafından engellenmiş.".into(),
+    let resolved = match DeskEndpoint::resolve_target(&target, &lan, None).await {
+        Ok(found) => found,
+        Err(_) => {
+            if let Some(reg_peer) =
+                crate::registry::resolve_target(&registry_url, &target_input).await
+            {
+                if reg_peer.banned {
+                    return Err(ConnectErrorPayload {
+                        code: "banned".into(),
+                        message: "Bu cihaz yönetici tarafından engellenmiş.".into(),
+                        old_fingerprint: None,
+                        new_fingerprint: None,
+                        new_endpoint_id: None,
+                    });
+                }
+                desk_net::ResolvedTarget {
+                    endpoint_id: reg_peer.endpoint_id,
+                    device_id: Some(reg_peer.device_id),
+                    relay_url: reg_peer.relay_url,
+                    direct_addrs: Vec::new(),
+                    transport: TransportKind::P2p,
+                }
+            } else {
+                DeskEndpoint::resolve_target(&target, &lan, dir.as_ref())
+                    .await
+                    .map_err(|e| {
+                        let local_hint = state
+                            .network_status
+                            .read()
+                            .ok()
+                            .and_then(|st| {
+                                if !st.online {
+                                    Some(
+                                        " (Bu bilgisayarda relay bağlantısı yok — 'Ağ Tanılama'ya bakın)"
+                                            .to_string(),
+                                    )
+                                } else {
+                                    st.last_error
+                                        .as_ref()
+                                        .filter(|_| !st.dht_published)
+                                        .map(|err| format!(" (Yerel ağ uyarısı: {err})"))
+                                }
+                            })
+                            .unwrap_or_default();
+                        ConnectErrorPayload {
+                            code: "not_found".into(),
+                            message: format!("{e}{local_hint}"),
                             old_fingerprint: None,
                             new_fingerprint: None,
                             new_endpoint_id: None,
-                        });
-                    }
-                    (
-                        reg_peer.endpoint_id,
-                        Some(reg_peer.device_id),
-                        reg_peer.relay_url,
-                        TransportKind::P2p,
-                    )
-                } else {
-                    DeskEndpoint::resolve_target(&target, &lan, dir.as_ref())
-                        .await
-                        .map_err(|e| {
-                            let local_hint = state
-                                .network_status
-                                .read()
-                                .ok()
-                                .and_then(|st| {
-                                    if !st.online {
-                                        Some(
-                                            " (Bu bilgisayarda relay bağlantısı yok — 'Ağ Tanılama'ya bakın)"
-                                                .to_string(),
-                                        )
-                                    } else {
-                                        st.last_error
-                                            .as_ref()
-                                            .filter(|_| !st.dht_published)
-                                            .map(|err| format!(" (Yerel ağ uyarısı: {err})"))
-                                    }
-                                })
-                                .unwrap_or_default();
-                            ConnectErrorPayload {
-                                code: "not_found".into(),
-                                message: format!("{e}{local_hint}"),
-                                old_fingerprint: None,
-                                new_fingerprint: None,
-                                new_endpoint_id: None,
-                            }
-                        })?
-                }
+                        }
+                    })?
             }
-        };
+        }
+    };
+    let endpoint_id_hex = resolved.endpoint_id;
+    let resolved_device_id = resolved.device_id;
+    let mut relay_url = resolved.relay_url;
+    let direct_addrs = resolved.direct_addrs;
+    let mut transport = resolved.transport;
+
+    // Enrich older LAN beacons (<= v0.2.9) that didn't advertise direct_addrs or relay_url.
+    if transport == TransportKind::Lan
+        && relay_url.is_none()
+        && direct_addrs.is_empty()
+        && !registry_url.trim().is_empty()
+        && let Some(reg_peer) = crate::registry::resolve_target(&registry_url, &target_input).await
+    {
+        relay_url = reg_peer.relay_url;
+    }
 
     let new_fp = hex::decode(&endpoint_id_hex)
         .map(|b| safety_fingerprint_from_pubkey(&b))
@@ -214,14 +235,13 @@ pub async fn connect_to_peer(
         target,
         ConnectTarget::EndpointId(_) | ConnectTarget::EndpointWithRelay { .. }
     );
-    let can_try_tunnel = !registry_url.trim().is_empty()
-        && !is_direct_ticket
-        && transport != TransportKind::Lan;
+    let can_try_tunnel = !registry_url.trim().is_empty() && !is_direct_ticket;
     let both_have_iroh_relay = ep.active_relay_url().is_some() && relay_url.is_some();
+    let has_lan_direct_hint = transport == TransportKind::Lan && !direct_addrs.is_empty();
 
-    // AnyDesk-style fallback: if either side is behind a strict hospital/gov firewall (no iroh relay),
-    // skip the slow P2P timeout and connect immediately over standard TCP 443 HTTPS tunnel!
-    if can_try_tunnel && !both_have_iroh_relay {
+    // AnyDesk-style fallback: if either side is behind a strict hospital/gov firewall (no iroh relay)
+    // and we don't have a direct LAN socket hint, skip the slow P2P timeout and connect over WSS-443/HTTPS-443!
+    if can_try_tunnel && !both_have_iroh_relay && !has_lan_direct_hint {
         let reason = if ep.active_relay_url().is_none() {
             "bu PC'de iroh relay yok".to_string()
         } else {
@@ -239,9 +259,14 @@ pub async fn connect_to_peer(
         .await;
     }
 
+    let connect_timeout = if transport == TransportKind::Lan {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_secs(8)
+    };
     let conn = match tokio::time::timeout(
-        Duration::from_secs(8),
-        ep.connect_hex_with_relay(&endpoint_id_hex, relay_url.as_deref()),
+        connect_timeout,
+        ep.connect_hex_with_hints(&endpoint_id_hex, relay_url.as_deref(), &direct_addrs),
     )
     .await
     {
@@ -295,9 +320,8 @@ pub async fn connect_to_peer(
     // Detect whether iroh actually punched a direct UDP IP path vs being stuck on n0's
     // heavily rate-limited (~45 KB/s) public relay. Give hole-punching up to 1.5s to promote;
     // if still relay-only behind a corporate/hospital firewall, automatically switch to our
-    // unthrottled low-latency HTTPS-443 server tunnel (independent control + video streams!).
-    let mut has_direct_ip = transport == TransportKind::Lan
-        || conn.paths().iter().any(|p| p.is_ip());
+    // unthrottled low-latency WSS-443/HTTPS-443 server tunnel!
+    let mut has_direct_ip = conn.paths().iter().any(|p| p.is_ip());
     if !has_direct_ip && can_try_tunnel {
         for _ in 0..10 {
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -369,6 +393,7 @@ pub async fn connect_to_peer(
             caller_alias,
             caller_hostname,
             auth,
+            supports_cursor: true,
         },
     )
     .await
@@ -596,13 +621,24 @@ pub async fn connect_to_peer(
             }
         });
 
-        // Task 2: control reader (Pong + Disconnect)
+        // Task 2: control reader (Pong + CursorShape + Disconnect)
+        let app_cursor = app_task.clone();
+        let sid_cursor = sid_task.clone();
         let mut recv_task = tokio::spawn(async move {
             loop {
                 match read_control_message(&mut ctrl_recv).await {
                     Ok(ControlMessage::Pong { ts_ms }) => {
                         let rtt = now_ms().saturating_sub(ts_ms);
                         *rtt_writer.lock().await = rtt;
+                    }
+                    Ok(ControlMessage::CursorShape { shape }) => {
+                        let _ = app_cursor.emit(
+                            "session-cursor",
+                            SessionCursorEvent {
+                                session_id: sid_cursor.clone(),
+                                cursor: shape,
+                            },
+                        );
                     }
                     Ok(ControlMessage::Disconnect { reason }) => {
                         return reason;

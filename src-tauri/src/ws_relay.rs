@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -18,7 +18,9 @@ use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
-use crate::client::{ClientSession, SessionClosedEvent, SessionStarted, SessionStatsEvent};
+use crate::client::{
+    ClientSession, SessionClosedEvent, SessionCursorEvent, SessionStarted, SessionStatsEvent,
+};
 use crate::state::{AppState, now_ms};
 
 /// Public anon-key WebSocket endpoint for the project's Supabase Realtime broker (eu-central-1, TCP/WSS 443).
@@ -141,7 +143,7 @@ async fn connect_and_join(topic: &str) -> Result<(WsSink, WsRecv), String> {
     }
     let (ws, _resp) = tokio::time::timeout(
         Duration::from_secs(4),
-        tokio_tungstenite::connect_async(SUPABASE_RT_URL),
+        tokio_tungstenite::connect_async_with_config(SUPABASE_RT_URL, None, true),
     )
     .await
     .map_err(|_| "WSS bağlantı zaman aşımı".to_string())?
@@ -197,6 +199,7 @@ pub async fn try_run_ws_host_session(
     tunnel_id: String,
     capturer: Box<dyn ScreenCapturer>,
     initial_bounds: MonitorRect,
+    initial_quality: QualityPreset,
     permissions: SessionPermissions,
     stop_rx: watch::Receiver<bool>,
 ) -> Result<(bool, Option<Box<dyn ScreenCapturer>>), String> {
@@ -272,11 +275,12 @@ pub async fn try_run_ws_host_session(
 
     let ctrl_sink = Arc::new(Mutex::new(ctrl_sink));
     let active_monitor = Arc::new(RwLock::new(0usize));
-    let active_quality = Arc::new(RwLock::new(QualityPreset::Auto));
+    let active_quality = Arc::new(RwLock::new(initial_quality));
     let active_bounds = Arc::new(RwLock::new(initial_bounds));
     let quality_notify = Arc::new(tokio::sync::Notify::new());
     let input_wake = Arc::new(tokio::sync::Notify::new());
     let ack_notify = Arc::new(tokio::sync::Notify::new());
+    let mouse_down = Arc::new(AtomicBool::new(false));
 
     let sent_seq = Arc::new(AtomicU64::new(0));
     let acked_seq = Arc::new(AtomicU64::new(0));
@@ -286,9 +290,9 @@ pub async fn try_run_ws_host_session(
     let good_streak = Arc::new(AtomicU32::new(0));
 
     let (frame_tx, mut frame_rx) =
-        watch::channel::<Option<Arc<desk_capture::CapturedFrame>>>(None);
+        watch::channel::<Option<Arc<Vec<desk_capture::CapturedFrame>>>>(None);
 
-    // Task 1: Capture (native 1080p + exact dirty-rect delta encoding, up to 30 FPS!)
+    // Task 1: Capture (native 1080p + 4:4:4 crisp refine + exact dirty-rect & automatic strip tiling!)
     let mut cap_stop = stop_rx.clone();
     let cap_mon = Arc::clone(&active_monitor);
     let cap_qual = Arc::clone(&active_quality);
@@ -301,6 +305,8 @@ pub async fn try_run_ws_host_session(
     let cap_last_sent_ms = Arc::clone(&last_sent_at_ms);
     let cap_last_input_ms = Arc::clone(&last_input_at_ms);
     let cap_adapt = Arc::clone(&adapt_level);
+    let cap_ctrl_sink = Arc::clone(&ctrl_sink);
+    let cap_c_topic = c_topic.clone();
 
     let capture_task = tokio::spawn(async move {
         let mut cap = capturer;
@@ -309,76 +315,102 @@ pub async fn try_run_ws_host_session(
         let mut refined_sent = false;
         let mut last_sent_was_native = false;
         let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
+        let mut last_cursor: Option<&'static str> = None;
 
         const WSS_LEVELS: [(Option<usize>, u8); 5] = [
-            (None, 64),       // Native 1080p + dirty-rect, crisp (~35-65 KB full, 4-20 KB dirty)
-            (None, 52),       // Native 1080p + dirty-rect, lighter
+            (None, 72),       // Native 1080p + dirty-rect, crisp
+            (None, 62),       // Native 1080p + dirty-rect, fast
+            (None, 54),       // Native 1080p + dirty-rect, compact
             (Some(1600), 50), // Compact motion
             (Some(1440), 46), // Heavy motion
-            (Some(1280), 42), // Extreme full-screen motion (never 800px!)
         ];
 
         loop {
             if *cap_stop.borrow() {
                 break;
             }
-            // Pipeline up to 3 in-flight frames (measured 20.1-27.2 FPS on Supabase WSS!)
+            let qual = *cap_qual.read().await;
+            let max_in_flight: u64 = if matches!(qual, QualityPreset::Ultra | QualityPreset::High) {
+                6
+            } else {
+                4
+            };
             let s = cap_sent.load(Ordering::Relaxed);
             let a = cap_acked.load(Ordering::Relaxed);
             let last_ms = cap_last_sent_ms.load(Ordering::Relaxed);
-            if s.saturating_sub(a) >= 3
+            if s.saturating_sub(a) >= max_in_flight
                 && last_ms > 0
                 && now_ms().saturating_sub(last_ms) < 1500
             {
                 tokio::select! {
                     _ = cap_ack_notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
                     _ = cap_stop.changed() => { break; }
                 }
                 continue;
             }
 
             let mon_idx = *cap_mon.read().await;
-            let qual = *cap_qual.read().await;
             let level = cap_adapt.load(Ordering::Relaxed).min(4);
             let idle_since_input = now_ms().saturating_sub(cap_last_input_ms.load(Ordering::Relaxed));
+            let active_recently =
+                idle_since_input < 1000 || last_change_at.elapsed() < Duration::from_millis(800);
+            let active_interval = if active_recently {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(45)
+            };
             let need_refine = matches!(qual, QualityPreset::Auto | QualityPreset::Balanced)
                 && !refined_sent
                 && last_hash.is_some()
-                && last_change_at.elapsed() >= Duration::from_millis(400)
-                && idle_since_input >= 500;
+                && last_change_at.elapsed() >= Duration::from_millis(300)
+                && idle_since_input >= 350;
 
             let (opts, min_interval, hash_arg) = match qual {
-                QualityPreset::High => (
+                QualityPreset::Ultra => (
                     desk_capture::CaptureOptions {
-                        jpeg_quality: if level == 0 { 76 } else { 62 },
-                        max_width: if level >= 3 { Some(1600) } else { None },
-                        sharp_chroma_444: false,
+                        jpeg_quality: 94,
+                        max_width: None,
+                        sharp_chroma_444: true,
                         allow_dirty_rect: last_sent_was_native,
                     },
-                    Duration::from_millis(33),
+                    active_interval,
+                    last_hash,
+                ),
+                QualityPreset::High => (
+                    desk_capture::CaptureOptions {
+                        jpeg_quality: 86,
+                        max_width: None,
+                        sharp_chroma_444: true,
+                        allow_dirty_rect: last_sent_was_native,
+                    },
+                    active_interval,
                     last_hash,
                 ),
                 QualityPreset::LowBandwidth => (
                     desk_capture::CaptureOptions {
-                        jpeg_quality: 42,
+                        jpeg_quality: 46,
                         max_width: Some(1280),
                         sharp_chroma_444: false,
                         allow_dirty_rect: false,
                     },
-                    Duration::from_millis(60),
+                    Duration::from_millis(55),
                     last_hash,
                 ),
                 QualityPreset::Auto | QualityPreset::Balanced => {
                     if need_refine {
                         (
                             desk_capture::CaptureOptions {
-                                jpeg_quality: if level <= 1 { 78 } else { 66 },
+                                jpeg_quality: if matches!(qual, QualityPreset::Auto) {
+                                    88
+                                } else {
+                                    82
+                                },
                                 max_width: None,
-                                sharp_chroma_444: false,
+                                sharp_chroma_444: true,
                                 allow_dirty_rect: false,
                             },
-                            Duration::from_millis(33),
+                            active_interval,
                             None,
                         )
                     } else {
@@ -390,7 +422,7 @@ pub async fn try_run_ws_host_session(
                                 sharp_chroma_444: false,
                                 allow_dirty_rect: last_sent_was_native && mw.is_none(),
                             },
-                            Duration::from_millis(33),
+                            active_interval,
                             last_hash,
                         )
                     }
@@ -405,11 +437,13 @@ pub async fn try_run_ws_host_session(
                 } else {
                     None
                 };
-                let res = cap.capture_frame_with_options(mon_idx, opts, hash_arg);
-                (cap, mons, res)
+                let cursor_shape = cap.cursor_css_shape();
+                let res =
+                    cap.capture_tiles_with_options(mon_idx, opts, hash_arg, MAX_SAFE_JPEG_BYTES);
+                (cap, mons, cursor_shape, res)
             })
             .await;
-            let Ok((returned_cap, mons_opt, res)) = res_pair else {
+            let Ok((returned_cap, mons_opt, cursor_shape, res)) = res_pair else {
                 break;
             };
             cap = returned_cap;
@@ -422,28 +456,35 @@ pub async fn try_run_ws_host_session(
             {
                 *cap_bounds.write().await = m.rect;
             }
+            if let Some(shape) = cursor_shape
+                && last_cursor != Some(shape)
+            {
+                last_cursor = Some(shape);
+                let pkt = phx_broadcast_msg(
+                    &cap_c_topic,
+                    "cursor",
+                    &serde_json::json!({ "s": shape }),
+                    "cur",
+                );
+                let mut s = cap_ctrl_sink.lock().await;
+                let _ = s.send(Message::Text(pkt.into())).await;
+            }
 
-            if let Ok(Some(frame)) = res {
-                // Supabase Realtime caps individual JSON messages at ~250 KB (~180 KB raw binary).
-                if frame.jpeg_bytes.len() > MAX_SAFE_JPEG_BYTES {
-                    let cur = cap_adapt.load(Ordering::Relaxed);
-                    cap_adapt.store(cur.saturating_add(1).min(4), Ordering::Relaxed);
-                    last_hash = None;
-                    refined_sent = true; // don't spin re-sending oversized refine frames
-                    last_sent_was_native = false;
-                    continue;
-                }
+            if let Ok(tiles) = res
+                && !tiles.is_empty()
+            {
+                let first_hash = tiles[0].hash;
                 last_sent_was_native = opts.max_width.is_none();
                 if need_refine {
                     refined_sent = true;
                 } else {
-                    if last_hash != Some(frame.hash) {
+                    if last_hash != Some(first_hash) {
                         last_change_at = Instant::now();
                         refined_sent = false;
                     }
-                    last_hash = Some(frame.hash);
+                    last_hash = Some(first_hash);
                 }
-                if frame_tx.send(Some(Arc::new(frame))).is_err() {
+                if frame_tx.send(Some(Arc::new(tiles))).is_err() {
                     break;
                 }
             }
@@ -482,45 +523,55 @@ pub async fn try_run_ws_host_session(
                     if res.is_err() {
                         break;
                     }
-                    let Some(frame) = frame_rx.borrow_and_update().clone() else {
+                    let Some(tiles) = frame_rx.borrow_and_update().clone() else {
                         continue;
                     };
-                    seq += 1;
-                    let b64 = B64.encode(&frame.jpeg_bytes);
-                    let (c, rx, ry, rw, rh) = match frame.dirty_rect {
-                        Some(r) => (FRAME_CODEC_JPEG_RECT, r.x, r.y, r.width, r.height),
-                        None => (FRAME_CODEC_JPEG, 0, 0, 0, 0),
-                    };
-                    let payload = VideoFramePayload {
-                        s: seq,
-                        c,
-                        w: frame.width,
-                        h: frame.height,
-                        rx,
-                        ry,
-                        rw,
-                        rh,
-                        d: b64,
-                    };
-                    let msg = phx_broadcast_msg(&v_topic_send, "frame", &payload, &format!("f{seq}"));
-                    let t0 = Instant::now();
-                    if vid_sink.send(Message::Text(msg.into())).await.is_err() {
-                        break;
-                    }
-                    let write_ms = t0.elapsed().as_millis() as u64;
-                    vid_last_ms.store(now_ms(), Ordering::Relaxed);
-                    vid_sent_seq.store(seq, Ordering::Relaxed);
-                    if frame.jpeg_bytes.len() > 125_000 || write_ms > 220 {
-                        let cur = vid_adapt.load(Ordering::Relaxed);
-                        vid_adapt.store(cur.saturating_add(1).min(4), Ordering::Relaxed);
-                        vid_streak.store(0, Ordering::Relaxed);
-                    } else if frame.jpeg_bytes.len() < 75_000 && write_ms < 80 {
-                        let st = vid_streak.fetch_add(1, Ordering::Relaxed) + 1;
-                        if st >= 12 {
-                            vid_streak.store(0, Ordering::Relaxed);
-                            let cur = vid_adapt.load(Ordering::Relaxed);
-                            vid_adapt.store(cur.saturating_sub(1), Ordering::Relaxed);
+                    let mut failed = false;
+                    for frame in tiles.iter() {
+                        if frame.jpeg_bytes.len() > MAX_SAFE_JPEG_BYTES {
+                            continue;
                         }
+                        seq += 1;
+                        let b64 = B64.encode(&frame.jpeg_bytes);
+                        let (c, rx, ry, rw, rh) = match frame.dirty_rect {
+                            Some(r) => (FRAME_CODEC_JPEG_RECT, r.x, r.y, r.width, r.height),
+                            None => (FRAME_CODEC_JPEG, 0, 0, 0, 0),
+                        };
+                        let payload = VideoFramePayload {
+                            s: seq,
+                            c,
+                            w: frame.width,
+                            h: frame.height,
+                            rx,
+                            ry,
+                            rw,
+                            rh,
+                            d: b64,
+                        };
+                        let msg = phx_broadcast_msg(&v_topic_send, "frame", &payload, &format!("f{seq}"));
+                        let t0 = Instant::now();
+                        if vid_sink.send(Message::Text(msg.into())).await.is_err() {
+                            failed = true;
+                            break;
+                        }
+                        let write_ms = t0.elapsed().as_millis() as u64;
+                        vid_last_ms.store(now_ms(), Ordering::Relaxed);
+                        vid_sent_seq.store(seq, Ordering::Relaxed);
+                        if write_ms > 220 {
+                            let cur = vid_adapt.load(Ordering::Relaxed);
+                            vid_adapt.store(cur.saturating_add(1).min(4), Ordering::Relaxed);
+                            vid_streak.store(0, Ordering::Relaxed);
+                        } else if frame.jpeg_bytes.len() < 85_000 && write_ms < 80 {
+                            let st = vid_streak.fetch_add(1, Ordering::Relaxed) + 1;
+                            if st >= 12 {
+                                vid_streak.store(0, Ordering::Relaxed);
+                                let cur = vid_adapt.load(Ordering::Relaxed);
+                                vid_adapt.store(cur.saturating_sub(1), Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    if failed {
+                        break;
                     }
                 }
                 _ = hb_tick.tick() => {
@@ -601,12 +652,18 @@ pub async fn try_run_ws_host_session(
                 ControlMessage::Input(ev) => {
                     if permissions.allow_input {
                         last_input_at_ms.store(now_ms(), Ordering::Relaxed);
-                        let wake = matches!(
-                            ev,
-                            InputEvent::MouseButton { .. }
-                                | InputEvent::Key { .. }
-                                | InputEvent::MouseWheel { .. }
-                        );
+                        if let InputEvent::MouseButton { down, .. } = ev {
+                            mouse_down.store(down, Ordering::Relaxed);
+                        }
+                        let is_drag_move = matches!(ev, InputEvent::MouseMove { .. })
+                            && mouse_down.load(Ordering::Relaxed);
+                        let wake = is_drag_move
+                            || matches!(
+                                ev,
+                                InputEvent::MouseButton { .. }
+                                    | InputEvent::Key { .. }
+                                    | InputEvent::MouseWheel { .. }
+                            );
                         let bounds = *active_bounds.read().await;
                         let _ = injector.inject(&ev, bounds);
                         if wake {
@@ -745,6 +802,7 @@ pub async fn try_connect_ws_client_session(
 
     let join = tokio::spawn(async move {
         // Task 1: control writer with order-preserving MouseMove & FrameAck coalescing
+        // (keeps well below Supabase's 100 msg/s broadcast limit while keeping clicks/keys instant!)
         let c_topic_send = c_topic.clone();
         let send_task = tokio::spawn(async move {
             let mut seq = 0u64;
@@ -762,15 +820,35 @@ pub async fn try_connect_ws_client_session(
             let mut hb_tick = tokio::time::interval(Duration::from_secs(25));
             hb_tick.tick().await;
 
+            let mut pending_ack: Option<u64> = None;
+            let mut ack_count: u32 = 0;
+            let mut ack_deadline: Option<Instant> = None;
+
             loop {
+                let flush_sleep = async {
+                    match ack_deadline {
+                        Some(dl) => tokio::time::sleep_until(dl.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
                     Some(first) = ctrl_rx.recv() => {
                         let mut batch = vec![first];
                         while let Ok(next) = ctrl_rx.try_recv() {
                             batch.push(next);
                         }
-                        let mut compact: Vec<ControlMessage> = Vec::with_capacity(batch.len());
+                        let mut compact: Vec<ControlMessage> = Vec::with_capacity(batch.len() + 1);
+                        let mut has_non_ack = false;
                         for msg in batch {
+                            if let ControlMessage::FrameAck { seq: aseq } = msg {
+                                pending_ack = Some(pending_ack.map_or(aseq, |p| p.max(aseq)));
+                                ack_count += 1;
+                                if ack_deadline.is_none() {
+                                    ack_deadline = Some(Instant::now() + Duration::from_millis(20));
+                                }
+                                continue;
+                            }
+                            has_non_ack = true;
                             let is_move = matches!(msg, ControlMessage::Input(InputEvent::MouseMove { .. }));
                             if is_move
                                 && matches!(
@@ -779,13 +857,19 @@ pub async fn try_connect_ws_client_session(
                                 )
                             {
                                 compact.pop();
-                            } else if let ControlMessage::FrameAck { seq: aseq } = msg
-                                && let Some(ControlMessage::FrameAck { seq: prev }) = compact.last_mut()
-                            {
-                                *prev = (*prev).max(aseq);
-                                continue;
                             }
                             compact.push(msg);
+                        }
+                        let should_flush = has_non_ack || ack_count >= 2;
+                        if should_flush {
+                            if let Some(aseq) = pending_ack.take() {
+                                compact.push(ControlMessage::FrameAck { seq: aseq });
+                            }
+                            ack_count = 0;
+                            ack_deadline = None;
+                        }
+                        if compact.is_empty() {
+                            continue;
                         }
                         let is_disc = compact.iter().any(|m| matches!(m, ControlMessage::Disconnect { .. }));
                         seq += 1;
@@ -799,12 +883,36 @@ pub async fn try_connect_ws_client_session(
                             break;
                         }
                     }
+                    _ = flush_sleep => {
+                        if let Some(aseq) = pending_ack.take() {
+                            ack_count = 0;
+                            ack_deadline = None;
+                            seq += 1;
+                            let pkt = phx_broadcast_msg(
+                                &c_topic_send,
+                                "ctrl",
+                                &CtrlBatchPayload { msgs: vec![ControlMessage::FrameAck { seq: aseq }] },
+                                &format!("a{seq}"),
+                            );
+                            if ctrl_sink.send(Message::Text(pkt.into())).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            ack_deadline = None;
+                        }
+                    }
                     _ = ping_interval.tick() => {
+                        let mut msgs = vec![ControlMessage::Ping { ts_ms: now_ms() }];
+                        if let Some(aseq) = pending_ack.take() {
+                            ack_count = 0;
+                            ack_deadline = None;
+                            msgs.push(ControlMessage::FrameAck { seq: aseq });
+                        }
                         seq += 1;
                         let pkt = phx_broadcast_msg(
                             &c_topic_send,
                             "ctrl",
-                            &CtrlBatchPayload { msgs: vec![ControlMessage::Ping { ts_ms: now_ms() }] },
+                            &CtrlBatchPayload { msgs },
                             &format!("p{seq}"),
                         );
                         if ctrl_sink.send(Message::Text(pkt.into())).await.is_err() {
@@ -823,7 +931,9 @@ pub async fn try_connect_ws_client_session(
             let _ = ctrl_sink.close().await;
         });
 
-        // Task 2: control reader (Pong + Disconnect)
+        // Task 2: control reader (Pong + CursorShape + Disconnect)
+        let app_cursor = app_task.clone();
+        let sid_cursor = sid_task.clone();
         let mut ctrl_read_task = tokio::spawn(async move {
             while let Some(Ok(ws_msg)) = ctrl_recv.next().await {
                 let txt = match ws_msg {
@@ -834,6 +944,18 @@ pub async fn try_connect_ws_client_session(
                 let Some((ev, data)) = extract_broadcast(&txt) else {
                     continue;
                 };
+                if ev == "cursor" {
+                    if let Some(shape) = data.get("s").and_then(|v| v.as_str()) {
+                        let _ = app_cursor.emit(
+                            "session-cursor",
+                            SessionCursorEvent {
+                                session_id: sid_cursor.clone(),
+                                cursor: shape.to_string(),
+                            },
+                        );
+                    }
+                    continue;
+                }
                 if ev != "ctrl" {
                     continue;
                 }
@@ -844,6 +966,15 @@ pub async fn try_connect_ws_client_session(
                     match m {
                         ControlMessage::Pong { ts_ms } => {
                             *rtt_writer.lock().await = now_ms().saturating_sub(ts_ms);
+                        }
+                        ControlMessage::CursorShape { shape } => {
+                            let _ = app_cursor.emit(
+                                "session-cursor",
+                                SessionCursorEvent {
+                                    session_id: sid_cursor.clone(),
+                                    cursor: shape,
+                                },
+                            );
                         }
                         ControlMessage::Disconnect { reason } => return reason,
                         _ => {}

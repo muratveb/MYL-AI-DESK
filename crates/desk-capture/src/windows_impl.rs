@@ -10,7 +10,9 @@ use windows::Win32::Graphics::Gdi::{
     SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo, ICONINFO,
+    CURSOR_SHOWING, CURSORINFO, GetCursorInfo, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND,
+    IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
+    LoadCursorW,
 };
 use windows::core::BOOL;
 
@@ -339,41 +341,34 @@ fn bgra_to_rgb_scaled(
     }
 }
 
-unsafe fn draw_cursor_on_dc(
-    mem_dc: HDC,
-    monitor_left: i32,
-    monitor_top: i32,
-    w: i32,
-    h: i32,
-) {
-    let mut ci = CURSORINFO {
-        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetCursorInfo(&mut ci) }.is_err()
-        || ci.flags != CURSOR_SHOWING
-        || ci.hCursor.is_invalid()
-    {
-        return;
-    }
-    let mut icon_info = ICONINFO::default();
-    let got_info = unsafe { GetIconInfo(ci.hCursor.into(), &mut icon_info) }.is_ok();
-    let (hx, hy) = if got_info {
-        if !icon_info.hbmMask.is_invalid() {
-            let _ = unsafe { DeleteObject(icon_info.hbmMask.into()) };
+fn system_cursor_handles() -> &'static [(isize, &'static str)] {
+    use std::sync::OnceLock;
+    static HANDLES: OnceLock<Vec<(isize, &'static str)>> = OnceLock::new();
+    HANDLES.get_or_init(|| {
+        let defs = [
+            (IDC_ARROW, "default"),
+            (IDC_IBEAM, "text"),
+            (IDC_HAND, "pointer"),
+            (IDC_WAIT, "wait"),
+            (IDC_APPSTARTING, "progress"),
+            (IDC_CROSS, "crosshair"),
+            (IDC_SIZENS, "ns-resize"),
+            (IDC_SIZEWE, "ew-resize"),
+            (IDC_SIZENWSE, "nwse-resize"),
+            (IDC_SIZENESW, "nesw-resize"),
+            (IDC_SIZEALL, "move"),
+            (IDC_NO, "not-allowed"),
+        ];
+        let mut out = Vec::with_capacity(defs.len());
+        for (id, css) in defs {
+            if let Ok(h) = unsafe { LoadCursorW(None, id) }
+                && !h.is_invalid()
+            {
+                out.push((h.0 as isize, css));
+            }
         }
-        if !icon_info.hbmColor.is_invalid() {
-            let _ = unsafe { DeleteObject(icon_info.hbmColor.into()) };
-        }
-        (icon_info.xHotspot as i32, icon_info.yHotspot as i32)
-    } else {
-        (0, 0)
-    };
-    let cx = ci.ptScreenPos.x - monitor_left - hx;
-    let cy = ci.ptScreenPos.y - monitor_top - hy;
-    if cx > -64 && cy > -64 && cx < w + 64 && cy < h + 64 {
-        let _ = unsafe { DrawIconEx(mem_dc, cx, cy, ci.hCursor.into(), 0, 0, 0, None, DI_NORMAL) };
-    }
+        out
+    })
 }
 
 impl ScreenCapturer for WindowsCapturer {
@@ -402,7 +397,7 @@ impl ScreenCapturer for WindowsCapturer {
         let opts = CaptureOptions {
             jpeg_quality: quality.jpeg_quality(),
             max_width: max_width_override,
-            sharp_chroma_444: matches!(quality, QualityPreset::High),
+            sharp_chroma_444: matches!(quality, QualityPreset::Ultra | QualityPreset::High),
             allow_dirty_rect: false,
         };
         self.capture_frame_with_options(monitor_index, opts, last_hash)
@@ -460,8 +455,8 @@ impl ScreenCapturer for WindowsCapturer {
                 return Err(CaptureError::Failed("BitBlt başarısız".into()));
             }
 
-            // BitBlt(SRCCOPY) omits the hardware cursor; draw it so mouse movement gives instant feedback.
-            draw_cursor_on_dc(mem_dc, left, top, w as i32, h as i32);
+            // Hardware cursor is intentionally NOT baked into frames; clients render a 0-ms local cursor
+            // synced via `cursor_css_shape()`, avoiding ghost lag and cursor-induced dirty-rect bloat.
 
             self.bgra_buf.resize(w * h * 4, 0);
             let mut bi = BITMAPINFO {
@@ -586,6 +581,102 @@ impl ScreenCapturer for WindowsCapturer {
             dirty_rect,
         }))
     }
+
+    fn capture_tiles_with_options(
+        &mut self,
+        monitor_index: usize,
+        opts: CaptureOptions,
+        last_hash: Option<[u8; 32]>,
+        max_chunk_bytes: usize,
+    ) -> Result<Vec<CapturedFrame>, CaptureError> {
+        let Some(frame) = self.capture_frame_with_options(monitor_index, opts, last_hash)? else {
+            return Ok(Vec::new());
+        };
+        if max_chunk_bytes == 0 || frame.jpeg_bytes.len() <= max_chunk_bytes {
+            return Ok(vec![frame]);
+        }
+
+        let (base_x, base_y, reg_w, reg_h) = match frame.dirty_rect {
+            Some(r) => (r.x as usize, r.y as usize, r.width as usize, r.height as usize),
+            None => (0usize, 0usize, frame.width as usize, frame.height as usize),
+        };
+        if reg_w == 0 || reg_h == 0 || self.rgb_buf.len() < reg_w * reg_h * 3 {
+            return Ok(vec![frame]);
+        }
+
+        let strips = ((frame.jpeg_bytes.len().saturating_mul(13) / 10 + max_chunk_bytes - 1)
+            / max_chunk_bytes)
+            .clamp(2, 8);
+        let raw_strip_h = (reg_h + strips - 1) / strips;
+        let strip_h = ((raw_strip_h + 7) & !7).max(8);
+        let row_bytes = reg_w * 3;
+        let sampling = if opts.sharp_chroma_444 {
+            SamplingFactor::F_1_1
+        } else {
+            SamplingFactor::F_2_2
+        };
+
+        let mut tiles = Vec::with_capacity(strips);
+        let mut sy = 0usize;
+        while sy < reg_h {
+            let sh = strip_h.min(reg_h - sy);
+            let start = sy * row_bytes;
+            let end = (sy + sh) * row_bytes;
+            let slice = &self.rgb_buf[start..end];
+
+            let mut jpeg_bytes = Vec::with_capacity(max_chunk_bytes.min(96 * 1024));
+            let mut encoder = Encoder::new(&mut jpeg_bytes, opts.jpeg_quality);
+            encoder.set_sampling_factor(sampling);
+            encoder
+                .encode(slice, reg_w as u16, sh as u16, ColorType::Rgb)
+                .map_err(|e| CaptureError::Encode(e.to_string()))?;
+
+            if jpeg_bytes.len() > max_chunk_bytes {
+                jpeg_bytes.clear();
+                let fallback_q = opts.jpeg_quality.saturating_sub(12).max(50);
+                let mut encoder = Encoder::new(&mut jpeg_bytes, fallback_q);
+                encoder.set_sampling_factor(sampling);
+                encoder
+                    .encode(slice, reg_w as u16, sh as u16, ColorType::Rgb)
+                    .map_err(|e| CaptureError::Encode(e.to_string()))?;
+            }
+
+            tiles.push(CapturedFrame {
+                width: frame.width,
+                height: frame.height,
+                jpeg_bytes,
+                hash: frame.hash,
+                dirty_rect: Some(DirtyRect {
+                    x: base_x as u16,
+                    y: (base_y + sy) as u16,
+                    width: reg_w as u16,
+                    height: sh as u16,
+                }),
+            });
+            sy += sh;
+        }
+        Ok(tiles)
+    }
+
+    fn cursor_css_shape(&self) -> Option<&'static str> {
+        let mut ci = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetCursorInfo(&mut ci) }.is_err()
+            || ci.flags != CURSOR_SHOWING
+            || ci.hCursor.is_invalid()
+        {
+            return Some("default");
+        }
+        let cur = ci.hCursor.0 as isize;
+        for &(handle, css) in system_cursor_handles() {
+            if handle == cur {
+                return Some(css);
+            }
+        }
+        Some("default")
+    }
 }
 
 #[cfg(test)]
@@ -606,6 +697,31 @@ mod tests {
         cur_diff[idx] = 250;
         let rect = find_dirty_rect(&cur_diff, &prev, w, h).expect("should detect change");
         assert_eq!(rect, (16, 16, 8, 8));
+    }
+
+    #[test]
+    fn capture_tiles_splits_oversized_frame_into_dirty_rects() {
+        let mut cap = WindowsCapturer::new();
+        let opts = CaptureOptions {
+            jpeg_quality: 94,
+            max_width: None,
+            sharp_chroma_444: true,
+            allow_dirty_rect: false,
+        };
+        let tiles = cap
+            .capture_tiles_with_options(0, opts, None, 8_000)
+            .expect("tiled capture");
+        assert!(tiles.len() >= 2, "expected multiple strips, got {}", tiles.len());
+        let expected_h = tiles[0].height as usize;
+        let mut covered_h = 0usize;
+        for t in &tiles {
+            let r = t.dirty_rect.expect("tile must carry dirty_rect");
+            assert_eq!(r.x, 0);
+            assert_eq!(r.width, t.width);
+            assert_eq!(&t.jpeg_bytes[0..2], &[0xFF, 0xD8]);
+            covered_h += r.height as usize;
+        }
+        assert_eq!(covered_h, expected_h, "strips must cover full frame height");
     }
 
     #[test]

@@ -552,6 +552,10 @@ impl AppState {
             endpoint_id: eid.clone(),
             hostname,
             last_seen_ms: now_ms(),
+            quic_port: None,
+            direct_addrs: Vec::new(),
+            relay_url: None,
+            source_ip: None,
         });
         let mut lan_rx = lan.subscribe_changes();
         lan.spawn();
@@ -560,9 +564,10 @@ impl AppState {
         // Event-driven push to UI whenever LAN peer list actually changes (zero polling!).
         let lan_state = Arc::clone(&self);
         let lan_app = app.clone();
+        let lan_listen = lan.clone();
         tokio::spawn(async move {
             while lan_rx.changed().await.is_ok() {
-                let live = lan.list_peers();
+                let live = lan_listen.list_peers();
                 let merged = lan_state.merge_and_list_network_peers(&live);
                 let _ = lan_app.emit("lan-peers-updated", merged);
             }
@@ -700,6 +705,12 @@ impl AppState {
 
         *self.endpoint.lock().await = Some(desk_ep.clone());
 
+        // Immediately advertise our QUIC port & LAN IPs to peers on the local network.
+        {
+            let (qport, daddrs) = desk_ep.local_direct_addrs();
+            lan.update_network_addrs(qport, daddrs, desk_ep.active_relay_url());
+        }
+
         // Start incoming P2P host loop right away.
         let host_state = Arc::clone(&self);
         let host_app = app.clone();
@@ -735,6 +746,10 @@ impl AppState {
             }
         }
         self.emit_network_status(&app);
+        {
+            let (qport, daddrs) = desk_ep.local_direct_addrs();
+            lan.update_network_addrs(qport, daddrs, initial_relay.clone());
+        }
         if initial_relay.is_some() {
             self.heartbeat_notify.notify_one();
         }
@@ -767,6 +782,10 @@ impl AppState {
                     }
                 }
                 if changed {
+                    if let Some(lan_ref) = relay_watch_state.lan.lock().await.as_ref() {
+                        let (qport, daddrs) = relay_watch_ep.local_direct_addrs();
+                        lan_ref.update_network_addrs(qport, daddrs, current_relay.clone());
+                    }
                     relay_watch_state.emit_network_status(&relay_watch_app);
                     if changed_to_online {
                         relay_watch_state.heartbeat_notify.notify_one();

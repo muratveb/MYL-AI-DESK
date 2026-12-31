@@ -69,22 +69,25 @@ async fn handle_incoming_connection(
         .await
         .map_err(|e| e.to_string())?;
 
-    let (protocol_version, caller_id, caller_alias, caller_hostname, auth) = match first_msg {
-        ControlMessage::Hello {
-            protocol_version,
-            caller_id,
-            caller_alias,
-            caller_hostname,
-            auth,
-        } => (
-            protocol_version,
-            caller_id,
-            caller_alias,
-            caller_hostname,
-            auth,
-        ),
-        _ => return Err("Beklenmeyen ilk mesaj".into()),
-    };
+    let (protocol_version, caller_id, caller_alias, caller_hostname, auth, supports_cursor) =
+        match first_msg {
+            ControlMessage::Hello {
+                protocol_version,
+                caller_id,
+                caller_alias,
+                caller_hostname,
+                auth,
+                supports_cursor,
+            } => (
+                protocol_version,
+                caller_id,
+                caller_alias,
+                caller_hostname,
+                auth,
+                supports_cursor,
+            ),
+            _ => return Err("Beklenmeyen ilk mesaj".into()),
+        };
 
     if protocol_version != PROTOCOL_VERSION {
         let _ = write_control_message(
@@ -297,6 +300,7 @@ async fn handle_incoming_connection(
     let good_streak = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let ack_notify = Arc::new(tokio::sync::Notify::new());
     let input_wake = Arc::new(tokio::sync::Notify::new());
+    let mouse_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let (frame_tx, mut frame_rx) =
         watch::channel::<Option<Arc<desk_capture::CapturedFrame>>>(None);
@@ -322,6 +326,7 @@ async fn handle_incoming_connection(
     let cap_last_input_ms = Arc::clone(&last_input_at_ms);
     let cap_adapt = Arc::clone(&adapt_level);
     let cap_ack_notify = Arc::clone(&ack_notify);
+    let cap_send_lock = Arc::clone(&send_lock);
 
     let capture_task = tokio::spawn(async move {
         use std::sync::atomic::Ordering;
@@ -331,6 +336,7 @@ async fn handle_incoming_connection(
         let mut refined_sent = false;
         let mut last_sent_was_native = false;
         let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
+        let mut last_cursor: Option<&'static str> = None;
         // Fast P2P / LAN levels (when throughput >= 150 KB/s): native res + dirty-rect.
         const AUTO_LEVELS: [(Option<usize>, u8); 5] = [
             (None, 72),       // Level 0: Native res + dirty-rect, crisp
@@ -392,11 +398,20 @@ async fn handle_incoming_connection(
                 && idle_since_input >= 700;
 
             let (opts, hash_arg) = match quality {
+                QualityPreset::Ultra => (
+                    desk_capture::CaptureOptions {
+                        jpeg_quality: 94,
+                        max_width: None,
+                        sharp_chroma_444: true,
+                        allow_dirty_rect: last_sent_was_native,
+                    },
+                    last_hash,
+                ),
                 QualityPreset::High => (
                     desk_capture::CaptureOptions {
-                        jpeg_quality: if slow_relay { 72 } else { 84 },
-                        max_width: if slow_relay && active_motion { Some(1280) } else { None },
-                        sharp_chroma_444: !slow_relay && level == 0,
+                        jpeg_quality: if slow_relay { 78 } else { 86 },
+                        max_width: None,
+                        sharp_chroma_444: !slow_relay,
                         allow_dirty_rect: last_sent_was_native,
                     },
                     last_hash,
@@ -416,9 +431,9 @@ async fn handle_incoming_connection(
                         // can use tiny 2-15 KB native dirty-rects!
                         (
                             desk_capture::CaptureOptions {
-                                jpeg_quality: if slow_relay { 74 } else { 84 },
+                                jpeg_quality: if slow_relay { 76 } else { 88 },
                                 max_width: None,
-                                sharp_chroma_444: false,
+                                sharp_chroma_444: !slow_relay,
                                 allow_dirty_rect: false,
                             },
                             None,
@@ -462,12 +477,17 @@ async fn handle_incoming_connection(
                 } else {
                     None
                 };
+                let cursor_shape = if supports_cursor {
+                    cap.cursor_css_shape()
+                } else {
+                    None
+                };
                 let res = cap.capture_frame_with_options(mon_idx, opts, hash_arg);
-                (cap, mons, res)
+                (cap, mons, cursor_shape, res)
             })
             .await;
 
-            let Ok((returned_cap, mons_opt, res)) = frame_res else {
+            let Ok((returned_cap, mons_opt, cursor_shape, res)) = frame_res else {
                 break;
             };
             cap = returned_cap;
@@ -479,6 +499,19 @@ async fn handle_incoming_connection(
                 && let Some(m) = mons.get(mon_idx).or_else(|| mons.first())
             {
                 *vid_bounds.write().await = m.rect;
+            }
+            if let Some(shape) = cursor_shape
+                && last_cursor != Some(shape)
+            {
+                last_cursor = Some(shape);
+                let mut s = cap_send_lock.lock().await;
+                let _ = write_control_message(
+                    &mut s,
+                    &ControlMessage::CursorShape {
+                        shape: shape.to_string(),
+                    },
+                )
+                .await;
             }
 
             match res {
@@ -647,12 +680,18 @@ async fn handle_incoming_connection(
             ControlMessage::Input(ev) => {
                 if permissions.allow_input {
                     last_input_at_ms.store(now_ms(), Ordering::Relaxed);
-                    let wake = matches!(
-                        ev,
-                        desk_core::InputEvent::MouseButton { .. }
-                            | desk_core::InputEvent::Key { .. }
-                            | desk_core::InputEvent::MouseWheel { .. }
-                    );
+                    if let desk_core::InputEvent::MouseButton { down, .. } = ev {
+                        mouse_down.store(down, Ordering::Relaxed);
+                    }
+                    let is_drag_move = matches!(ev, desk_core::InputEvent::MouseMove { .. })
+                        && mouse_down.load(Ordering::Relaxed);
+                    let wake = is_drag_move
+                        || matches!(
+                            ev,
+                            desk_core::InputEvent::MouseButton { .. }
+                                | desk_core::InputEvent::Key { .. }
+                                | desk_core::InputEvent::MouseWheel { .. }
+                        );
                     let bounds = *active_bounds.read().await;
                     let _ = injector.inject(&ev, bounds);
                     if wake {

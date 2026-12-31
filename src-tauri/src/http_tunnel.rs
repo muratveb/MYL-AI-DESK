@@ -318,6 +318,7 @@ async fn handle_tunnel_session(
         req.tunnel_id.clone(),
         capturer,
         initial_bounds,
+        settings.default_quality,
         permissions,
         stop_rx.clone(),
     )
@@ -399,11 +400,21 @@ async fn handle_tunnel_session(
                 && idle_since_input >= 550;
 
             let (opts, min_interval, hash_arg) = match qual {
+                QualityPreset::Ultra => (
+                    desk_capture::CaptureOptions {
+                        jpeg_quality: 92,
+                        max_width: None,
+                        sharp_chroma_444: true,
+                        allow_dirty_rect: false,
+                    },
+                    Duration::from_millis(40),
+                    last_hash,
+                ),
                 QualityPreset::High => (
                     desk_capture::CaptureOptions {
-                        jpeg_quality: (lvl_q + 14).min(88),
+                        jpeg_quality: 86,
                         max_width: Some(1920),
-                        sharp_chroma_444: false,
+                        sharp_chroma_444: true,
                         allow_dirty_rect: false,
                     },
                     Duration::from_millis(40),
