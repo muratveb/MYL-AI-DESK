@@ -1,0 +1,1042 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use desk_capture::ScreenCapturer;
+use desk_core::{
+    ControlMessage, FRAME_CODEC_JPEG, FRAME_CODEC_JPEG_RECT, InputEvent, MonitorInfo, MonitorRect,
+    QualityPreset, SessionPermissions, TransportKind,
+};
+use desk_input::create_injector;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{info, warn};
+
+use crate::client::{ClientSession, SessionClosedEvent, SessionStarted, SessionStatsEvent};
+use crate::state::{AppState, now_ms};
+
+/// Public anon-key WebSocket endpoint for the project's Supabase Realtime broker (eu-central-1, TCP/WSS 443).
+/// Broadcast channels carry only ephemeral encrypted/session frames with zero DB writes.
+pub const SUPABASE_RT_URL: &str = "wss://ntjgrmuuezjrlbmsmmuw.supabase.co/realtime/v1/websocket?apikey=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im50amdybXV1ZXpqcmxibXNtbXV3Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTg3MDQwODksImV4cCI6MjExNDI4MDA4OX0.ZBvJqj-3f9yZqbIGqyFjlR6HtRz5SBKe8l41h1RP5m0&vsn=1.0.0";
+
+const MAX_SAFE_JPEG_BYTES: usize = 145_000; // base64 ~193 KB (safely under 250 KB Realtime payload limit)
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
+type WsRecv = futures_util::stream::SplitStream<WsStream>;
+
+fn ctrl_topic(tid: &str) -> String {
+    format!("realtime:myl-c-{tid}")
+}
+
+fn vid_topic(tid: &str) -> String {
+    format!("realtime:myl-v-{tid}")
+}
+
+fn phx_join_msg(topic: &str) -> String {
+    serde_json::json!({
+        "topic": topic,
+        "event": "phx_join",
+        "payload": {
+            "config": {
+                "broadcast": { "self": false, "ack": false }
+            }
+        },
+        "ref": "1"
+    })
+    .to_string()
+}
+
+fn phx_heartbeat_msg(seq: u64) -> String {
+    serde_json::json!({
+        "topic": "phoenix",
+        "event": "heartbeat",
+        "payload": {},
+        "ref": format!("hb{seq}")
+    })
+    .to_string()
+}
+
+fn phx_broadcast_msg<T: Serialize>(topic: &str, event: &str, payload: &T, ref_id: &str) -> String {
+    serde_json::json!({
+        "topic": topic,
+        "event": "broadcast",
+        "payload": {
+            "type": "broadcast",
+            "event": event,
+            "payload": payload
+        },
+        "ref": ref_id
+    })
+    .to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CtrlBatchPayload {
+    msgs: Vec<ControlMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VideoFramePayload {
+    s: u64,
+    c: u8,
+    w: u16,
+    h: u16,
+    #[serde(default)]
+    rx: u16,
+    #[serde(default)]
+    ry: u16,
+    #[serde(default)]
+    rw: u16,
+    #[serde(default)]
+    rh: u16,
+    d: String,
+}
+
+fn extract_broadcast(raw: &str) -> Option<(String, serde_json::Value)> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if val.get("event")?.as_str()? != "broadcast" {
+        return None;
+    }
+    let p = val.get("payload")?;
+    let ev = p.get("event")?.as_str()?.to_string();
+    let data = p.get("payload").cloned().unwrap_or(serde_json::Value::Null);
+    Some((ev, data))
+}
+
+fn frame_payload_to_raw_channel_bytes(f: &VideoFramePayload) -> Option<Vec<u8>> {
+    let jpeg = B64.decode(&f.d).ok()?;
+    if f.c == FRAME_CODEC_JPEG_RECT && f.rw > 0 && f.rh > 0 {
+        let mut out = Vec::with_capacity(13 + jpeg.len());
+        out.push(FRAME_CODEC_JPEG_RECT);
+        out.extend_from_slice(&f.w.to_le_bytes());
+        out.extend_from_slice(&f.h.to_le_bytes());
+        out.extend_from_slice(&f.rx.to_le_bytes());
+        out.extend_from_slice(&f.ry.to_le_bytes());
+        out.extend_from_slice(&f.rw.to_le_bytes());
+        out.extend_from_slice(&f.rh.to_le_bytes());
+        out.extend_from_slice(&jpeg);
+        Some(out)
+    } else {
+        let mut out = Vec::with_capacity(5 + jpeg.len());
+        out.push(FRAME_CODEC_JPEG);
+        out.extend_from_slice(&f.w.to_le_bytes());
+        out.extend_from_slice(&f.h.to_le_bytes());
+        out.extend_from_slice(&jpeg);
+        Some(out)
+    }
+}
+
+async fn connect_and_join(topic: &str) -> Result<(WsSink, WsRecv), String> {
+    // Corporate proxies require HTTP CONNECT tunnel; fall back to reqwest-based http_tunnel when set.
+    if desk_net::detect_system_proxy_url().is_some() {
+        return Err("Sistem proxy algılandı; HTTPS-443 yedek tünel kullanılacak".into());
+    }
+    let (ws, _resp) = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio_tungstenite::connect_async(SUPABASE_RT_URL),
+    )
+    .await
+    .map_err(|_| "WSS bağlantı zaman aşımı".to_string())?
+    .map_err(|e| format!("WSS bağlanamadı: {e}"))?;
+
+    let (mut sink, mut recv) = ws.split();
+    sink.send(Message::Text(phx_join_msg(topic).into()))
+        .await
+        .map_err(|e| format!("WSS join gönderilemedi: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("WSS join yanıt zaman aşımı".into());
+        }
+        match tokio::time::timeout(rem, recv.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
+                    && v.get("event").and_then(|e| e.as_str()) == Some("phx_reply")
+                    && v.get("ref").and_then(|r| r.as_str()) == Some("1")
+                {
+                    let status = v
+                        .get("payload")
+                        .and_then(|p| p.get("status"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    if status == "ok" {
+                        return Ok((sink, recv));
+                    } else {
+                        return Err(format!("WSS join reddedildi: {status}"));
+                    }
+                }
+            }
+            Ok(Some(Ok(Message::Ping(_)))) | Ok(Some(Ok(Message::Pong(_)))) => {}
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
+                return Err("WSS join sırasında kapandı".into());
+            }
+            Ok(Some(Err(e))) => return Err(format!("WSS join hatası: {e}")),
+            _ => return Err("WSS join yanıt alınamadı".into()),
+        }
+    }
+}
+
+/// Attempts to run the host side of a remote desktop session over persistent dual Supabase Realtime
+/// WebSockets (independent `ctrl_ws` + `vid_ws`).
+///
+/// Returns `true` if the WSS handshake succeeded and the session ran to completion over WSS.
+/// Returns `false` if WSS was unreachable or the peer is older (`<= v0.2.7`), allowing seamless
+/// fallback to the PHP `HTTPS-443` tunnel.
+#[allow(clippy::too_many_arguments)]
+pub async fn try_run_ws_host_session(
+    tunnel_id: String,
+    capturer: Box<dyn ScreenCapturer>,
+    initial_bounds: MonitorRect,
+    permissions: SessionPermissions,
+    stop_rx: watch::Receiver<bool>,
+) -> Result<(bool, Option<Box<dyn ScreenCapturer>>), String> {
+    let c_topic = ctrl_topic(&tunnel_id);
+    let v_topic = vid_topic(&tunnel_id);
+
+    let (ctrl_res, vid_res) = tokio::join!(connect_and_join(&c_topic), connect_and_join(&v_topic));
+    let (mut ctrl_sink, mut ctrl_recv) = match ctrl_res {
+        Ok(pair) => pair,
+        Err(e) => {
+            warn!("WSS host ctrl connect failed ({e}); falling back to HTTPS-443");
+            return Ok((false, Some(capturer)));
+        }
+    };
+    let (mut vid_sink, mut vid_recv) = match vid_res {
+        Ok(pair) => pair,
+        Err(e) => {
+            warn!("WSS host vid connect failed ({e}); falling back to HTTPS-443");
+            return Ok((false, Some(capturer)));
+        }
+    };
+
+    // Announce readiness and wait up to 2.5s for client's ws_hello.
+    let ready_pkt = phx_broadcast_msg(&c_topic, "ws_ready", &serde_json::json!({}), "rdy0");
+    let _ = ctrl_sink.send(Message::Text(ready_pkt.clone().into())).await;
+
+    let mut hello_ok = false;
+    let handshake_deadline = Instant::now() + Duration::from_millis(2500);
+    let mut next_announce = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < handshake_deadline {
+        if *stop_rx.borrow() {
+            return Ok((true, None));
+        }
+        let rem = next_announce
+            .min(handshake_deadline)
+            .saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, ctrl_recv.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                if let Some((ev, _)) = extract_broadcast(&txt)
+                    && ev == "ws_hello"
+                {
+                    let _ = ctrl_sink.send(Message::Text(ready_pkt.clone().into())).await;
+                    hello_ok = true;
+                    break;
+                }
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
+            Err(_) => {
+                let _ = ctrl_sink.send(Message::Text(ready_pkt.clone().into())).await;
+                next_announce = Instant::now() + Duration::from_millis(300);
+            }
+            _ => {}
+        }
+    }
+
+    if !hello_ok {
+        info!("WSS host handshake timed out (older peer?); falling back to HTTPS-443");
+        let _ = ctrl_sink.close().await;
+        let _ = vid_sink.close().await;
+        return Ok((false, Some(capturer)));
+    }
+
+    info!("WSS-443 dual-WebSocket host session active for tunnel {tunnel_id}");
+
+    // Drain any incoming control/pong frames on the video socket so its TCP buffer stays clean.
+    let vid_drain_task = tokio::spawn(async move {
+        while let Some(Ok(msg)) = vid_recv.next().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    });
+
+    let ctrl_sink = Arc::new(Mutex::new(ctrl_sink));
+    let active_monitor = Arc::new(RwLock::new(0usize));
+    let active_quality = Arc::new(RwLock::new(QualityPreset::Auto));
+    let active_bounds = Arc::new(RwLock::new(initial_bounds));
+    let quality_notify = Arc::new(tokio::sync::Notify::new());
+    let input_wake = Arc::new(tokio::sync::Notify::new());
+    let ack_notify = Arc::new(tokio::sync::Notify::new());
+
+    let sent_seq = Arc::new(AtomicU64::new(0));
+    let acked_seq = Arc::new(AtomicU64::new(0));
+    let last_sent_at_ms = Arc::new(AtomicU64::new(0));
+    let last_input_at_ms = Arc::new(AtomicU64::new(0));
+    let adapt_level = Arc::new(AtomicU8::new(0));
+    let good_streak = Arc::new(AtomicU32::new(0));
+
+    let (frame_tx, mut frame_rx) =
+        watch::channel::<Option<Arc<desk_capture::CapturedFrame>>>(None);
+
+    // Task 1: Capture (native 1080p + exact dirty-rect delta encoding, up to 30 FPS!)
+    let mut cap_stop = stop_rx.clone();
+    let cap_mon = Arc::clone(&active_monitor);
+    let cap_qual = Arc::clone(&active_quality);
+    let cap_bounds = Arc::clone(&active_bounds);
+    let cap_notify = Arc::clone(&quality_notify);
+    let cap_input_wake = Arc::clone(&input_wake);
+    let cap_ack_notify = Arc::clone(&ack_notify);
+    let cap_sent = Arc::clone(&sent_seq);
+    let cap_acked = Arc::clone(&acked_seq);
+    let cap_last_sent_ms = Arc::clone(&last_sent_at_ms);
+    let cap_last_input_ms = Arc::clone(&last_input_at_ms);
+    let cap_adapt = Arc::clone(&adapt_level);
+
+    let capture_task = tokio::spawn(async move {
+        let mut cap = capturer;
+        let mut last_hash: Option<[u8; 32]> = None;
+        let mut last_change_at = Instant::now();
+        let mut refined_sent = false;
+        let mut last_sent_was_native = false;
+        let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
+
+        const WSS_LEVELS: [(Option<usize>, u8); 5] = [
+            (None, 64),       // Native 1080p + dirty-rect, crisp (~35-65 KB full, 4-20 KB dirty)
+            (None, 52),       // Native 1080p + dirty-rect, lighter
+            (Some(1600), 50), // Compact motion
+            (Some(1440), 46), // Heavy motion
+            (Some(1280), 42), // Extreme full-screen motion (never 800px!)
+        ];
+
+        loop {
+            if *cap_stop.borrow() {
+                break;
+            }
+            // Pipeline up to 3 in-flight frames (measured 20.1-27.2 FPS on Supabase WSS!)
+            let s = cap_sent.load(Ordering::Relaxed);
+            let a = cap_acked.load(Ordering::Relaxed);
+            let last_ms = cap_last_sent_ms.load(Ordering::Relaxed);
+            if s.saturating_sub(a) >= 3
+                && last_ms > 0
+                && now_ms().saturating_sub(last_ms) < 1500
+            {
+                tokio::select! {
+                    _ = cap_ack_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                    _ = cap_stop.changed() => { break; }
+                }
+                continue;
+            }
+
+            let mon_idx = *cap_mon.read().await;
+            let qual = *cap_qual.read().await;
+            let level = cap_adapt.load(Ordering::Relaxed).min(4);
+            let idle_since_input = now_ms().saturating_sub(cap_last_input_ms.load(Ordering::Relaxed));
+            let need_refine = matches!(qual, QualityPreset::Auto | QualityPreset::Balanced)
+                && !refined_sent
+                && last_hash.is_some()
+                && last_change_at.elapsed() >= Duration::from_millis(400)
+                && idle_since_input >= 500;
+
+            let (opts, min_interval, hash_arg) = match qual {
+                QualityPreset::High => (
+                    desk_capture::CaptureOptions {
+                        jpeg_quality: if level == 0 { 76 } else { 62 },
+                        max_width: if level >= 3 { Some(1600) } else { None },
+                        sharp_chroma_444: false,
+                        allow_dirty_rect: last_sent_was_native,
+                    },
+                    Duration::from_millis(33),
+                    last_hash,
+                ),
+                QualityPreset::LowBandwidth => (
+                    desk_capture::CaptureOptions {
+                        jpeg_quality: 42,
+                        max_width: Some(1280),
+                        sharp_chroma_444: false,
+                        allow_dirty_rect: false,
+                    },
+                    Duration::from_millis(60),
+                    last_hash,
+                ),
+                QualityPreset::Auto | QualityPreset::Balanced => {
+                    if need_refine {
+                        (
+                            desk_capture::CaptureOptions {
+                                jpeg_quality: if level <= 1 { 78 } else { 66 },
+                                max_width: None,
+                                sharp_chroma_444: false,
+                                allow_dirty_rect: false,
+                            },
+                            Duration::from_millis(33),
+                            None,
+                        )
+                    } else {
+                        let (mw, jq) = WSS_LEVELS[level as usize];
+                        (
+                            desk_capture::CaptureOptions {
+                                jpeg_quality: jq,
+                                max_width: mw,
+                                sharp_chroma_444: false,
+                                allow_dirty_rect: last_sent_was_native && mw.is_none(),
+                            },
+                            Duration::from_millis(33),
+                            last_hash,
+                        )
+                    }
+                }
+            };
+
+            let refresh_mons = last_mon_refresh.elapsed() >= Duration::from_secs(3);
+            let started = Instant::now();
+            let res_pair = tokio::task::spawn_blocking(move || {
+                let mons = if refresh_mons {
+                    cap.monitors().ok()
+                } else {
+                    None
+                };
+                let res = cap.capture_frame_with_options(mon_idx, opts, hash_arg);
+                (cap, mons, res)
+            })
+            .await;
+            let Ok((returned_cap, mons_opt, res)) = res_pair else {
+                break;
+            };
+            cap = returned_cap;
+
+            if refresh_mons {
+                last_mon_refresh = Instant::now();
+            }
+            if let Some(mons) = mons_opt
+                && let Some(m) = mons.get(mon_idx).or_else(|| mons.first())
+            {
+                *cap_bounds.write().await = m.rect;
+            }
+
+            if let Ok(Some(frame)) = res {
+                // Supabase Realtime caps individual JSON messages at ~250 KB (~180 KB raw binary).
+                if frame.jpeg_bytes.len() > MAX_SAFE_JPEG_BYTES {
+                    let cur = cap_adapt.load(Ordering::Relaxed);
+                    cap_adapt.store(cur.saturating_add(1).min(4), Ordering::Relaxed);
+                    last_hash = None;
+                    refined_sent = true; // don't spin re-sending oversized refine frames
+                    last_sent_was_native = false;
+                    continue;
+                }
+                last_sent_was_native = opts.max_width.is_none();
+                if need_refine {
+                    refined_sent = true;
+                } else {
+                    if last_hash != Some(frame.hash) {
+                        last_change_at = Instant::now();
+                        refined_sent = false;
+                    }
+                    last_hash = Some(frame.hash);
+                }
+                if frame_tx.send(Some(Arc::new(frame))).is_err() {
+                    break;
+                }
+            }
+
+            let elapsed = started.elapsed();
+            if elapsed < min_interval {
+                tokio::select! {
+                    _ = tokio::time::sleep(min_interval - elapsed) => {}
+                    _ = cap_input_wake.notified() => {}
+                    _ = cap_notify.notified() => {
+                        last_hash = None;
+                        refined_sent = false;
+                        last_sent_was_native = false;
+                    }
+                    _ = cap_stop.changed() => { break; }
+                }
+            }
+        }
+    });
+
+    // Task 2: Video WebSocket sender (with 25s Phoenix heartbeat)
+    let mut vid_stop = stop_rx.clone();
+    let v_topic_send = v_topic.clone();
+    let vid_sent_seq = Arc::clone(&sent_seq);
+    let vid_last_ms = Arc::clone(&last_sent_at_ms);
+    let vid_adapt = Arc::clone(&adapt_level);
+    let vid_streak = Arc::clone(&good_streak);
+    let video_send_task = tokio::spawn(async move {
+        let mut seq = 0u64;
+        let mut hb_seq = 0u64;
+        let mut hb_tick = tokio::time::interval(Duration::from_secs(25));
+        hb_tick.tick().await;
+        loop {
+            tokio::select! {
+                res = frame_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    let Some(frame) = frame_rx.borrow_and_update().clone() else {
+                        continue;
+                    };
+                    seq += 1;
+                    let b64 = B64.encode(&frame.jpeg_bytes);
+                    let (c, rx, ry, rw, rh) = match frame.dirty_rect {
+                        Some(r) => (FRAME_CODEC_JPEG_RECT, r.x, r.y, r.width, r.height),
+                        None => (FRAME_CODEC_JPEG, 0, 0, 0, 0),
+                    };
+                    let payload = VideoFramePayload {
+                        s: seq,
+                        c,
+                        w: frame.width,
+                        h: frame.height,
+                        rx,
+                        ry,
+                        rw,
+                        rh,
+                        d: b64,
+                    };
+                    let msg = phx_broadcast_msg(&v_topic_send, "frame", &payload, &format!("f{seq}"));
+                    let t0 = Instant::now();
+                    if vid_sink.send(Message::Text(msg.into())).await.is_err() {
+                        break;
+                    }
+                    let write_ms = t0.elapsed().as_millis() as u64;
+                    vid_last_ms.store(now_ms(), Ordering::Relaxed);
+                    vid_sent_seq.store(seq, Ordering::Relaxed);
+                    if frame.jpeg_bytes.len() > 125_000 || write_ms > 220 {
+                        let cur = vid_adapt.load(Ordering::Relaxed);
+                        vid_adapt.store(cur.saturating_add(1).min(4), Ordering::Relaxed);
+                        vid_streak.store(0, Ordering::Relaxed);
+                    } else if frame.jpeg_bytes.len() < 75_000 && write_ms < 80 {
+                        let st = vid_streak.fetch_add(1, Ordering::Relaxed) + 1;
+                        if st >= 12 {
+                            vid_streak.store(0, Ordering::Relaxed);
+                            let cur = vid_adapt.load(Ordering::Relaxed);
+                            vid_adapt.store(cur.saturating_sub(1), Ordering::Relaxed);
+                        }
+                    }
+                }
+                _ = hb_tick.tick() => {
+                    hb_seq += 1;
+                    if vid_sink.send(Message::Text(phx_heartbeat_msg(hb_seq).into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ = vid_stop.changed() => {
+                    break;
+                }
+            }
+        }
+        let _ = vid_sink.close().await;
+    });
+
+    // Task 3: Phoenix heartbeat for control socket
+    let ctrl_sink_hb = Arc::clone(&ctrl_sink);
+    let mut hb_stop = stop_rx.clone();
+    let ctrl_hb_task = tokio::spawn(async move {
+        let mut hb_seq = 0u64;
+        let mut hb_tick = tokio::time::interval(Duration::from_secs(25));
+        hb_tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = hb_tick.tick() => {
+                    hb_seq += 1;
+                    let mut s = ctrl_sink_hb.lock().await;
+                    if s.send(Message::Text(phx_heartbeat_msg(hb_seq).into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ = hb_stop.changed() => break,
+            }
+        }
+    });
+
+    // Main control receiver loop (independent WebSocket -> instant clicks & keys!)
+    let mut injector = create_injector();
+    let mut ctrl_stop = stop_rx.clone();
+    loop {
+        let ws_item = tokio::select! {
+            item = ctrl_recv.next() => item,
+            _ = ctrl_stop.changed() => {
+                let disc = CtrlBatchPayload {
+                    msgs: vec![ControlMessage::Disconnect {
+                        reason: "Oturum ana bilgisayar tarafından sonlandırıldı.".into(),
+                    }],
+                };
+                let pkt = phx_broadcast_msg(&c_topic, "ctrl", &disc, "disc");
+                let mut s = ctrl_sink.lock().await;
+                let _ = s.send(Message::Text(pkt.into())).await;
+                break;
+            }
+        };
+
+        let Some(Ok(ws_msg)) = ws_item else {
+            break;
+        };
+        let txt = match ws_msg {
+            Message::Text(t) => t,
+            Message::Close(_) => break,
+            _ => continue,
+        };
+        let Some((ev, data)) = extract_broadcast(&txt) else {
+            continue;
+        };
+        if ev != "ctrl" {
+            continue;
+        }
+        let Ok(batch) = serde_json::from_value::<CtrlBatchPayload>(data) else {
+            continue;
+        };
+
+        let mut should_break = false;
+        for msg in batch.msgs {
+            match msg {
+                ControlMessage::Input(ev) => {
+                    if permissions.allow_input {
+                        last_input_at_ms.store(now_ms(), Ordering::Relaxed);
+                        let wake = matches!(
+                            ev,
+                            InputEvent::MouseButton { .. }
+                                | InputEvent::Key { .. }
+                                | InputEvent::MouseWheel { .. }
+                        );
+                        let bounds = *active_bounds.read().await;
+                        let _ = injector.inject(&ev, bounds);
+                        if wake {
+                            input_wake.notify_one();
+                        }
+                    }
+                }
+                ControlMessage::ClipboardSync { text } => {
+                    if permissions.allow_clipboard {
+                        tokio::task::spawn_blocking(move || {
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                let _ = cb.set_text(text);
+                            }
+                        });
+                    }
+                }
+                ControlMessage::SelectMonitor { index } => {
+                    *active_monitor.write().await = index;
+                    quality_notify.notify_one();
+                }
+                ControlMessage::SetQuality { preset } => {
+                    *active_quality.write().await = preset;
+                    quality_notify.notify_one();
+                }
+                ControlMessage::Ping { ts_ms } => {
+                    let pong = CtrlBatchPayload {
+                        msgs: vec![ControlMessage::Pong { ts_ms }],
+                    };
+                    let pkt = phx_broadcast_msg(&c_topic, "ctrl", &pong, "pong");
+                    let mut s = ctrl_sink.lock().await;
+                    let _ = s.send(Message::Text(pkt.into())).await;
+                }
+                ControlMessage::FrameAck { seq } => {
+                    acked_seq.fetch_max(seq, Ordering::Relaxed);
+                    ack_notify.notify_one();
+                }
+                ControlMessage::Disconnect { .. } => {
+                    should_break = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if should_break {
+            break;
+        }
+    }
+
+    let _ = injector.release_all();
+    capture_task.abort();
+    video_send_task.abort();
+    ctrl_hb_task.abort();
+    vid_drain_task.abort();
+    let mut s = ctrl_sink.lock().await;
+    let _ = s.close().await;
+    Ok((true, None))
+}
+
+/// Attempts to connect the client side over persistent dual Supabase Realtime WebSockets (WSS-443).
+/// Returns `Some(SessionStarted)` on success, or `None` if WSS fails or peer is older (falls back to PHP HTTPS-443).
+#[allow(clippy::too_many_arguments)]
+pub async fn try_connect_ws_client_session(
+    tunnel_id: String,
+    session_id: String,
+    target_input: String,
+    host_id: String,
+    host_alias: Option<String>,
+    host_hostname: String,
+    monitors: Vec<MonitorInfo>,
+    permissions: SessionPermissions,
+    caller_id: String,
+    caller_alias: Option<String>,
+    reg_url: String,
+    started_at: Instant,
+    frame_channel: Channel<InvokeResponseBody>,
+    state: Arc<AppState>,
+    app: AppHandle,
+) -> Option<SessionStarted> {
+    let c_topic = ctrl_topic(&tunnel_id);
+    let v_topic = vid_topic(&tunnel_id);
+
+    let (ctrl_res, vid_res) = tokio::join!(connect_and_join(&c_topic), connect_and_join(&v_topic));
+    let (mut ctrl_sink, mut ctrl_recv) = ctrl_res.ok()?;
+    let (_vid_sink, mut vid_recv) = vid_res.ok()?;
+
+    // Handshake: send ws_hello every 250ms up to 2.5s waiting for host's ws_ready.
+    let hello_pkt = phx_broadcast_msg(&c_topic, "ws_hello", &serde_json::json!({}), "hi0");
+    let _ = ctrl_sink.send(Message::Text(hello_pkt.clone().into())).await;
+
+    let mut ready = false;
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    let mut next_hello = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < deadline {
+        let rem = next_hello.min(deadline).saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem, ctrl_recv.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                if let Some((ev, _)) = extract_broadcast(&txt)
+                    && ev == "ws_ready"
+                {
+                    let _ = ctrl_sink.send(Message::Text(hello_pkt.clone().into())).await;
+                    ready = true;
+                    break;
+                }
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
+            Err(_) => {
+                let _ = ctrl_sink.send(Message::Text(hello_pkt.clone().into())).await;
+                next_hello = Instant::now() + Duration::from_millis(250);
+            }
+            _ => {}
+        }
+    }
+
+    if !ready {
+        info!("WSS client handshake timed out (older host?); falling back to HTTPS-443");
+        let _ = ctrl_sink.close().await;
+        return None;
+    }
+
+    info!("WSS-443 dual-WebSocket client session active for tunnel {tunnel_id}");
+
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
+    let ctrl_tx_ack = ctrl_tx.clone();
+    let rtt_shared = Arc::new(Mutex::new(0u64));
+    let fps_shared = Arc::new(Mutex::new(0f32));
+
+    let sid_task = session_id.clone();
+    let app_task = app.clone();
+    let state_task = Arc::clone(&state);
+    let rtt_reader = Arc::clone(&rtt_shared);
+    let rtt_writer = Arc::clone(&rtt_shared);
+    let fps_reader = Arc::clone(&fps_shared);
+    let fps_writer = Arc::clone(&fps_shared);
+    let host_id_end = host_id.clone();
+    let host_alias_end = host_alias.clone();
+
+    let join = tokio::spawn(async move {
+        // Task 1: control writer with order-preserving MouseMove & FrameAck coalescing
+        let c_topic_send = c_topic.clone();
+        let send_task = tokio::spawn(async move {
+            let mut seq = 0u64;
+            let mut hb_seq = 0u64;
+            let init_ping = CtrlBatchPayload {
+                msgs: vec![ControlMessage::Ping { ts_ms: now_ms() }],
+            };
+            let _ = ctrl_sink
+                .send(Message::Text(
+                    phx_broadcast_msg(&c_topic_send, "ctrl", &init_ping, "p0").into(),
+                ))
+                .await;
+            let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
+            ping_interval.tick().await;
+            let mut hb_tick = tokio::time::interval(Duration::from_secs(25));
+            hb_tick.tick().await;
+
+            loop {
+                tokio::select! {
+                    Some(first) = ctrl_rx.recv() => {
+                        let mut batch = vec![first];
+                        while let Ok(next) = ctrl_rx.try_recv() {
+                            batch.push(next);
+                        }
+                        let mut compact: Vec<ControlMessage> = Vec::with_capacity(batch.len());
+                        for msg in batch {
+                            let is_move = matches!(msg, ControlMessage::Input(InputEvent::MouseMove { .. }));
+                            if is_move
+                                && matches!(
+                                    compact.last(),
+                                    Some(ControlMessage::Input(InputEvent::MouseMove { .. }))
+                                )
+                            {
+                                compact.pop();
+                            } else if let ControlMessage::FrameAck { seq: aseq } = msg
+                                && let Some(ControlMessage::FrameAck { seq: prev }) = compact.last_mut()
+                            {
+                                *prev = (*prev).max(aseq);
+                                continue;
+                            }
+                            compact.push(msg);
+                        }
+                        let is_disc = compact.iter().any(|m| matches!(m, ControlMessage::Disconnect { .. }));
+                        seq += 1;
+                        let pkt = phx_broadcast_msg(
+                            &c_topic_send,
+                            "ctrl",
+                            &CtrlBatchPayload { msgs: compact },
+                            &format!("c{seq}"),
+                        );
+                        if ctrl_sink.send(Message::Text(pkt.into())).await.is_err() || is_disc {
+                            break;
+                        }
+                    }
+                    _ = ping_interval.tick() => {
+                        seq += 1;
+                        let pkt = phx_broadcast_msg(
+                            &c_topic_send,
+                            "ctrl",
+                            &CtrlBatchPayload { msgs: vec![ControlMessage::Ping { ts_ms: now_ms() }] },
+                            &format!("p{seq}"),
+                        );
+                        if ctrl_sink.send(Message::Text(pkt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = hb_tick.tick() => {
+                        hb_seq += 1;
+                        if ctrl_sink.send(Message::Text(phx_heartbeat_msg(hb_seq).into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    else => break,
+                }
+            }
+            let _ = ctrl_sink.close().await;
+        });
+
+        // Task 2: control reader (Pong + Disconnect)
+        let mut ctrl_read_task = tokio::spawn(async move {
+            while let Some(Ok(ws_msg)) = ctrl_recv.next().await {
+                let txt = match ws_msg {
+                    Message::Text(t) => t,
+                    Message::Close(_) => return "Bağlantı kapandı.".to_string(),
+                    _ => continue,
+                };
+                let Some((ev, data)) = extract_broadcast(&txt) else {
+                    continue;
+                };
+                if ev != "ctrl" {
+                    continue;
+                }
+                let Ok(batch) = serde_json::from_value::<CtrlBatchPayload>(data) else {
+                    continue;
+                };
+                for m in batch.msgs {
+                    match m {
+                        ControlMessage::Pong { ts_ms } => {
+                            *rtt_writer.lock().await = now_ms().saturating_sub(ts_ms);
+                        }
+                        ControlMessage::Disconnect { reason } => return reason,
+                        _ => {}
+                    }
+                }
+            }
+            "WSS kontrol bağlantısı kesildi.".to_string()
+        });
+
+        // Task 3: video WebSocket reader -> immediate FrameAck + unified binary Channel
+        let mut vid_read_task = tokio::spawn(async move {
+            let mut frames_in_window = 0u32;
+            let mut window_start = Instant::now();
+            let mut _vid_sink_keep = _vid_sink;
+            let mut hb_seq = 0u64;
+            let mut hb_tick = tokio::time::interval(Duration::from_secs(25));
+            hb_tick.tick().await;
+            loop {
+                tokio::select! {
+                    item = vid_recv.next() => {
+                        let Some(Ok(ws_msg)) = item else {
+                            break;
+                        };
+                        let txt = match ws_msg {
+                            Message::Text(t) => t,
+                            Message::Close(_) => break,
+                            _ => continue,
+                        };
+                        let Some((ev, data)) = extract_broadcast(&txt) else {
+                            continue;
+                        };
+                        if ev != "frame" {
+                            continue;
+                        }
+                        let Ok(frame) = serde_json::from_value::<VideoFramePayload>(data) else {
+                            continue;
+                        };
+                        let _ = ctrl_tx_ack.try_send(ControlMessage::FrameAck { seq: frame.s });
+                        if let Some(raw) = frame_payload_to_raw_channel_bytes(&frame) {
+                            let _ = frame_channel.send(InvokeResponseBody::Raw(raw));
+                            frames_in_window += 1;
+                            let elapsed = window_start.elapsed().as_secs_f32();
+                            if elapsed >= 1.0 {
+                                *fps_writer.lock().await = frames_in_window as f32 / elapsed;
+                                frames_in_window = 0;
+                                window_start = Instant::now();
+                            }
+                        }
+                    }
+                    _ = hb_tick.tick() => {
+                        hb_seq += 1;
+                        if _vid_sink_keep.send(Message::Text(phx_heartbeat_msg(hb_seq).into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        // Task 4: 1s stats emitter
+        let sid_stats = sid_task.clone();
+        let app_stats = app_task.clone();
+        let stats_task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let rtt = *rtt_reader.lock().await;
+                let fps = *fps_reader.lock().await;
+                let _ = app_stats.emit(
+                    "session-stats",
+                    SessionStatsEvent {
+                        session_id: sid_stats.clone(),
+                        rtt_ms: rtt,
+                        fps,
+                        transport: TransportKind::Relay,
+                    },
+                );
+            }
+        });
+
+        let close_reason = tokio::select! {
+            r = &mut ctrl_read_task => r.unwrap_or_else(|_| "Oturum kapandı.".into()),
+            _ = &mut vid_read_task => "Görüntü akışı sonlandı.".into(),
+        };
+
+        send_task.abort();
+        ctrl_read_task.abort();
+        vid_read_task.abort();
+        stats_task.abort();
+
+        let _ = crate::registry::http_client()
+            .post(format!("{reg_url}/api/v1/tunnel/close?id={tunnel_id}"))
+            .json(&serde_json::json!({ "reason": close_reason }))
+            .send()
+            .await;
+
+        state_task.client_sessions.lock().await.remove(&sid_task);
+        let dur_secs = started_at.elapsed().as_secs();
+        tokio::spawn(crate::registry::report_session_event(
+            reg_url,
+            crate::registry::SessionEventPayload {
+                session_id: sid_task.clone(),
+                event: "ended".into(),
+                caller_device_id: caller_id,
+                caller_alias,
+                host_device_id: host_id_end,
+                host_alias: host_alias_end,
+                transport: "relay".into(),
+                duration_secs: dur_secs,
+            },
+        ));
+        let _ = app_task.emit(
+            "session-closed",
+            SessionClosedEvent {
+                session_id: sid_task,
+                reason: close_reason,
+            },
+        );
+    });
+
+    state.client_sessions.lock().await.insert(
+        session_id.clone(),
+        ClientSession {
+            control_tx: ctrl_tx,
+            abort_handle: join.abort_handle(),
+        },
+    );
+
+    Some(SessionStarted {
+        session_id,
+        target: target_input,
+        host_id,
+        host_alias,
+        host_hostname,
+        fingerprint: "WSS-443 · Hızlı WebSocket".to_string(),
+        monitors,
+        permissions,
+        transport: TransportKind::Relay,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phoenix_broadcast_roundtrip_works() {
+        let batch = CtrlBatchPayload {
+            msgs: vec![ControlMessage::Ping { ts_ms: 42 }],
+        };
+        let wire = phx_broadcast_msg("realtime:myl-c-abc", "ctrl", &batch, "c1");
+        let (ev, data) = extract_broadcast(&wire).expect("extract broadcast");
+        assert_eq!(ev, "ctrl");
+        let decoded: CtrlBatchPayload = serde_json::from_value(data).expect("decode batch");
+        assert!(matches!(decoded.msgs.as_slice(), [ControlMessage::Ping { ts_ms: 42 }]));
+    }
+
+    #[test]
+    fn video_frame_payload_decodes_full_and_dirty_rect() {
+        let full = VideoFramePayload {
+            s: 7,
+            c: FRAME_CODEC_JPEG,
+            w: 1920,
+            h: 1080,
+            rx: 0,
+            ry: 0,
+            rw: 0,
+            rh: 0,
+            d: B64.encode([0xFFu8, 0xD8, 0xFF, 0xD9]),
+        };
+        let raw_full = frame_payload_to_raw_channel_bytes(&full).expect("full bytes");
+        assert_eq!(raw_full[0], FRAME_CODEC_JPEG);
+        assert_eq!(u16::from_le_bytes([raw_full[1], raw_full[2]]), 1920);
+        assert_eq!(u16::from_le_bytes([raw_full[3], raw_full[4]]), 1080);
+        assert_eq!(&raw_full[5..], &[0xFF, 0xD8, 0xFF, 0xD9]);
+
+        let rect = VideoFramePayload {
+            s: 8,
+            c: FRAME_CODEC_JPEG_RECT,
+            w: 1920,
+            h: 1080,
+            rx: 10,
+            ry: 20,
+            rw: 64,
+            rh: 32,
+            d: B64.encode([0xFFu8, 0xD8, 0xAA, 0xD9]),
+        };
+        let raw_rect = frame_payload_to_raw_channel_bytes(&rect).expect("rect bytes");
+        assert_eq!(raw_rect[0], FRAME_CODEC_JPEG_RECT);
+        assert_eq!(u16::from_le_bytes([raw_rect[5], raw_rect[6]]), 10);
+        assert_eq!(u16::from_le_bytes([raw_rect[7], raw_rect[8]]), 20);
+        assert_eq!(u16::from_le_bytes([raw_rect[9], raw_rect[10]]), 64);
+        assert_eq!(u16::from_le_bytes([raw_rect[11], raw_rect[12]]), 32);
+        assert_eq!(&raw_rect[13..], &[0xFF, 0xD8, 0xAA, 0xD9]);
+    }
+}

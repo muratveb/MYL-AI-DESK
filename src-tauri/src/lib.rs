@@ -8,6 +8,7 @@ pub mod registry;
 pub mod state;
 pub mod updater;
 pub mod webview2_shim;
+pub mod ws_relay;
 
 use std::path::PathBuf;
 use std::sync::Arc;

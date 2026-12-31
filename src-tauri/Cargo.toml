@@ -22,11 +22,13 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 arboard.workspace = true
+base64.workspace = true
 desk-capture.workspace = true
 desk-core.workspace = true
 desk-crypto.workspace = true
 desk-input.workspace = true
 desk-net.workspace = true
+futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 iroh.workspace = true
@@ -36,6 +38,7 @@ serde_json.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true

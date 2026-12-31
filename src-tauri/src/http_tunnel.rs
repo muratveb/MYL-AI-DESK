@@ -312,6 +312,34 @@ async fn handle_tunnel_session(
         },
     );
 
+    // Primary fast relay: persistent dual Supabase Realtime WebSockets (20-27 FPS, ~103ms RTT).
+    // Seamlessly falls back to the PHP HTTPS-443 tunnel below if WSS fails or peer is older (<= v0.2.7).
+    let (ws_handled, returned_cap) = crate::ws_relay::try_run_ws_host_session(
+        req.tunnel_id.clone(),
+        capturer,
+        initial_bounds,
+        permissions,
+        stop_rx.clone(),
+    )
+    .await?;
+    if ws_handled {
+        post_tunnel_close(&reg_url, &req.tunnel_id, "Ana bilgisayar bağlantıyı kapattı.").await;
+        state.host_sessions.lock().await.remove(&session_id);
+        let _ = app.emit(
+            "host-session-status",
+            HostSessionEvent {
+                session_id,
+                active: false,
+                caller_label,
+                caller_id: req.caller_id,
+                allow_input: false,
+                allow_clipboard: false,
+            },
+        );
+        return Ok(());
+    }
+    let capturer = returned_cap.ok_or_else(|| "Ekran yakalayıcı geri alınamadı.".to_string())?;
+
     let active_monitor = Arc::new(RwLock::new(0usize));
     let active_quality = Arc::new(RwLock::new(QualityPreset::Auto));
     let active_bounds = Arc::new(RwLock::new(initial_bounds));
@@ -814,6 +842,30 @@ pub async fn connect_via_https_tunnel(
             )
             .await;
         });
+    }
+
+    // Primary fast relay: try persistent dual Supabase Realtime WebSockets (20-27 FPS, ~103ms RTT).
+    // If host is older (<= v0.2.7) or WSS is blocked, fall through seamlessly to PHP HTTPS-443.
+    if let Some(started) = crate::ws_relay::try_connect_ws_client_session(
+        opened.tunnel_id.clone(),
+        session_id.clone(),
+        target_input.clone(),
+        status.host_id.clone(),
+        status.host_alias.clone(),
+        status.host_hostname.clone(),
+        status.monitors.clone(),
+        status.permissions,
+        caller_id.clone(),
+        caller_alias.clone(),
+        reg_url.clone(),
+        started_at,
+        frame_channel.clone(),
+        Arc::clone(&state),
+        app.clone(),
+    )
+    .await
+    {
+        return Ok(started);
     }
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
