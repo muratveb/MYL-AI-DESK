@@ -162,6 +162,64 @@ fn cleanup_legacy_empty_folders(data: &mut VaultData) -> bool {
     false
 }
 
+pub fn norm_peer_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn same_recent_peer(
+    a: &desk_core::RecentSession,
+    target: &str,
+    device_id: Option<&str>,
+    alias: Option<&str>,
+) -> bool {
+    let nt = norm_peer_key(target);
+    let nid = device_id.map(norm_peer_key).filter(|s| !s.is_empty());
+    let nal = alias.map(norm_peer_key).filter(|s| !s.is_empty());
+
+    let a_t = norm_peer_key(&a.target);
+    let a_id = a.device_id.as_deref().map(norm_peer_key).filter(|s| !s.is_empty());
+    let a_al = a.alias.as_deref().map(norm_peer_key).filter(|s| !s.is_empty());
+
+    if let (Some(id1), Some(id2)) = (&a_id, &nid)
+        && id1 == id2
+    {
+        return true;
+    }
+    if let (Some(al1), Some(al2)) = (&a_al, &nal)
+        && al1 == al2
+    {
+        return true;
+    }
+    a_t == nt
+        || nid.as_deref().is_some_and(|id| a_t == id)
+        || nal.as_deref().is_some_and(|al| a_t == al)
+        || a_id.as_deref().is_some_and(|id| id == nt)
+        || a_al.as_deref().is_some_and(|al| al == nt)
+}
+
+pub fn deduplicate_recent(list: &mut Vec<desk_core::RecentSession>) -> bool {
+    let orig_len = list.len();
+    list.sort_by(|a, b| b.connected_at_ms.cmp(&a.connected_at_ms));
+    let mut kept: Vec<desk_core::RecentSession> = Vec::with_capacity(list.len());
+    for item in list.drain(..) {
+        if !kept.iter().any(|existing| {
+            same_recent_peer(
+                existing,
+                &item.target,
+                item.device_id.as_deref(),
+                item.alias.as_deref(),
+            )
+        }) {
+            kept.push(item);
+        }
+    }
+    *list = kept;
+    list.len() != orig_len
+}
+
 impl AppState {
     pub fn init(data_dir: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&data_dir).map_err(|e| format!("Veri klasörü oluşturulamadı: {e}"))?;
@@ -184,7 +242,8 @@ impl AppState {
                 Ok(VaultMode::DeviceKey) => match decrypt_vault(&bytes, &device_key) {
                     Ok((mode, mut data)) => {
                         need_save = cleanup_legacy_empty_folders(&mut data)
-                            | migrate_legacy_registry_url(&mut data);
+                            | migrate_legacy_registry_url(&mut data)
+                            | deduplicate_recent(&mut data.recent);
                         VaultState {
                             mode,
                             locked: false,
@@ -795,6 +854,27 @@ impl AppState {
         Ok(())
     }
 
+    pub async fn disconnect_all_sessions(&self) {
+        let host_senders: Vec<watch::Sender<bool>> = {
+            let mut guard = self.host_sessions.lock().await;
+            guard.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in host_senders {
+            let _ = tx.send(true);
+        }
+
+        let clients: Vec<ClientSession> = {
+            let mut guard = self.client_sessions.lock().await;
+            guard.drain().map(|(_, cs)| cs).collect()
+        };
+        for cs in clients {
+            let _ = cs.control_tx.try_send(desk_core::ControlMessage::Disconnect {
+                reason: "Oturum sistem tepsisinden sonlandırıldı.".into(),
+            });
+            cs.abort_handle.abort();
+        }
+    }
+
     pub fn record_recent_session(
         &self,
         target: String,
@@ -802,15 +882,18 @@ impl AppState {
         device_id: Option<String>,
         alias: Option<String>,
     ) {
+        let canonical_target = alias.clone().unwrap_or(target);
         if let Ok(mut v) = self.vault.write() {
             if v.locked {
                 return;
             }
-            v.data.recent.retain(|r| r.target != target);
+            v.data.recent.retain(|r| {
+                !same_recent_peer(r, &canonical_target, device_id.as_deref(), alias.as_deref())
+            });
             v.data.recent.insert(
                 0,
                 desk_core::RecentSession {
-                    target,
+                    target: canonical_target,
                     display_name,
                     device_id,
                     alias,

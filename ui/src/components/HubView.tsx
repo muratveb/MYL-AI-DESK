@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import type {
   AppSettings,
+  DeviceOnlineStatus,
   IdentityView,
   InstallStatus,
   NetworkPeerView,
@@ -36,6 +37,7 @@ interface Props {
   devices: SavedDevice[];
   recent: RecentSession[];
   networkPeers: NetworkPeerView[];
+  peerStatuses: Record<string, DeviceOnlineStatus>;
   quickInputRef: React.RefObject<HTMLInputElement | null>;
   onConnect: (target: string, label: string, tone?: string, password?: string | null) => void;
   onEditAlias: () => void;
@@ -69,6 +71,21 @@ function timeAgo(ms: number) {
   return `${Math.floor(diff / 86400)} g önce`;
 }
 
+function fmtLastConnected(ms: number) {
+  const d = new Date(ms);
+  const now = new Date();
+  const hhmm = d.toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" });
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return `${hhmm} · ${timeAgo(ms)}`;
+  }
+  const ddmm = d.toLocaleDateString("tr-TR", { day: "2-digit", month: "2-digit" });
+  return `${ddmm} ${hhmm}`;
+}
+
 export const HubView: React.FC<Props> = ({
   identity,
   network,
@@ -77,6 +94,7 @@ export const HubView: React.FC<Props> = ({
   devices,
   recent,
   networkPeers,
+  peerStatuses,
   quickInputRef,
   onConnect,
   onEditAlias,
@@ -132,17 +150,37 @@ export const HubView: React.FC<Props> = ({
     });
   };
 
-  const isPeerOnline = (rawTarget: string, deviceId?: string | null) => {
+  const getPeerOnlineState = (rawTarget: string, deviceId?: string | null): boolean | null => {
     const nt = normKey(rawTarget);
     const nid = deviceId ? normKey(deviceId) : null;
-    return networkPeers.some(
-      (p) =>
-        p.online &&
-        (p.device_id === nt ||
-          (nid !== null && p.device_id === nid) ||
-          (p.alias && normKey(p.alias) === nt) ||
-          p.endpoint_id.toLowerCase() === nt),
-    );
+    if (
+      networkPeers.some(
+        (p) =>
+          p.online &&
+          (p.device_id === nt ||
+            (nid !== null && p.device_id === nid) ||
+            (p.alias && normKey(p.alias) === nt) ||
+            p.endpoint_id.toLowerCase() === nt),
+      )
+    ) {
+      return true;
+    }
+    const entries = Object.entries(peerStatuses);
+    if (entries.length === 0) return null;
+    for (const [key, st] of entries) {
+      const nk = normKey(key);
+      const sd = st.device_id ? normKey(st.device_id) : null;
+      const sa = st.alias ? normKey(st.alias) : null;
+      if (
+        nk === nt ||
+        (nid !== null && nk === nid) ||
+        (sd !== null && (sd === nt || (nid !== null && sd === nid))) ||
+        (sa !== null && sa === nt)
+      ) {
+        return st.online;
+      }
+    }
+    return false;
   };
 
   const q = listFilter.trim().toLowerCase();
@@ -505,7 +543,7 @@ export const HubView: React.FC<Props> = ({
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
                 {filteredFavorites.map((dev) => {
-                  const online = isPeerOnline(dev.target);
+                  const onlineState = getPeerOnlineState(dev.target);
                   return (
                     <div
                       key={dev.id}
@@ -537,11 +575,28 @@ export const HubView: React.FC<Props> = ({
                       <div className="flex items-center justify-between pt-2 border-t border-white/[0.05]">
                         <div className="flex items-center gap-2 text-[11px]">
                           <span
-                            className="w-2 h-2 rounded-full lamp"
-                            data-level={online ? "online" : "unknown"}
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              onlineState === true
+                                ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]"
+                                : onlineState === false
+                                  ? "bg-red-500 shadow-[0_0_6px_rgba(239,68,68,0.65)]"
+                                  : "bg-slate-600"
+                            }`}
                           />
-                          <span className={online ? "text-emerald-300" : "text-slate-500"}>
-                            {online ? t.onlineOnLan : "Kayıtlı"}
+                          <span
+                            className={
+                              onlineState === true
+                                ? "text-emerald-300"
+                                : onlineState === false
+                                  ? "text-red-400/90"
+                                  : "text-slate-500"
+                            }
+                          >
+                            {onlineState === true
+                              ? "Çevrimiçi"
+                              : onlineState === false
+                                ? "Çevrimdışı"
+                                : "Kayıtlı"}
                           </span>
                           {dev.saved_password && (
                             <span className="text-sky-400" title="Kayıtlı şifre var">
@@ -604,9 +659,9 @@ export const HubView: React.FC<Props> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
                 {filteredRecent.map((item) => {
                   const fav = isFavorite(item.target, item.device_id);
-                  const online = isPeerOnline(item.target, item.device_id);
+                  const onlineState = getPeerOnlineState(item.target, item.device_id);
                   return (
-                    <div key={item.target} className="hub-card rounded-xl p-4 flex flex-col gap-3">
+                    <div key={`${item.device_id || item.target}`} className="hub-card rounded-xl p-4 flex flex-col gap-3">
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-2.5 min-w-0">
                           <div className="w-9 h-9 rounded-lg bg-sky-500/10 border border-sky-400/20 flex items-center justify-center text-sky-300 shrink-0">
@@ -635,12 +690,41 @@ export const HubView: React.FC<Props> = ({
                       </div>
 
                       <div className="flex items-center justify-between pt-2 border-t border-white/[0.05]">
-                        <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                        <div className="flex items-center gap-2 text-[11px] min-w-0">
                           <span
-                            className="w-2 h-2 rounded-full lamp"
-                            data-level={online ? "online" : "unknown"}
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              onlineState === true
+                                ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]"
+                                : onlineState === false
+                                  ? "bg-red-500 shadow-[0_0_6px_rgba(239,68,68,0.65)]"
+                                  : "bg-slate-600"
+                            }`}
+                            title={
+                              onlineState === true
+                                ? "Çevrimiçi"
+                                : onlineState === false
+                                  ? "Çevrimdışı"
+                                  : "Kontrol ediliyor"
+                            }
                           />
-                          <span>{timeAgo(item.connected_at_ms)}</span>
+                          <span
+                            className={
+                              onlineState === true
+                                ? "text-emerald-300 shrink-0"
+                                : onlineState === false
+                                  ? "text-red-400/90 shrink-0"
+                                  : "text-slate-500 shrink-0"
+                            }
+                          >
+                            {onlineState === true
+                              ? "Çevrimiçi"
+                              : onlineState === false
+                                ? "Çevrimdışı"
+                                : ""}
+                          </span>
+                          <span className="text-slate-500 truncate">
+                            {fmtLastConnected(item.connected_at_ms)}
+                          </span>
                         </div>
                         <button
                           onClick={() => onConnect(item.target, item.display_name, "#38bdf8")}

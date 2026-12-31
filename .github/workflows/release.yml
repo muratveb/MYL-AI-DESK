@@ -1,0 +1,47 @@
+name: Release MYL AI DESK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Desktop UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Windows Release EXE
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path src-tauri/Cargo.toml
+          $targetDir = if (Test-Path "C:/Users/mrtyl/AppData/Local/myl-ai-desk-target/release/myl-ai-desk.exe") {
+            "C:/Users/mrtyl/AppData/Local/myl-ai-desk-target/release/myl-ai-desk.exe"
+          } else {
+            "target/release/myl-ai-desk.exe"
+          }
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          Copy-Item -Force $targetDir dist-release/MYL-AI-DESK.exe
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-release/MYL-AI-DESK.exe
+          generate_release_notes: true

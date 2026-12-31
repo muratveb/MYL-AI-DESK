@@ -434,3 +434,42 @@ pub async fn send_device_reply(
         .await
         .map_err(|e| format!("Sunucu yanıtı okunamadı: {e}"))
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceOnlineStatus {
+    pub online: bool,
+    #[serde(default)]
+    pub last_seen_ms: Option<u64>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub alias: Option<String>,
+}
+
+pub async fn check_devices_status(
+    registry_url: &str,
+    targets: Vec<String>,
+) -> std::collections::HashMap<String, DeviceOnlineStatus> {
+    let b = base(registry_url);
+    if b.is_empty() || targets.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    #[derive(Deserialize)]
+    struct Reply {
+        #[serde(default)]
+        statuses: std::collections::HashMap<String, DeviceOnlineStatus>,
+    }
+    match http_client()
+        .post(format!("{b}/api/v1/devices/status"))
+        .json(&serde_json::json!({ "targets": targets }))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<Reply>()
+            .await
+            .map(|r| r.statuses)
+            .unwrap_or_default(),
+        _ => std::collections::HashMap::new(),
+    }
+}

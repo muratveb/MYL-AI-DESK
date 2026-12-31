@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 
 use desk_capture::create_capturer;
 use desk_core::{
-    AuthPayload, ControlMessage, MonitorRect, PROTOCOL_VERSION, QualityPreset, SessionPermissions,
+    AuthPayload, ControlMessage, MonitorRect, PROTOCOL_VERSION, QualityPreset,
+    REASON_INVALID_PASSWORD_PREFIX, REASON_PASSWORD_REQUIRED, SessionPermissions,
     safety_fingerprint_from_pubkey,
 };
 use desk_crypto::verify_unattended_password;
@@ -102,6 +103,7 @@ async fn handle_incoming_connection(
     }
 
     let settings = state.current_settings();
+    let has_unattended = settings.allow_unattended && settings.unattended_password_hash.is_some();
     let mut permissions = SessionPermissions {
         allow_input: true,
         allow_clipboard: true,
@@ -109,64 +111,80 @@ async fn handle_incoming_connection(
     let mut accepted = false;
     let mut reject_reason: Option<String> = None;
 
-    // 1. Check unattended password if provided and enabled.
-    if let AuthPayload::UnattendedPassword { password } = &auth {
-        let mut limiter = state.auth_limiter.lock().await;
-        if limiter.is_locked() {
-            reject_reason = Some("Çok fazla hatalı deneme. 30 sn bekleyin.".into());
-        } else if settings.allow_unattended {
-            if let Some(hash) = &settings.unattended_password_hash
-                && verify_unattended_password(password, hash)
-            {
-                limiter.record_success();
+    match &auth {
+        AuthPayload::UnattendedPassword { password } => {
+            let mut limiter = state.auth_limiter.lock().await;
+            if limiter.is_locked() {
+                reject_reason = Some(format!(
+                    "{REASON_INVALID_PASSWORD_PREFIX}Çok fazla hatalı deneme. 30 sn bekleyin."
+                ));
+            } else if has_unattended {
+                if let Some(hash) = &settings.unattended_password_hash
+                    && verify_unattended_password(password, hash)
+                {
+                    limiter.record_success();
+                    accepted = true;
+                } else {
+                    limiter.record_failure();
+                    reject_reason = Some(format!(
+                        "{REASON_INVALID_PASSWORD_PREFIX}Gözetimsiz erişim şifresi hatalı."
+                    ));
+                }
+            } else {
+                reject_reason = Some("Bu cihazda gözetimsiz erişim kapalı.".into());
+            }
+        }
+        AuthPayload::Interactive if has_unattended => {
+            // Host has unattended password configured — ask caller for password instead of popping manual consent!
+            reject_reason = Some(REASON_PASSWORD_REQUIRED.to_string());
+        }
+        AuthPayload::Interactive | AuthPayload::ManualConsent => {
+            if !settings.require_consent {
                 accepted = true;
             } else {
-                limiter.record_failure();
-                reject_reason = Some("Gözetimsiz erişim şifresi hatalı.".into());
-            }
-        } else {
-            reject_reason = Some("Bu cihazda gözetimsiz erişim kapalı.".into());
-        }
-    }
+                let request_id = Uuid::new_v4().to_string();
+                let (tx, rx) = oneshot::channel::<IncomingDecision>();
+                state
+                    .pending_incoming
+                    .lock()
+                    .await
+                    .insert(request_id.clone(), tx);
 
-    // 2. Interactive consent prompt if not already accepted and no hard auth failure.
-    if !accepted && reject_reason.is_none() {
-        if !settings.require_consent {
-            accepted = true;
-        } else {
-            let request_id = Uuid::new_v4().to_string();
-            let (tx, rx) = oneshot::channel::<IncomingDecision>();
-            state
-                .pending_incoming
-                .lock()
-                .await
-                .insert(request_id.clone(), tx);
-
-            let _ = app.emit(
-                "incoming-request",
-                IncomingRequestPayload {
-                    request_id: request_id.clone(),
-                    caller_id: caller_id.clone(),
-                    caller_alias: caller_alias.clone(),
-                    caller_hostname: caller_hostname.clone(),
-                    fingerprint,
-                },
-            );
-
-            let decision = tokio::time::timeout(Duration::from_secs(60), rx).await;
-            state.pending_incoming.lock().await.remove(&request_id);
-
-            match decision {
-                Ok(Ok(dec)) if dec.accepted => {
-                    accepted = true;
-                    permissions.allow_input = dec.allow_input;
-                    permissions.allow_clipboard = dec.allow_clipboard;
+                {
+                    use tauri::Manager;
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.unminimize();
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
                 }
-                Ok(Ok(_)) => {
-                    reject_reason = Some("Kullanıcı bağlantı isteğini reddetti.".into());
-                }
-                _ => {
-                    reject_reason = Some("Bağlantı onayı zaman aşımına uğradı.".into());
+
+                let _ = app.emit(
+                    "incoming-request",
+                    IncomingRequestPayload {
+                        request_id: request_id.clone(),
+                        caller_id: caller_id.clone(),
+                        caller_alias: caller_alias.clone(),
+                        caller_hostname: caller_hostname.clone(),
+                        fingerprint,
+                    },
+                );
+
+                let decision = tokio::time::timeout(Duration::from_secs(60), rx).await;
+                state.pending_incoming.lock().await.remove(&request_id);
+
+                match decision {
+                    Ok(Ok(dec)) if dec.accepted => {
+                        accepted = true;
+                        permissions.allow_input = dec.allow_input;
+                        permissions.allow_clipboard = dec.allow_clipboard;
+                    }
+                    Ok(Ok(_)) => {
+                        reject_reason = Some("Kullanıcı bağlantı isteğini reddetti.".into());
+                    }
+                    _ => {
+                        reject_reason = Some("Bağlantı onayı zaman aşımına uğradı.".into());
+                    }
                 }
             }
         }
@@ -254,38 +272,82 @@ async fn handle_incoming_connection(
     let active_monitor = Arc::new(RwLock::new(0usize));
     let active_quality = Arc::new(RwLock::new(settings.default_quality));
     let active_bounds = Arc::new(RwLock::new(initial_bounds));
+    let quality_notify = Arc::new(tokio::sync::Notify::new());
     let send_lock = Arc::new(tokio::sync::Mutex::new(ctrl_send));
 
-    // Video sender task (uni-di QUIC stream)
+    // Pipelined capture + concurrent QUIC send (latest frame wins, zero lag buildup!)
+    let (frame_tx, mut frame_rx) =
+        tokio::sync::watch::channel::<Option<Arc<desk_capture::CapturedFrame>>>(None);
     let mut video_send = conn
         .open_uni()
         .await
         .map_err(|e| format!("Video uni-stream open failed: {e}"))?;
-    let mut video_stop = stop_rx.clone();
+    let mut cap_stop = stop_rx.clone();
     let vid_monitor = Arc::clone(&active_monitor);
     let vid_quality = Arc::clone(&active_quality);
     let vid_bounds = Arc::clone(&active_bounds);
+    let cap_notify = Arc::clone(&quality_notify);
 
-    let video_task = tokio::spawn(async move {
+    let capture_task = tokio::spawn(async move {
         let mut cap = capturer;
         let mut last_hash: Option<[u8; 32]> = None;
+        let mut last_change_at = Instant::now();
+        let mut refined_sent = false;
         let mut last_sent = Instant::now() - Duration::from_secs(10);
         let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
 
         loop {
-            if *video_stop.borrow() {
+            if *cap_stop.borrow() {
                 break;
             }
             let mon_idx = *vid_monitor.read().await;
             let quality = *vid_quality.read().await;
-            let frame_interval = Duration::from_millis((1000 / quality.target_fps()).max(33));
-            let max_w = match quality {
-                QualityPreset::High => None,
-                QualityPreset::LowBandwidth => Some(1280),
-                _ => Some(1600),
+            let frame_interval = Duration::from_millis((1000 / quality.target_fps()).max(25));
+            let need_heartbeat = last_sent.elapsed() > Duration::from_millis(1800);
+            let need_refine = matches!(quality, QualityPreset::Auto | QualityPreset::Balanced)
+                && !refined_sent
+                && last_hash.is_some()
+                && last_change_at.elapsed() >= Duration::from_millis(220);
+
+            let (opts, hash_arg) = match quality {
+                QualityPreset::High => (
+                    desk_capture::CaptureOptions {
+                        jpeg_quality: 90,
+                        max_width: None,
+                        sharp_chroma_444: true,
+                    },
+                    if need_heartbeat { None } else { last_hash },
+                ),
+                QualityPreset::LowBandwidth => (
+                    desk_capture::CaptureOptions {
+                        jpeg_quality: 55,
+                        max_width: Some(1280),
+                        sharp_chroma_444: false,
+                    },
+                    if need_heartbeat { None } else { last_hash },
+                ),
+                QualityPreset::Auto | QualityPreset::Balanced => {
+                    if need_refine {
+                        (
+                            desk_capture::CaptureOptions {
+                                jpeg_quality: 90,
+                                max_width: None,
+                                sharp_chroma_444: true,
+                            },
+                            None,
+                        )
+                    } else {
+                        (
+                            desk_capture::CaptureOptions {
+                                jpeg_quality: 74,
+                                max_width: None,
+                                sharp_chroma_444: false,
+                            },
+                            if need_heartbeat { None } else { last_hash },
+                        )
+                    }
+                }
             };
-            let need_heartbeat = last_sent.elapsed() > Duration::from_millis(1500);
-            let hash_arg = if need_heartbeat { None } else { last_hash };
             let refresh_mons = last_mon_refresh.elapsed() >= Duration::from_secs(3);
 
             let started = Instant::now();
@@ -295,7 +357,7 @@ async fn handle_incoming_connection(
                 } else {
                     None
                 };
-                let res = cap.capture_frame_if_changed(mon_idx, quality, hash_arg, max_w);
+                let res = cap.capture_frame_with_options(mon_idx, opts, hash_arg);
                 (cap, mons, res)
             })
             .await;
@@ -316,25 +378,22 @@ async fn handle_incoming_connection(
 
             match res {
                 Ok(Some(frame)) => {
-                    last_hash = Some(frame.hash);
-                    last_sent = Instant::now();
-                    if write_frame(
-                        &mut video_send,
-                        frame.width,
-                        frame.height,
-                        now_ms(),
-                        &frame.jpeg_bytes,
-                    )
-                    .await
-                    .is_err()
-                    {
-                        break;
+                    if need_refine {
+                        refined_sent = true;
+                    } else {
+                        if last_hash != Some(frame.hash) {
+                            last_change_at = Instant::now();
+                            refined_sent = false;
+                        }
+                        last_hash = Some(frame.hash);
                     }
+                    last_sent = Instant::now();
+                    let _ = frame_tx.send(Some(Arc::new(frame)));
                 }
                 Ok(None) => {}
                 Err(e) => {
                     warn!("Screen capture error: {e}");
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }
 
@@ -342,8 +401,43 @@ async fn handle_incoming_connection(
             if elapsed < frame_interval {
                 tokio::select! {
                     _ = tokio::time::sleep(frame_interval - elapsed) => {}
-                    _ = video_stop.changed() => { break; }
+                    _ = cap_notify.notified() => {
+                        last_hash = None;
+                        refined_sent = false;
+                    }
+                    _ = cap_stop.changed() => { break; }
                 }
+            }
+        }
+    });
+
+    let mut send_stop = stop_rx.clone();
+    let video_send_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                res = frame_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                _ = send_stop.changed() => {
+                    break;
+                }
+            }
+            let Some(frame) = frame_rx.borrow_and_update().clone() else {
+                continue;
+            };
+            if write_frame(
+                &mut video_send,
+                frame.width,
+                frame.height,
+                now_ms(),
+                &frame.jpeg_bytes,
+            )
+            .await
+            .is_err()
+            {
+                break;
             }
         }
     });
@@ -385,9 +479,11 @@ async fn handle_incoming_connection(
             }
             ControlMessage::SelectMonitor { index } => {
                 *active_monitor.write().await = index;
+                quality_notify.notify_one();
             }
             ControlMessage::SetQuality { preset } => {
                 *active_quality.write().await = preset;
+                quality_notify.notify_one();
             }
             ControlMessage::Ping { ts_ms } => {
                 let mut s = send_lock.lock().await;
@@ -399,7 +495,8 @@ async fn handle_incoming_connection(
     }
 
     let _ = injector.release_all();
-    video_task.abort();
+    capture_task.abort();
+    video_send_task.abort();
     state.host_sessions.lock().await.remove(&session_id);
     let _ = app.emit(
         "host-session-status",

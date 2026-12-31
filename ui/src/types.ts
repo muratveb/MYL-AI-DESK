@@ -167,6 +167,23 @@ export interface AdminMessage {
   created_at_ms: number;
 }
 
+export interface DeviceOnlineStatus {
+  online: boolean;
+  last_seen_ms: number | null;
+  device_id: string | null;
+  alias: string | null;
+}
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  notes: string;
+  download_url: string | null;
+  published_at: string | null;
+  source: string;
+}
+
 export interface BootstrapState {
   identity: IdentityView;
   network: NetworkStatus;

@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 pub const ALPN: &[u8] = b"myl-ai-desk/v1";
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const FRAME_CODEC_JPEG: u8 = 1;
+pub const REASON_PASSWORD_REQUIRED: &str = "PASSWORD_REQUIRED";
+pub const REASON_INVALID_PASSWORD_PREFIX: &str = "INVALID_PASSWORD:";
 
 /// Physical monitor information reported by the host OS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,24 +38,26 @@ pub enum QualityPreset {
 impl QualityPreset {
     pub fn jpeg_quality(self) -> u8 {
         match self {
-            Self::High => 82,
-            Self::Auto | Self::Balanced => 62,
-            Self::LowBandwidth => 40,
+            Self::High => 90,
+            Self::Auto => 80,
+            Self::Balanced => 76,
+            Self::LowBandwidth => 55,
         }
     }
 
     pub fn scale_factor(self) -> f32 {
         match self {
             Self::High | Self::Auto | Self::Balanced => 1.0,
-            Self::LowBandwidth => 0.65,
+            Self::LowBandwidth => 0.75,
         }
     }
 
     pub fn target_fps(self) -> u64 {
         match self {
-            Self::High => 24,
-            Self::Auto | Self::Balanced => 20,
-            Self::LowBandwidth => 15,
+            Self::High => 30,
+            Self::Auto => 25,
+            Self::Balanced => 24,
+            Self::LowBandwidth => 18,
         }
     }
 }
@@ -86,6 +90,7 @@ impl Default for SessionPermissions {
 pub enum AuthPayload {
     Interactive,
     UnattendedPassword { password: String },
+    ManualConsent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

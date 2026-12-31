@@ -7,6 +7,7 @@ import type {
   AppSettings,
   BootstrapState,
   ConnectErrorPayload,
+  DeviceOnlineStatus,
   HostSessionEvent,
   IncomingRequestPayload,
   NetworkPeerView,
@@ -16,6 +17,7 @@ import type {
   SavedDevice,
   SessionClosedEvent,
   SessionStatsEvent,
+  UpdateInfo,
 } from "./types";
 import { TitleTabBar } from "./components/TitleTabBar";
 import { HubView } from "./components/HubView";
@@ -29,6 +31,7 @@ import {
   IdentityMismatchModal,
   IncomingModal,
   InstallModal,
+  PasswordPromptModal,
   SettingsModal,
   VaultUnlockModal,
 } from "./components/Modals";
@@ -47,6 +50,18 @@ export default function App() {
   const [showInstallModal, setShowInstallModal] = useState(false);
   const [adminMessages, setAdminMessages] = useState<AdminMessage[]>([]);
   const [showAdminChat, setShowAdminChat] = useState(false);
+  const [peerStatuses, setPeerStatuses] = useState<Record<string, DeviceOnlineStatus>>({});
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [updatingApp, setUpdatingApp] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [passwordPrompt, setPasswordPrompt] = useState<{
+    target: string;
+    label: string;
+    tone: string;
+    error: string | null;
+    remember: boolean;
+  } | null>(null);
   const [editingDevice, setEditingDevice] = useState<SavedDevice | null | undefined>(undefined);
   const [mismatch, setMismatch] = useState<{
     target: string;
@@ -60,6 +75,7 @@ export default function App() {
   const canvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const sessionToTabRef = useRef<Map<string, string>>(new Map());
   const decodingRef = useRef<Map<string, boolean>>(new Map());
+  const pendingFrameRef = useRef<Map<string, ArrayBuffer>>(new Map());
 
   const registerCanvas = useCallback((tabId: string, canvas: HTMLCanvasElement | null) => {
     if (canvas) {
@@ -75,7 +91,7 @@ export default function App() {
     return st;
   }, []);
 
-  // Initial load — NO periodic polling! Backend pushes `lan-peers-updated` only on real changes.
+  // Initial load — NO periodic LAN polling! Backend pushes `lan-peers-updated` only on real changes.
   useEffect(() => {
     void refreshBootstrap().then((st) => {
       if (!st.vault_locked && !st.identity.alias && !st.settings.alias_prompt_done) {
@@ -83,6 +99,47 @@ export default function App() {
       }
     });
   }, [refreshBootstrap]);
+
+  // Auto-check GitHub / server releases 4s after launch.
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void api
+        .checkAppUpdate()
+        .then((info) => setUpdateInfo(info))
+        .catch(() => {});
+    }, 4000);
+    return () => clearTimeout(timer);
+  }, []);
+
+  // Refresh online/offline green/red status dots for Favorites & Recent devices while on Home.
+  const refreshPeerStatuses = useCallback(async (st?: BootstrapState | null) => {
+    const cur = st ?? boot;
+    if (!cur) return;
+    const set = new Set<string>();
+    for (const d of cur.devices) {
+      if (d.target.trim()) set.add(d.target.trim());
+    }
+    for (const r of cur.recent) {
+      if (r.device_id) set.add(r.device_id);
+      if (r.alias) set.add(r.alias);
+      if (r.target.trim()) set.add(r.target.trim());
+    }
+    const targets = Array.from(set);
+    if (targets.length === 0) return;
+    try {
+      const res = await api.checkPeersOnlineStatus(targets);
+      setPeerStatuses(res);
+    } catch {
+      // ignore offline check failure
+    }
+  }, [boot]);
+
+  useEffect(() => {
+    if (!boot || activeTabId !== "home") return;
+    void refreshPeerStatuses(boot);
+    const id = setInterval(() => void refreshPeerStatuses(boot), 15000);
+    return () => clearInterval(id);
+  }, [boot?.devices.length, boot?.recent.length, activeTabId]);
 
   // Apply theme & look attributes on <html>
   useEffect(() => {
@@ -187,6 +244,27 @@ export default function App() {
       );
     }).then((u) => unsubs.push(u));
 
+    void listen("tray-new-connection", () => {
+      setActiveTabId("home");
+      setTimeout(() => quickInputRef.current?.focus(), 40);
+    }).then((u) => unsubs.push(u));
+
+    void listen("tray-disconnect-all", () => {
+      sessionToTabRef.current.clear();
+      setHostSession(null);
+      setTabs((prev) =>
+        prev.map((tab) =>
+          tab.status === "connected" || tab.status === "connecting"
+            ? {
+                ...tab,
+                status: "closed",
+                errorMessage: "Oturum sistem tepsisinden sonlandırıldı.",
+              }
+            : tab,
+        ),
+      );
+    }).then((u) => unsubs.push(u));
+
     return () => {
       for (const u of unsubs) u();
     };
@@ -200,6 +278,8 @@ export default function App() {
       password: string | null = null,
       trustOverride = false,
       existingTabId?: string,
+      manualConsent = false,
+      rememberPassword = false,
     ) => {
       const tabId = existingTabId ?? crypto.randomUUID();
       const newTab: RemoteTab = {
@@ -227,12 +307,10 @@ export default function App() {
       );
       setActiveTabId(tabId);
 
-      // Binary frame channel -> HTML5 <canvas> via createImageBitmap (zero React re-renders!)
-      const channel = new Channel<ArrayBuffer>();
-      channel.onmessage = (buf) => {
-        if (decodingRef.current.get(tabId)) return;
+      // Binary frame channel -> HTML5 <canvas> via createImageBitmap (never drops the latest frame!)
+      const decodeFrame = (buf: ArrayBuffer) => {
         const canvas = canvasesRef.current.get(tabId);
-        if (!canvas || !(buf instanceof ArrayBuffer) || buf.byteLength < 6) return;
+        if (!canvas || buf.byteLength < 6) return;
         const view = new DataView(buf);
         const w = view.getUint16(0, true);
         const h = view.getUint16(2, true);
@@ -247,16 +325,48 @@ export default function App() {
             }
             const ctx = canvas.getContext("2d");
             if (ctx) {
+              ctx.imageSmoothingEnabled = true;
+              ctx.imageSmoothingQuality = "high";
               ctx.drawImage(bitmap, 0, 0, w, h);
             }
             bitmap.close();
           })
           .catch(() => {})
-          .finally(() => decodingRef.current.set(tabId, false));
+          .finally(() => {
+            const next = pendingFrameRef.current.get(tabId);
+            if (next) {
+              pendingFrameRef.current.delete(tabId);
+              decodeFrame(next);
+            } else {
+              decodingRef.current.set(tabId, false);
+            }
+          });
+      };
+
+      const channel = new Channel<ArrayBuffer>();
+      channel.onmessage = (buf) => {
+        if (!(buf instanceof ArrayBuffer) || buf.byteLength < 6) return;
+        if (decodingRef.current.get(tabId)) {
+          pendingFrameRef.current.set(tabId, buf);
+          return;
+        }
+        decodeFrame(buf);
       };
 
       try {
-        const started = await api.connectRemote(target, password, trustOverride, channel);
+        const started = await api.connectRemote(
+          target,
+          password,
+          trustOverride,
+          channel,
+          manualConsent,
+        );
+        if (rememberPassword && password) {
+          void api
+            .saveDevicePassword(target, started.host_alias || label || started.host_hostname, password)
+            .then((devices) => setBoot((prev) => (prev ? { ...prev, devices } : prev)))
+            .catch(() => {});
+        }
         sessionToTabRef.current.set(started.session_id, tabId);
         setTabs((prev) =>
           prev.map((t) =>
@@ -279,6 +389,18 @@ export default function App() {
         void refreshBootstrap();
       } catch (rawErr) {
         const err = (rawErr ?? {}) as ConnectErrorPayload;
+        if (err.code === "password_required" || err.code === "invalid_password") {
+          setTabs((prev) => prev.filter((t) => t.tabId !== tabId));
+          setActiveTabId("home");
+          setPasswordPrompt({
+            target,
+            label,
+            tone,
+            error: err.code === "invalid_password" ? err.message : null,
+            remember: rememberPassword,
+          });
+          return;
+        }
         if (err.code === "identity_mismatch") {
           setMismatch({ target, label, tone, password, err });
           setTabs((prev) => prev.filter((t) => t.tabId !== tabId));
@@ -347,6 +469,45 @@ export default function App() {
         onOpenSettings={() => setShowSettings(true)}
       />
 
+      {/* Auto-update notification banner */}
+      {updateInfo?.update_available && !updateDismissed && (
+        <div className="min-h-9 px-4 py-1.5 bg-sky-950/90 border-b border-sky-500/40 flex flex-wrap items-center justify-between gap-2 text-xs text-sky-100 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="w-2 h-2 rounded-full bg-sky-400 shrink-0" />
+            <span>
+              Yeni sürüm mevcut: <strong className="font-mono">v{updateInfo.latest_version}</strong>{" "}
+              <span className="text-sky-300/70">(Mevcut: v{updateInfo.current_version})</span>
+            </span>
+            {updateError && <span className="text-red-300">· {updateError}</span>}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              disabled={updatingApp || !updateInfo.download_url}
+              onClick={async () => {
+                if (!updateInfo.download_url) return;
+                setUpdatingApp(true);
+                setUpdateError(null);
+                try {
+                  await api.installAppUpdate(updateInfo.download_url, updateInfo.latest_version);
+                } catch (e) {
+                  setUpdateError(String(e));
+                  setUpdatingApp(false);
+                }
+              }}
+              className="px-3 py-1 rounded bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold cursor-pointer disabled:opacity-60"
+            >
+              {updatingApp ? "İndiriliyor ve kuruluyor..." : "Şimdi Güncelle"}
+            </button>
+            <button
+              onClick={() => setUpdateDismissed(true)}
+              className="px-2 py-1 rounded text-sky-300 hover:bg-white/10 cursor-pointer"
+            >
+              Sonra
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Active host session warning banner */}
       {hostSession && (
         <div className="h-9 px-4 bg-amber-950/90 border-b border-amber-700/60 flex items-center justify-between text-xs text-amber-200 shrink-0">
@@ -376,6 +537,7 @@ export default function App() {
             devices={boot.devices}
             recent={boot.recent}
             networkPeers={boot.network_peers}
+            peerStatuses={peerStatuses}
             quickInputRef={quickInputRef}
             onConnect={(target, label, tone, pw) => void handleConnect(target, label, tone, pw)}
             onEditAlias={() => setShowAliasModal(true)}
@@ -397,6 +559,7 @@ export default function App() {
               const network_peers = await api.listNetworkPeers();
               setBoot((prev) => (prev ? { ...prev, network_peers } : prev));
               void api.republishDirectory();
+              void refreshPeerStatuses(boot);
             }}
           />
         )}
@@ -537,6 +700,17 @@ export default function App() {
           settings={boot.settings}
           hasMasterPassword={boot.vault_has_master_password}
           trustedPeers={boot.trusted_peers}
+          updateInfo={updateInfo}
+          onCheckUpdate={async () => {
+            const info = await api.checkAppUpdate();
+            setUpdateInfo(info);
+            setUpdateDismissed(false);
+            return info;
+          }}
+          onInstallUpdate={async (info) => {
+            if (!info.download_url) return;
+            await api.installAppUpdate(info.download_url, info.latest_version);
+          }}
           onUpdateSettings={async (s: AppSettings) => {
             const saved = await api.updateSettings(s);
             setBoot((prev) => (prev ? { ...prev, settings: saved } : prev));
@@ -605,6 +779,44 @@ export default function App() {
             setMismatch(null);
             void handleConnect(m.target, m.label, m.tone, m.password, true);
           }}
+        />
+      )}
+
+      {passwordPrompt && (
+        <PasswordPromptModal
+          target={passwordPrompt.target}
+          label={passwordPrompt.label}
+          errorMessage={passwordPrompt.error}
+          initialRemember={passwordPrompt.remember}
+          onSubmit={(pw, remember) => {
+            const pp = passwordPrompt;
+            setPasswordPrompt(null);
+            void handleConnect(
+              pp.target,
+              pp.label,
+              pp.tone,
+              pw,
+              false,
+              undefined,
+              false,
+              remember,
+            );
+          }}
+          onRequestManualConsent={() => {
+            const pp = passwordPrompt;
+            setPasswordPrompt(null);
+            void handleConnect(
+              pp.target,
+              pp.label,
+              pp.tone,
+              null,
+              false,
+              undefined,
+              true,
+              false,
+            );
+          }}
+          onCancel={() => setPasswordPrompt(null)}
         />
       )}
 

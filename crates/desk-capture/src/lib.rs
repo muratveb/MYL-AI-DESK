@@ -32,6 +32,13 @@ pub struct CapturedFrame {
     pub hash: [u8; 32],
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureOptions {
+    pub jpeg_quality: u8,
+    pub max_width: Option<usize>,
+    pub sharp_chroma_444: bool,
+}
+
 /// Platform-agnostic screen capturer trait.
 /// Windows uses GDI BitBlt (Phase 1); macOS ScreenCaptureKit & Linux PipeWire/X11 plug in cleanly.
 pub trait ScreenCapturer: Send {
@@ -57,6 +64,17 @@ pub trait ScreenCapturer: Send {
             return Ok(None);
         }
         Ok(Some(frame))
+    }
+
+    /// Captures and encodes a frame using explicit quality, max width, and 4:4:4 chroma options.
+    fn capture_frame_with_options(
+        &mut self,
+        monitor_index: usize,
+        opts: CaptureOptions,
+        last_hash: Option<[u8; 32]>,
+    ) -> Result<Option<CapturedFrame>, CaptureError> {
+        let _ = opts;
+        self.capture_frame_if_changed(monitor_index, QualityPreset::Balanced, last_hash, opts.max_width)
     }
 }
 

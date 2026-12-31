@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use desk_capture::create_capturer;
 use desk_core::{
     AuthPayload, ControlMessage, InputEvent, MonitorInfo, MonitorRect, QualityPreset,
-    SessionPermissions, TransportKind,
+    REASON_INVALID_PASSWORD_PREFIX, REASON_PASSWORD_REQUIRED, SessionPermissions, TransportKind,
 };
 use desk_crypto::verify_unattended_password;
 use desk_input::create_injector;
@@ -150,6 +150,7 @@ async fn handle_tunnel_session(
     app: AppHandle,
 ) -> Result<(), String> {
     let settings = state.current_settings();
+    let has_unattended = settings.allow_unattended && settings.unattended_password_hash.is_some();
     let mut permissions = SessionPermissions {
         allow_input: true,
         allow_clipboard: true,
@@ -157,58 +158,75 @@ async fn handle_tunnel_session(
     let mut accepted = false;
     let mut reject_reason: Option<String> = None;
 
-    if let AuthPayload::UnattendedPassword { password } = &req.auth {
-        let mut limiter = state.auth_limiter.lock().await;
-        if limiter.is_locked() {
-            reject_reason = Some("Çok fazla hatalı deneme. 30 sn bekleyin.".into());
-        } else if settings.allow_unattended {
-            if let Some(hash) = &settings.unattended_password_hash
-                && verify_unattended_password(password, hash)
-            {
-                limiter.record_success();
+    match &req.auth {
+        AuthPayload::UnattendedPassword { password } => {
+            let mut limiter = state.auth_limiter.lock().await;
+            if limiter.is_locked() {
+                reject_reason = Some(format!(
+                    "{REASON_INVALID_PASSWORD_PREFIX}Çok fazla hatalı deneme. 30 sn bekleyin."
+                ));
+            } else if has_unattended {
+                if let Some(hash) = &settings.unattended_password_hash
+                    && verify_unattended_password(password, hash)
+                {
+                    limiter.record_success();
+                    accepted = true;
+                } else {
+                    limiter.record_failure();
+                    reject_reason = Some(format!(
+                        "{REASON_INVALID_PASSWORD_PREFIX}Gözetimsiz erişim şifresi hatalı."
+                    ));
+                }
+            } else {
+                reject_reason = Some("Bu cihazda gözetimsiz erişim kapalı.".into());
+            }
+        }
+        AuthPayload::Interactive if has_unattended => {
+            reject_reason = Some(REASON_PASSWORD_REQUIRED.to_string());
+        }
+        AuthPayload::Interactive | AuthPayload::ManualConsent => {
+            if !settings.require_consent {
                 accepted = true;
             } else {
-                limiter.record_failure();
-                reject_reason = Some("Gözetimsiz erişim şifresi hatalı.".into());
-            }
-        } else {
-            reject_reason = Some("Bu cihazda gözetimsiz erişim kapalı.".into());
-        }
-    }
+                let request_id = Uuid::new_v4().to_string();
+                let (tx, rx) = oneshot::channel::<IncomingDecision>();
+                state
+                    .pending_incoming
+                    .lock()
+                    .await
+                    .insert(request_id.clone(), tx);
 
-    if !accepted && reject_reason.is_none() {
-        if !settings.require_consent {
-            accepted = true;
-        } else {
-            let request_id = Uuid::new_v4().to_string();
-            let (tx, rx) = oneshot::channel::<IncomingDecision>();
-            state
-                .pending_incoming
-                .lock()
-                .await
-                .insert(request_id.clone(), tx);
-
-            let _ = app.emit(
-                "incoming-request",
-                IncomingRequestPayload {
-                    request_id: request_id.clone(),
-                    caller_id: req.caller_id.clone(),
-                    caller_alias: req.caller_alias.clone(),
-                    caller_hostname: req.caller_hostname.clone(),
-                    fingerprint: "HTTPS-443".to_string(),
-                },
-            );
-
-            let decision = tokio::time::timeout(Duration::from_secs(60), rx).await;
-            state.pending_incoming.lock().await.remove(&request_id);
-            match decision {
-                Ok(Ok(dec)) if dec.accepted => {
-                    accepted = true;
-                    permissions.allow_input = dec.allow_input;
-                    permissions.allow_clipboard = dec.allow_clipboard;
+                {
+                    use tauri::Manager;
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.unminimize();
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
                 }
-                Ok(Ok(_)) => reject_reason = Some("Kullanıcı bağlantı isteğini reddetti.".into()),
-                _ => reject_reason = Some("Bağlantı onayı zaman aşımına uğradı.".into()),
+
+                let _ = app.emit(
+                    "incoming-request",
+                    IncomingRequestPayload {
+                        request_id: request_id.clone(),
+                        caller_id: req.caller_id.clone(),
+                        caller_alias: req.caller_alias.clone(),
+                        caller_hostname: req.caller_hostname.clone(),
+                        fingerprint: "HTTPS-443".to_string(),
+                    },
+                );
+
+                let decision = tokio::time::timeout(Duration::from_secs(60), rx).await;
+                state.pending_incoming.lock().await.remove(&request_id);
+                match decision {
+                    Ok(Ok(dec)) if dec.accepted => {
+                        accepted = true;
+                        permissions.allow_input = dec.allow_input;
+                        permissions.allow_clipboard = dec.allow_clipboard;
+                    }
+                    Ok(Ok(_)) => reject_reason = Some("Kullanıcı bağlantı isteğini reddetti.".into()),
+                    _ => reject_reason = Some("Bağlantı onayı zaman aşımına uğradı.".into()),
+                }
             }
         }
     }
@@ -297,6 +315,7 @@ async fn handle_tunnel_session(
     let active_monitor = Arc::new(RwLock::new(0usize));
     let active_quality = Arc::new(RwLock::new(QualityPreset::Auto));
     let active_bounds = Arc::new(RwLock::new(initial_bounds));
+    let quality_notify = Arc::new(tokio::sync::Notify::new());
 
     // Pipelined capture + concurrent upload via watch channel (latest frame wins, zero lag buildup!)
     let (frame_tx, mut frame_rx) =
@@ -305,9 +324,12 @@ async fn handle_tunnel_session(
     let cap_mon = Arc::clone(&active_monitor);
     let cap_qual = Arc::clone(&active_quality);
     let cap_bounds = Arc::clone(&active_bounds);
+    let cap_notify = Arc::clone(&quality_notify);
     let capture_task = tokio::spawn(async move {
         let mut cap = capturer;
         let mut last_hash: Option<[u8; 32]> = None;
+        let mut last_change_at = Instant::now();
+        let mut refined_sent = false;
         let mut last_sent = Instant::now() - Duration::from_secs(10);
         let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
 
@@ -317,20 +339,55 @@ async fn handle_tunnel_session(
             }
             let mon_idx = *cap_mon.read().await;
             let qual = *cap_qual.read().await;
-            let (enc_qual, max_w, min_interval) = match qual {
-                QualityPreset::High => (QualityPreset::High, Some(1600), Duration::from_millis(55)),
-                QualityPreset::Balanced => {
-                    (QualityPreset::Balanced, Some(1280), Duration::from_millis(66))
-                }
-                QualityPreset::LowBandwidth => {
-                    (QualityPreset::LowBandwidth, Some(1024), Duration::from_millis(110))
-                }
-                QualityPreset::Auto => {
-                    (QualityPreset::LowBandwidth, Some(1280), Duration::from_millis(66))
+            let need_heartbeat = last_sent.elapsed() > Duration::from_millis(1800);
+            let need_refine = matches!(qual, QualityPreset::Auto | QualityPreset::Balanced)
+                && !refined_sent
+                && last_hash.is_some()
+                && last_change_at.elapsed() >= Duration::from_millis(250);
+
+            let (opts, min_interval, hash_arg) = match qual {
+                QualityPreset::High => (
+                    desk_capture::CaptureOptions {
+                        jpeg_quality: 88,
+                        max_width: Some(1920),
+                        sharp_chroma_444: true,
+                    },
+                    Duration::from_millis(55),
+                    if need_heartbeat { None } else { last_hash },
+                ),
+                QualityPreset::LowBandwidth => (
+                    desk_capture::CaptureOptions {
+                        jpeg_quality: 52,
+                        max_width: Some(1280),
+                        sharp_chroma_444: false,
+                    },
+                    Duration::from_millis(110),
+                    if need_heartbeat { None } else { last_hash },
+                ),
+                QualityPreset::Auto | QualityPreset::Balanced => {
+                    if need_refine {
+                        (
+                            desk_capture::CaptureOptions {
+                                jpeg_quality: 88,
+                                max_width: Some(1920),
+                                sharp_chroma_444: true,
+                            },
+                            Duration::from_millis(60),
+                            None,
+                        )
+                    } else {
+                        (
+                            desk_capture::CaptureOptions {
+                                jpeg_quality: 68,
+                                max_width: Some(1920),
+                                sharp_chroma_444: false,
+                            },
+                            Duration::from_millis(60),
+                            if need_heartbeat { None } else { last_hash },
+                        )
+                    }
                 }
             };
-            let need_heartbeat = last_sent.elapsed() > Duration::from_millis(1500);
-            let hash_arg = if need_heartbeat { None } else { last_hash };
             let refresh_mons = last_mon_refresh.elapsed() >= Duration::from_secs(3);
 
             let started = Instant::now();
@@ -340,7 +397,7 @@ async fn handle_tunnel_session(
                 } else {
                     None
                 };
-                let res = cap.capture_frame_if_changed(mon_idx, enc_qual, hash_arg, max_w);
+                let res = cap.capture_frame_with_options(mon_idx, opts, hash_arg);
                 (cap, mons, res)
             })
             .await;
@@ -359,7 +416,15 @@ async fn handle_tunnel_session(
             }
 
             if let Ok(Some(frame)) = res {
-                last_hash = Some(frame.hash);
+                if need_refine {
+                    refined_sent = true;
+                } else {
+                    if last_hash != Some(frame.hash) {
+                        last_change_at = Instant::now();
+                        refined_sent = false;
+                    }
+                    last_hash = Some(frame.hash);
+                }
                 last_sent = Instant::now();
                 let _ = frame_tx.send(Some(Arc::new(frame)));
             }
@@ -368,6 +433,10 @@ async fn handle_tunnel_session(
             if elapsed < min_interval {
                 tokio::select! {
                     _ = tokio::time::sleep(min_interval - elapsed) => {}
+                    _ = cap_notify.notified() => {
+                        last_hash = None;
+                        refined_sent = false;
+                    }
                     _ = cap_stop.changed() => { break; }
                 }
             }
@@ -460,9 +529,11 @@ async fn handle_tunnel_session(
                             }
                             ControlMessage::SelectMonitor { index } => {
                                 *active_monitor.write().await = index;
+                                quality_notify.notify_one();
                             }
                             ControlMessage::SetQuality { preset } => {
                                 *active_quality.write().await = preset;
+                                quality_notify.notify_one();
                             }
                             ControlMessage::Disconnect { .. } => {
                                 let _ = injector.release_all();
@@ -524,6 +595,7 @@ pub async fn connect_via_https_tunnel(
     app: AppHandle,
     target_input: String,
     password: Option<String>,
+    manual_consent: bool,
     frame_channel: Channel<InvokeResponseBody>,
 ) -> Result<SessionStarted, ConnectErrorPayload> {
     let reg_url = base_url(&state.current_settings().registry_url);
@@ -545,9 +617,12 @@ pub async fn connect_via_https_tunnel(
             id.hostname.clone(),
         )
     };
-    let auth = match password.filter(|p| !p.is_empty()) {
-        Some(p) => AuthPayload::UnattendedPassword { password: p },
-        None => AuthPayload::Interactive,
+    let auth = if manual_consent {
+        AuthPayload::ManualConsent
+    } else if let Some(p) = password.filter(|p| !p.is_empty()) {
+        AuthPayload::UnattendedPassword { password: p }
+    } else {
+        AuthPayload::Interactive
     };
 
     let open_resp = http_client()
@@ -614,11 +689,21 @@ pub async fn connect_via_https_tunnel(
             match st.status.as_str() {
                 "active" => break st,
                 "rejected" | "closed" => {
+                    let raw_reason = st.reason.unwrap_or_else(|| "Bağlantı reddedildi.".to_string());
+                    let (code, message) = if raw_reason == REASON_PASSWORD_REQUIRED {
+                        (
+                            "password_required".to_string(),
+                            "Bu cihazda şifreli erişim etkin. Bağlanmak için şifreyi girin."
+                                .to_string(),
+                        )
+                    } else if let Some(msg) = raw_reason.strip_prefix(REASON_INVALID_PASSWORD_PREFIX) {
+                        ("invalid_password".to_string(), msg.to_string())
+                    } else {
+                        ("rejected".to_string(), raw_reason)
+                    };
                     return Err(ConnectErrorPayload {
-                        code: "rejected".into(),
-                        message: st
-                            .reason
-                            .unwrap_or_else(|| "Bağlantı reddedildi.".to_string()),
+                        code,
+                        message,
                         old_fingerprint: None,
                         new_fingerprint: None,
                         new_endpoint_id: None,

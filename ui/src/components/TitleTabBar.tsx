@@ -176,7 +176,7 @@ export const TitleTabBar: React.FC<Props> = ({
         </button>
         <button
           onClick={handleClose}
-          title="Kapat"
+          title="Sistem tepsisine küçült"
           className="h-full w-11 flex items-center justify-center text-slate-400 hover:text-white hover:bg-red-600/90 cursor-pointer transition-colors"
         >
           <IconX className="w-3.5 h-3.5" />

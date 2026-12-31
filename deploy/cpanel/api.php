@@ -1134,6 +1134,104 @@ try {
         ]);
     }
 
+    // POST api/v1/devices/status (batch live online/offline lookup for Hub recent/favorites cards)
+    if ($method === 'POST' && $route === 'v1/devices/status') {
+        $b = json_body();
+        $targets = is_array($b['targets'] ?? null) ? array_slice($b['targets'], 0, 50) : [];
+        $now = now_ms();
+        $statuses = [];
+        foreach ($targets as $rawTarget) {
+            $t = trim((string) $rawTarget);
+            if ($t === '') {
+                continue;
+            }
+            $dev = null;
+            $id = normalize_device_id($t);
+            if ($id !== null) {
+                $dev = db_get_device($id);
+            } else {
+                $norm = normalize_alias($t);
+                if ($norm !== null) {
+                    $al = db_get_alias($norm);
+                    if ($al && !empty($al['device_id'])) {
+                        $dev = db_get_device((string) $al['device_id']);
+                    }
+                }
+            }
+            $statuses[$t] = [
+                'online' => $dev ? (($now - (int) $dev['last_seen_ms']) <= MYL_ONLINE_WINDOW_MS) : false,
+                'last_seen_ms' => $dev ? (int) $dev['last_seen_ms'] : null,
+                'device_id' => $dev ? (string) $dev['device_id'] : null,
+                'alias' => $dev ? ($dev['alias'] ?? null) : null,
+            ];
+        }
+        respond(200, ['statuses' => $statuses]);
+    }
+
+    // GET api/v1/update/latest (checks local data/latest.json first, then cached GitHub Releases)
+    if ($method === 'GET' && $route === 'v1/update/latest') {
+        $localFile = __DIR__ . '/data/latest.json';
+        if (is_file($localFile)) {
+            $localData = json_decode((string) @file_get_contents($localFile), true);
+            if (is_array($localData) && !empty($localData['version']) && !empty($localData['download_url'])) {
+                respond(200, [
+                    'version' => (string) $localData['version'],
+                    'notes' => (string) ($localData['notes'] ?? ''),
+                    'download_url' => (string) $localData['download_url'],
+                    'published_at' => $localData['published_at'] ?? null,
+                    'source' => 'server',
+                ]);
+            }
+        }
+        $cacheFile = __DIR__ . '/data/github_release_cache.json';
+        if (is_file($cacheFile) && (time() - (int) @filemtime($cacheFile)) < 300) {
+            $cached = json_decode((string) @file_get_contents($cacheFile), true);
+            if (is_array($cached) && !empty($cached['version'])) {
+                respond(200, $cached);
+            }
+        }
+        $ch = curl_init('https://api.github.com/repos/muratveb/myl-ai-desk/releases/latest');
+        if ($ch !== false) {
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_TIMEOUT => 6,
+                CURLOPT_HTTPHEADER => [
+                    'Accept: application/vnd.github+json',
+                    'User-Agent: MYL-AI-DESK-Server/0.2',
+                ],
+            ]);
+            $raw = curl_exec($ch);
+            $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+            if ($code >= 200 && $code < 300 && is_string($raw)) {
+                $rel = json_decode($raw, true);
+                if (is_array($rel) && !empty($rel['tag_name'])) {
+                    $dlUrl = null;
+                    foreach (($rel['assets'] ?? []) as $asset) {
+                        $aname = strtolower((string) ($asset['name'] ?? ''));
+                        if (str_ends_with($aname, '.exe') && !empty($asset['browser_download_url'])) {
+                            $dlUrl = (string) $asset['browser_download_url'];
+                            break;
+                        }
+                    }
+                    if ($dlUrl !== null) {
+                        $payload = [
+                            'version' => ltrim((string) $rel['tag_name'], 'vV'),
+                            'notes' => (string) ($rel['body'] ?? ''),
+                            'download_url' => $dlUrl,
+                            'published_at' => $rel['published_at'] ?? null,
+                            'source' => 'github',
+                        ];
+                        @mkdir(dirname($cacheFile), 0750, true);
+                        @file_put_contents($cacheFile, json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+                        respond(200, $payload);
+                    }
+                }
+            }
+        }
+        respond(404, ['error' => 'Yayınlanmış güncelleme bulunamadı.']);
+    }
+
     // ---------- HTTPS-443 Relay Tunnel Endpoints (AnyDesk-style corporate firewall fallback) ----------
     if (str_starts_with($route, 'v1/tunnel/')) {
         $tunnelRoot = __DIR__ . '/data/tunnels';

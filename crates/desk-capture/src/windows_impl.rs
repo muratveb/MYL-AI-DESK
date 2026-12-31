@@ -4,14 +4,14 @@ use desk_core::{MonitorInfo, MonitorRect, QualityPreset};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use windows::Win32::Foundation::{LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
     CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
     GetDIBits, GetMonitorInfoW, HBITMAP, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, ReleaseDC,
     SRCCOPY, SelectObject,
 };
 use windows::core::BOOL;
 
-use crate::{CaptureError, CapturedFrame, MonitorDescriptor, ScreenCapturer};
+use crate::{CaptureError, CaptureOptions, CapturedFrame, MonitorDescriptor, ScreenCapturer};
 
 const MONITORINFOF_PRIMARY: u32 = 1;
 const MONITOR_CACHE_TTL: Duration = Duration::from_secs(3);
@@ -206,17 +206,60 @@ fn bgra_to_rgb_scaled(
         }
         return;
     }
+    // Crisp 2x2 bilinear filtering (eliminates jagged text from nearest-neighbor downscaling).
+    let max_sx = src_w.saturating_sub(1);
+    let max_sy = src_h.saturating_sub(1);
+    let x_scale = (src_w as f32) / (dst_w as f32);
+    let y_scale = (src_h as f32) / (dst_h as f32);
     for y in 0..dst_h {
-        let sy = (y * src_h) / dst_h;
-        let src_row = sy * src_w * 4;
+        let fy = ((y as f32 + 0.5) * y_scale - 0.5).max(0.0);
+        let y0 = (fy.floor() as usize).min(max_sy);
+        let y1 = (y0 + 1).min(max_sy);
+        let wy = ((fy - y0 as f32) * 256.0).round() as u32;
+        let wy_inv = 256 - wy;
+        let row0 = y0 * src_w * 4;
+        let row1 = y1 * src_w * 4;
         let dst_row = y * dst_w * 3;
         for x in 0..dst_w {
-            let sx = (x * src_w) / dst_w;
-            let si = src_row + sx * 4;
+            let fx = ((x as f32 + 0.5) * x_scale - 0.5).max(0.0);
+            let x0 = (fx.floor() as usize).min(max_sx);
+            let x1 = (x0 + 1).min(max_sx);
+            let wx = ((fx - x0 as f32) * 256.0).round() as u32;
+            let wx_inv = 256 - wx;
+
+            let i00 = row0 + x0 * 4;
+            let i10 = row0 + x1 * 4;
+            let i01 = row1 + x0 * 4;
+            let i11 = row1 + x1 * 4;
+
+            let w00 = wx_inv * wy_inv;
+            let w10 = wx * wy_inv;
+            let w01 = wx_inv * wy;
+            let w11 = wx * wy;
+
+            let r = (bgra[i00 + 2] as u32 * w00
+                + bgra[i10 + 2] as u32 * w10
+                + bgra[i01 + 2] as u32 * w01
+                + bgra[i11 + 2] as u32 * w11
+                + 32768)
+                >> 16;
+            let g = (bgra[i00 + 1] as u32 * w00
+                + bgra[i10 + 1] as u32 * w10
+                + bgra[i01 + 1] as u32 * w01
+                + bgra[i11 + 1] as u32 * w11
+                + 32768)
+                >> 16;
+            let b = (bgra[i00] as u32 * w00
+                + bgra[i10] as u32 * w10
+                + bgra[i01] as u32 * w01
+                + bgra[i11] as u32 * w11
+                + 32768)
+                >> 16;
+
             let di = dst_row + x * 3;
-            dst[di] = bgra[si + 2];
-            dst[di + 1] = bgra[si + 1];
-            dst[di + 2] = bgra[si];
+            dst[di] = r.min(255) as u8;
+            dst[di + 1] = g.min(255) as u8;
+            dst[di + 2] = b.min(255) as u8;
         }
     }
 }
@@ -243,6 +286,20 @@ impl ScreenCapturer for WindowsCapturer {
         quality: QualityPreset,
         last_hash: Option<[u8; 32]>,
         max_width_override: Option<usize>,
+    ) -> Result<Option<CapturedFrame>, CaptureError> {
+        let opts = CaptureOptions {
+            jpeg_quality: quality.jpeg_quality(),
+            max_width: max_width_override,
+            sharp_chroma_444: matches!(quality, QualityPreset::High),
+        };
+        self.capture_frame_with_options(monitor_index, opts, last_hash)
+    }
+
+    fn capture_frame_with_options(
+        &mut self,
+        monitor_index: usize,
+        opts: CaptureOptions,
+        last_hash: Option<[u8; 32]>,
     ) -> Result<Option<CapturedFrame>, CaptureError> {
         let target = {
             let list = self.monitors_cached()?;
@@ -271,6 +328,7 @@ impl ScreenCapturer for WindowsCapturer {
             };
 
             let old_obj = SelectObject(mem_dc, bitmap.into());
+            // Use SRCCOPY without CAPTUREBLT to eliminate 30-60ms Windows DWM flush stalls!
             let blt_res = BitBlt(
                 mem_dc,
                 0,
@@ -280,27 +338,13 @@ impl ScreenCapturer for WindowsCapturer {
                 Some(screen_dc),
                 left,
                 top,
-                SRCCOPY | CAPTUREBLT,
+                SRCCOPY,
             );
             if blt_res.is_err() {
-                // Retry without CAPTUREBLT (some environments/headless sessions disallow it).
-                let retry = BitBlt(
-                    mem_dc,
-                    0,
-                    0,
-                    w as i32,
-                    h as i32,
-                    Some(screen_dc),
-                    left,
-                    top,
-                    SRCCOPY,
-                );
-                if retry.is_err() {
-                    SelectObject(mem_dc, old_obj);
-                    let _ = ReleaseDC(None, screen_dc);
-                    self.release_gdi_cache();
-                    return Err(CaptureError::Failed("BitBlt başarısız".into()));
-                }
+                SelectObject(mem_dc, old_obj);
+                let _ = ReleaseDC(None, screen_dc);
+                self.release_gdi_cache();
+                return Err(CaptureError::Failed("BitBlt başarısız".into()));
             }
 
             self.bgra_buf.resize(w * h * 4, 0);
@@ -342,23 +386,12 @@ impl ScreenCapturer for WindowsCapturer {
             return Ok(None);
         }
 
-        let mut effective_scale = quality.scale_factor();
-        if let Some(max_w) = max_width_override {
-            let scaled_w = w as f32 * effective_scale;
-            if scaled_w > max_w as f32 {
-                effective_scale = max_w as f32 / w as f32;
-            }
-        } else if w > 1920
-            && matches!(quality, QualityPreset::Auto | QualityPreset::Balanced)
-            && (w as f32 * effective_scale) > 1920.0
+        let (enc_w, enc_h) = if let Some(max_w) = opts.max_width
+            && w > max_w
         {
-            effective_scale = 1920.0 / w as f32;
-        }
-
-        let (enc_w, enc_h) = if effective_scale < 0.99 {
-            let mut nw = ((w as f32 * effective_scale).round() as usize).max(16);
-            let mut nh = ((h as f32 * effective_scale).round() as usize).max(16);
-            // Keep dimensions even for 4:2:0 chroma subsampling efficiency.
+            let scale = max_w as f32 / w as f32;
+            let mut nw = ((w as f32 * scale).round() as usize).max(16);
+            let mut nh = ((h as f32 * scale).round() as usize).max(16);
             if nw % 2 == 1 {
                 nw = nw.saturating_sub(1).max(16);
             }
@@ -370,12 +403,16 @@ impl ScreenCapturer for WindowsCapturer {
             (w, h)
         };
 
-        // Single-pass BGRA -> scaled RGB conversion directly into self.rgb_buf.
+        // Single-pass BGRA -> bilinear scaled RGB conversion directly into self.rgb_buf.
         bgra_to_rgb_scaled(&self.bgra_buf, w, h, enc_w, enc_h, &mut self.rgb_buf);
 
-        let mut jpeg_bytes = Vec::with_capacity(48 * 1024);
-        let mut encoder = Encoder::new(&mut jpeg_bytes, quality.jpeg_quality());
-        encoder.set_sampling_factor(SamplingFactor::F_2_2);
+        let mut jpeg_bytes = Vec::with_capacity(96 * 1024);
+        let mut encoder = Encoder::new(&mut jpeg_bytes, opts.jpeg_quality);
+        encoder.set_sampling_factor(if opts.sharp_chroma_444 {
+            SamplingFactor::F_1_1
+        } else {
+            SamplingFactor::F_2_2
+        });
         encoder
             .encode(&self.rgb_buf, enc_w as u16, enc_h as u16, ColorType::Rgb)
             .map_err(|e| CaptureError::Encode(e.to_string()))?;

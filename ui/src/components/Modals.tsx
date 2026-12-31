@@ -15,6 +15,7 @@ import type {
   SavedDevice,
   ThemeMode,
   TrustedPeer,
+  UpdateInfo,
 } from "../types";
 import { dict } from "../i18n";
 import { IconCopy, IconLogo, IconShield, IconTrash, IconX } from "./Icons";
@@ -765,6 +766,9 @@ export const SettingsModal: React.FC<{
   settings: AppSettings;
   hasMasterPassword: boolean;
   trustedPeers: Record<string, TrustedPeer>;
+  updateInfo: UpdateInfo | null;
+  onCheckUpdate: () => Promise<UpdateInfo>;
+  onInstallUpdate: (info: UpdateInfo) => Promise<void>;
   onUpdateSettings: (s: AppSettings) => Promise<void>;
   onSetUnattended: (password: string, enabled: boolean) => Promise<string | null>;
   onSetMasterPassword: (pw: string) => Promise<string | null>;
@@ -778,6 +782,9 @@ export const SettingsModal: React.FC<{
   settings,
   hasMasterPassword,
   trustedPeers,
+  updateInfo,
+  onCheckUpdate,
+  onInstallUpdate,
   onUpdateSettings,
   onSetUnattended,
   onSetMasterPassword,
@@ -791,6 +798,8 @@ export const SettingsModal: React.FC<{
   const [masterPw, setMasterPw] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
   const [copiedEid, setCopiedEid] = useState(false);
+  const [checkingUpd, setCheckingUpd] = useState(false);
+  const [updFeedback, setUpdFeedback] = useState<string | null>(null);
 
   const patch = (partial: Partial<AppSettings>) =>
     void onUpdateSettings({ ...settings, ...partial });
@@ -948,6 +957,63 @@ export const SettingsModal: React.FC<{
                 className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold cursor-pointer"
               >
                 {installStatus.is_installed ? "Kurulumu Güncelle" : "Bu Cihaza Kur..."}
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Version & GitHub Auto-Update */}
+        <section className="space-y-2.5 border-b border-slate-800 pb-4 text-xs">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Sürüm ve Otomatik Güncelleme
+          </h3>
+          <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-slate-200 font-medium">
+                MYL AI DESK{" "}
+                <span className="font-mono text-sky-300">
+                  v{updateInfo?.current_version ?? "0.2.0"}
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {updFeedback ||
+                  (updateInfo?.update_available
+                    ? `Yeni sürüm hazır: v${updateInfo.latest_version}`
+                    : "GitHub Releases üzerinden tek tıkla güncelleme.")}
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              {updateInfo?.update_available && updateInfo.download_url && (
+                <button
+                  type="button"
+                  onClick={() => void onInstallUpdate(updateInfo)}
+                  className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer"
+                >
+                  v{updateInfo.latest_version} Kur
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={checkingUpd}
+                onClick={async () => {
+                  setCheckingUpd(true);
+                  setUpdFeedback(null);
+                  try {
+                    const info = await onCheckUpdate();
+                    setUpdFeedback(
+                      info.update_available
+                        ? `Yeni sürüm bulundu: v${info.latest_version}`
+                        : `Uygulama güncel (v${info.current_version}).`,
+                    );
+                  } catch (e) {
+                    setUpdFeedback(`Kontrol edilemedi: ${String(e)}`);
+                  } finally {
+                    setCheckingUpd(false);
+                  }
+                }}
+                className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+              >
+                {checkingUpd ? "Kontrol..." : "Güncellemeleri Kontrol Et"}
               </button>
             </div>
           </div>
@@ -1595,6 +1661,134 @@ export const AdminMessageModal: React.FC<{
           </div>
         </form>
       </div>
+    </div>
+  );
+};
+
+/* Unattended Access Password Prompt Modal */
+export const PasswordPromptModal: React.FC<{
+  target: string;
+  label: string;
+  errorMessage: string | null;
+  initialRemember: boolean;
+  onSubmit: (password: string, remember: boolean) => void;
+  onRequestManualConsent: () => void;
+  onCancel: () => void;
+}> = ({
+  target,
+  label,
+  errorMessage,
+  initialRemember,
+  onSubmit,
+  onRequestManualConsent,
+  onCancel,
+}) => {
+  const [password, setPassword] = useState("");
+  const [remember, setRemember] = useState(initialRemember);
+  const [showPw, setShowPw] = useState(false);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!password) return;
+    onSubmit(password, remember);
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+      <form
+        onSubmit={handleSubmit}
+        className="w-full max-w-md bg-slate-900 border border-sky-500/45 rounded-2xl p-6 shadow-2xl space-y-4"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-full bg-sky-500/15 border border-sky-400/35 flex items-center justify-center text-sky-300 shrink-0">
+              <IconShield className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base font-semibold text-slate-100">
+                Şifreli Bağlantı Gerekli
+              </h2>
+              <p className="text-xs text-slate-400 truncate">
+                <span className="font-mono text-sky-300">{label || target}</span> gözetimsiz şifre ile korunuyor
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onCancel}
+            className="text-slate-400 hover:text-white cursor-pointer"
+          >
+            <IconX />
+          </button>
+        </div>
+
+        <div className="bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 flex items-center justify-between text-xs">
+          <span className="text-slate-500">Hedef Cihaz</span>
+          <span className="font-mono text-slate-200 truncate">{target}</span>
+        </div>
+
+        {errorMessage && (
+          <div className="rounded-lg bg-red-950/60 border border-red-500/40 px-3 py-2 text-xs text-red-200">
+            {errorMessage}
+          </div>
+        )}
+
+        <div className="space-y-1.5">
+          <label className="text-xs text-slate-300">Bağlantı Şifresi</label>
+          <div className="flex items-center gap-2">
+            <input
+              type={showPw ? "text" : "password"}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Karşı bilgisayarda belirlediğiniz şifre..."
+              autoFocus
+              required
+              className="flex-1 px-3 py-2.5 rounded-lg bg-slate-950 border border-slate-700 text-sm text-slate-100 focus:outline-none focus:border-sky-400"
+            />
+            <button
+              type="button"
+              onClick={() => setShowPw((v) => !v)}
+              className="px-2.5 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300 cursor-pointer shrink-0"
+            >
+              {showPw ? "Gizle" : "Göster"}
+            </button>
+          </div>
+        </div>
+
+        <label className="flex items-center justify-between gap-3 text-xs text-slate-300 cursor-pointer">
+          <span>Bu bilgisayarın şifresini kasada hatırla</span>
+          <input
+            type="checkbox"
+            checked={remember}
+            onChange={(e) => setRemember(e.target.checked)}
+            className="setting-check"
+          />
+        </label>
+
+        <div className="flex flex-col sm:flex-row gap-2 pt-1">
+          <button
+            type="submit"
+            disabled={!password}
+            className="flex-1 py-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+          >
+            Şifre ile Bağlan
+          </button>
+          <button
+            type="button"
+            onClick={onRequestManualConsent}
+            className="px-3.5 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium cursor-pointer"
+          >
+            Şifresiz Onay İste
+          </button>
+          <button
+            type="button"
+            onClick={onCancel}
+            className="px-3.5 py-2.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 text-xs cursor-pointer"
+          >
+            İptal
+          </button>
+        </div>
+      </form>
     </div>
   );
 };

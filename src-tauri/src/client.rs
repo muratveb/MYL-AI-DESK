@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use desk_core::{
     AuthPayload, ConnectTarget, ControlMessage, InputEvent, MonitorInfo, PROTOCOL_VERSION,
-    QualityPreset, SessionPermissions, TransportKind, TrustedPeer,
-    safety_fingerprint_from_pubkey,
+    QualityPreset, REASON_INVALID_PASSWORD_PREFIX, REASON_PASSWORD_REQUIRED, SessionPermissions,
+    TransportKind, TrustedPeer, safety_fingerprint_from_pubkey,
 };
 use desk_net::{DeskEndpoint, read_control_message, read_frame, write_control_message};
 use serde::Serialize;
@@ -65,6 +65,7 @@ pub async fn connect_to_peer(
     target_input: String,
     password: Option<String>,
     trust_override: bool,
+    manual_consent: bool,
     frame_channel: Channel<InvokeResponseBody>,
 ) -> Result<SessionStarted, ConnectErrorPayload> {
     let target = ConnectTarget::parse(&target_input).map_err(|e| ConnectErrorPayload {
@@ -178,6 +179,36 @@ pub async fn connect_to_peer(
         }
     }
 
+    // Look up any saved unattended password in the encrypted local vault when caller didn't pass one explicitly.
+    let norm_cmp = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    let effective_password = if manual_consent {
+        None
+    } else if password.as_ref().is_some_and(|p| !p.is_empty()) {
+        password
+    } else {
+        let nt = norm_cmp(&target_input);
+        let nid = resolved_device_id.as_deref().map(norm_cmp);
+        state.vault.read().ok().and_then(|v| {
+            if v.locked {
+                return None;
+            }
+            v.data
+                .devices
+                .iter()
+                .find(|d| {
+                    let dt = norm_cmp(&d.target);
+                    dt == nt || nid.as_deref().is_some_and(|id| dt == id)
+                })
+                .and_then(|d| d.saved_password.clone())
+                .filter(|p| !p.is_empty())
+        })
+    };
+
     let is_direct_ticket = matches!(
         target,
         ConnectTarget::EndpointId(_) | ConnectTarget::EndpointWithRelay { .. }
@@ -194,7 +225,8 @@ pub async fn connect_to_peer(
             state,
             app,
             target_input,
-            password,
+            effective_password,
+            manual_consent,
             frame_channel,
         )
         .await;
@@ -214,7 +246,8 @@ pub async fn connect_to_peer(
                     state,
                     app,
                     target_input,
-                    password,
+                    effective_password,
+                    manual_consent,
                     frame_channel,
                 )
                 .await;
@@ -234,7 +267,8 @@ pub async fn connect_to_peer(
                     state,
                     app,
                     target_input,
-                    password,
+                    effective_password,
+                    manual_consent,
                     frame_channel,
                 )
                 .await;
@@ -274,9 +308,12 @@ pub async fn connect_to_peer(
         )
     };
 
-    let auth = match password.filter(|p| !p.is_empty()) {
-        Some(p) => AuthPayload::UnattendedPassword { password: p },
-        None => AuthPayload::Interactive,
+    let auth = if manual_consent {
+        AuthPayload::ManualConsent
+    } else if let Some(p) = effective_password.filter(|p| !p.is_empty()) {
+        AuthPayload::UnattendedPassword { password: p }
+    } else {
+        AuthPayload::Interactive
     };
 
     write_control_message(
@@ -348,9 +385,20 @@ pub async fn connect_to_peer(
     };
 
     if !accepted {
+        let raw_reason = reason.unwrap_or_else(|| "Bağlantı reddedildi.".into());
+        let (code, message) = if raw_reason == REASON_PASSWORD_REQUIRED {
+            (
+                "password_required".into(),
+                "Bu cihazda şifreli erişim etkin. Bağlanmak için şifreyi girin.".into(),
+            )
+        } else if let Some(msg) = raw_reason.strip_prefix(REASON_INVALID_PASSWORD_PREFIX) {
+            ("invalid_password".into(), msg.to_string())
+        } else {
+            ("rejected".into(), raw_reason)
+        };
         return Err(ConnectErrorPayload {
-            code: "rejected".into(),
-            message: reason.unwrap_or_else(|| "Bağlantı reddedildi.".into()),
+            code,
+            message,
             old_fingerprint: None,
             new_fingerprint: None,
             new_endpoint_id: None,

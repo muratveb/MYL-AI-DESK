@@ -5,6 +5,7 @@ import type {
   AppSettings,
   BootstrapState,
   ClaimAliasResponse,
+  DeviceOnlineStatus,
   IdentityView,
   InputEvent,
   InstallOptions,
@@ -17,6 +18,7 @@ import type {
   SavedDevice,
   SessionStarted,
   TrustedPeer,
+  UpdateInfo,
 } from "./types";
 
 export const api = {
@@ -63,6 +65,8 @@ export const api = {
     invoke<SavedDevice[]>("save_device", { device }),
   deleteDevice: (deviceId: string) =>
     invoke<SavedDevice[]>("delete_device", { deviceId }),
+  saveDevicePassword: (target: string, name: string, password: string) =>
+    invoke<SavedDevice[]>("save_device_password", { target, name, password }),
   toggleFavorite: (target: string, name: string, deviceId?: string | null) =>
     invoke<SavedDevice[]>("toggle_favorite", {
       target,
@@ -72,16 +76,23 @@ export const api = {
   removeTrustedPeer: (key: string) =>
     invoke<Record<string, TrustedPeer>>("remove_trusted_peer", { key }),
   listNetworkPeers: () => invoke<NetworkPeerView[]>("list_network_peers"),
+  checkPeersOnlineStatus: (targets: string[]) =>
+    invoke<Record<string, DeviceOnlineStatus>>("check_peers_online_status", { targets }),
+  checkAppUpdate: () => invoke<UpdateInfo>("check_app_update"),
+  installAppUpdate: (downloadUrl: string, version: string) =>
+    invoke<void>("install_app_update", { downloadUrl, version }),
   connectRemote: (
     target: string,
     password: string | null,
     trustOverride: boolean,
     frameChannel: Channel<ArrayBuffer>,
+    manualConsent = false,
   ) =>
     invoke<SessionStarted>("connect_remote", {
       target,
       password,
       trustOverride,
+      manualConsent,
       frameChannel,
     }),
   disconnectRemote: (sessionId: string) =>

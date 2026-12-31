@@ -386,9 +386,12 @@ pub async fn unlock_vault(
     let (mode, mut data) =
         decrypt_vault(&bytes, master_password.as_bytes()).map_err(|e| e.to_string())?;
     let cur = data.settings.registry_url.trim().trim_end_matches('/');
-    let migrated = cur.is_empty() || cur == "http://127.0.0.1:8787" || cur == "http://localhost:8787";
+    let mut migrated = cur.is_empty() || cur == "http://127.0.0.1:8787" || cur == "http://localhost:8787";
     if migrated {
         data.settings.registry_url = "https://muratyalcin.com.tr/mylaidesk".to_string();
+    }
+    if crate::state::deduplicate_recent(&mut data.recent) {
+        migrated = true;
     }
     {
         let mut v = state.vault.write().unwrap();
@@ -869,10 +872,55 @@ pub async fn list_network_peers(
 }
 
 #[tauri::command]
+pub async fn save_device_password(
+    target: String,
+    name: String,
+    password: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<SavedDevice>, String> {
+    let norm_target = normalize_target_cmp(&target);
+    let devices = {
+        let mut v = state.vault.write().unwrap();
+        if v.locked {
+            return Err("Kasa kilitli.".into());
+        }
+        if let Some(dev) = v
+            .data
+            .devices
+            .iter_mut()
+            .find(|d| normalize_target_cmp(&d.target) == norm_target)
+        {
+            dev.saved_password = Some(password);
+        } else {
+            v.data.devices.push(SavedDevice {
+                id: Uuid::new_v4().to_string(),
+                folder_id: None,
+                name: if name.trim().is_empty() {
+                    target.clone()
+                } else {
+                    name
+                },
+                target,
+                tags: Vec::new(),
+                notes: String::new(),
+                saved_password: Some(password),
+                preferred_quality: QualityPreset::Auto,
+                last_connected_ms: None,
+                favorite: false,
+            });
+        }
+        v.data.devices.clone()
+    };
+    state.save_vault()?;
+    Ok(devices)
+}
+
+#[tauri::command]
 pub async fn connect_remote(
     target: String,
     password: Option<String>,
     trust_override: bool,
+    manual_consent: Option<bool>,
     frame_channel: Channel<InvokeResponseBody>,
     state: State<'_, Arc<AppState>>,
     app: AppHandle,
@@ -883,6 +931,7 @@ pub async fn connect_remote(
         target,
         password,
         trust_override,
+        manual_consent.unwrap_or(false),
         frame_channel,
     )
     .await
@@ -1068,4 +1117,39 @@ pub async fn reply_admin_message(
         (id.device_id.as_str().to_string(), name)
     };
     crate::registry::send_device_reply(&reg_url, &device_id, &sender_name, trimmed).await
+}
+
+#[tauri::command]
+pub async fn check_peers_online_status(
+    targets: Vec<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<HashMap<String, crate::registry::DeviceOnlineStatus>, String> {
+    let reg_url = state.current_settings().registry_url;
+    Ok(crate::registry::check_devices_status(&reg_url, targets).await)
+}
+
+#[tauri::command]
+pub async fn check_app_update(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::updater::UpdateInfo, String> {
+    let reg_url = state.current_settings().registry_url;
+    crate::updater::check_for_update(&reg_url).await
+}
+
+#[tauri::command]
+pub async fn install_app_update(
+    download_url: String,
+    version: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    quit_flag: State<'_, crate::QuitFlag>,
+) -> Result<(), String> {
+    crate::updater::download_and_apply_update(
+        download_url,
+        version,
+        app,
+        Arc::clone(&state),
+        Arc::clone(&quit_flag.0),
+    )
+    .await
 }

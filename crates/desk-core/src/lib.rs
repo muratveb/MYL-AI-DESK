@@ -13,5 +13,6 @@ pub use identity::{
 };
 pub use protocol::{
     ALPN, AuthPayload, ControlMessage, FRAME_CODEC_JPEG, FrameHeader, InputEvent, MonitorInfo,
-    MonitorRect, MouseBtn, PROTOCOL_VERSION, QualityPreset, SessionPermissions, TransportKind,
+    MonitorRect, MouseBtn, PROTOCOL_VERSION, QualityPreset, REASON_INVALID_PASSWORD_PREFIX,
+    REASON_PASSWORD_REQUIRED, SessionPermissions, TransportKind,
 };
