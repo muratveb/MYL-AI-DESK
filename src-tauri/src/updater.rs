@@ -64,6 +64,20 @@ pub fn parse_semver(raw: &str) -> (u64, u64, u64) {
     (major, minor, patch)
 }
 
+fn is_compatible_download_url(url: &str, is_macos: bool) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    if is_macos {
+        path.ends_with(".app.zip") || path.ends_with(".dmg")
+    } else {
+        path.ends_with(".exe")
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 async fn fetch_github_release(client: &reqwest::Client) -> Option<UpdateInfo> {
     let resp = client
         .get(GITHUB_LATEST_RELEASE_API)
@@ -78,7 +92,12 @@ async fn fetch_github_release(client: &reqwest::Client) -> Option<UpdateInfo> {
     let download_url = if cfg!(target_os = "macos") {
         rel.assets
             .iter()
-            .find(|a| a.name.to_ascii_lowercase().ends_with(".dmg"))
+            .find(|a| a.name.to_ascii_lowercase().ends_with(".app.zip"))
+            .or_else(|| {
+                rel.assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".dmg"))
+            })
             .map(|a| a.browser_download_url.clone())
     } else {
         rel.assets
@@ -117,14 +136,17 @@ async fn fetch_server_release(client: &reqwest::Client, registry_url: &str) -> O
     let rel: ServerRelease = resp.json().await.ok()?;
     let current = env!("CARGO_PKG_VERSION").to_string();
     let latest = rel.version.trim_start_matches(['v', 'V']).to_string();
+    let compatible_url = rel
+        .download_url
+        .filter(|u| is_compatible_download_url(u, cfg!(target_os = "macos")));
     let update_available =
-        rel.download_url.is_some() && parse_semver(&latest) > parse_semver(&current);
+        compatible_url.is_some() && parse_semver(&latest) > parse_semver(&current);
     Some(UpdateInfo {
         current_version: current,
         latest_version: latest,
         update_available,
         notes: rel.notes,
-        download_url: rel.download_url,
+        download_url: compatible_url,
         published_at: rel.published_at,
         source: if rel.source.is_empty() {
             "server".to_string()
@@ -230,15 +252,26 @@ pub async fn download_and_apply_update(
     if cfg!(windows) && (bytes.len() < 1_000_000 || &bytes[..2] != b"MZ") {
         return Err("İndirilen dosya geçerli bir MYL AI DESK çalıştırılabilir dosyası değil.".into());
     }
-    if cfg!(target_os = "macos") && bytes.len() < 1_000_000 {
-        return Err("İndirilen macOS DMG dosyası eksik veya bozuk.".into());
+    let is_zip = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .ends_with(".zip");
+    if cfg!(target_os = "macos") {
+        if bytes.len() < 1_000_000 {
+            return Err("İndirilen macOS güncelleme dosyası eksik veya bozuk.".into());
+        }
+        if is_zip && &bytes[..2] != b"PK" {
+            return Err("İndirilen macOS .app.zip arşivi geçersiz.".into());
+        }
     }
     let _ = app.emit(
         "update-progress",
         UpdateProgress {
             stage: "installing".into(),
             percent: 98,
-            message: if cfg!(target_os = "macos") {
+            message: if cfg!(target_os = "macos") && !is_zip {
                 "DMG paketi açılıyor...".into()
             } else {
                 "Kuruluyor ve yeniden başlatılıyor...".into()
@@ -253,16 +286,149 @@ pub async fn download_and_apply_update(
 
     #[cfg(target_os = "macos")]
     {
-        let dl_dir = std::env::var_os("HOME")
-            .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+        if !is_zip {
+            let dl_dir = std::env::var_os("HOME")
+                .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+                .unwrap_or_else(std::env::temp_dir);
+            std::fs::create_dir_all(&dl_dir)
+                .map_err(|e| format!("İndirilenler klasörü oluşturulamadı: {e}"))?;
+            let dmg_path = dl_dir.join(format!("MYL-AI-DESK-v{safe_ver}.dmg"));
+            std::fs::write(&dmg_path, &bytes)
+                .map_err(|e| format!("DMG dosyası yazılamadı: {e}"))?;
+            let _ = std::process::Command::new("open").arg(&dmg_path).spawn();
+            let _ = (app, state, quit_flag);
+            return Ok(());
+        }
+
+        let updates_dir = std::env::var_os("HOME")
+            .map(|h| {
+                std::path::PathBuf::from(h)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("MYL AI DESK")
+                    .join("updates")
+            })
             .unwrap_or_else(std::env::temp_dir);
-        std::fs::create_dir_all(&dl_dir)
-            .map_err(|e| format!("İndirilenler klasörü oluşturulamadı: {e}"))?;
-        let dmg_path = dl_dir.join(format!("MYL-AI-DESK-v{safe_ver}.dmg"));
-        std::fs::write(&dmg_path, &bytes)
-            .map_err(|e| format!("DMG dosyası yazılamadı: {e}"))?;
-        let _ = std::process::Command::new("open").arg(&dmg_path).spawn();
-        let _ = (app, state, quit_flag);
+        std::fs::create_dir_all(&updates_dir)
+            .map_err(|e| format!("Güncelleme klasörü oluşturulamadı: {e}"))?;
+        let zip_path = updates_dir.join(format!("MYL-AI-DESK-v{safe_ver}.app.zip"));
+        std::fs::write(&zip_path, &bytes)
+            .map_err(|e| format!("Güncelleme arşivi yazılamadı: {e}"))?;
+
+        let stage_dir = updates_dir.join("stage");
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        std::fs::create_dir_all(&stage_dir)
+            .map_err(|e| format!("Güncelleme hazırlık klasörü oluşturulamadı: {e}"))?;
+
+        let unzip_status = std::process::Command::new("/usr/bin/ditto")
+            .args(["-xk"])
+            .arg(&zip_path)
+            .arg(&stage_dir)
+            .status()
+            .map_err(|e| format!("ditto başlatılamadı: {e}"))?;
+        if !unzip_status.success() {
+            return Err("İndirilen macOS güncelleme arşivi açılamadı.".into());
+        }
+
+        let preferred_app = stage_dir.join("MYL AI DESK.app");
+        let extracted_app = if preferred_app.is_dir() {
+            preferred_app
+        } else {
+            std::fs::read_dir(&stage_dir)
+                .map_err(|e| format!("Açılan klasör okunamadı: {e}"))?
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .find(|p| p.is_dir() && p.extension().and_then(|s| s.to_str()) == Some("app"))
+                .ok_or_else(|| "Arşiv içinde MYL AI DESK.app bulunamadı.".to_string())?
+        };
+        let _ = std::process::Command::new("/usr/bin/xattr")
+            .args(["-cr"])
+            .arg(&extracted_app)
+            .status();
+
+        // Replace the running .app bundle unless running from a read-only /Volumes/ DMG image.
+        let running_app = std::env::current_exe().ok().and_then(|exe| {
+            exe.ancestors()
+                .find(|p| p.extension().and_then(|s| s.to_str()) == Some("app"))
+                .map(|p| p.to_path_buf())
+        });
+        let target_app = match running_app {
+            Some(p) if !p.starts_with("/Volumes/") => p,
+            _ => {
+                let sys = std::path::PathBuf::from("/Applications/MYL AI DESK.app");
+                if std::fs::metadata("/Applications")
+                    .map(|m| !m.permissions().readonly())
+                    .unwrap_or(false)
+                {
+                    sys
+                } else {
+                    std::env::var_os("HOME")
+                        .map(|h| {
+                            std::path::PathBuf::from(h)
+                                .join("Applications")
+                                .join("MYL AI DESK.app")
+                        })
+                        .unwrap_or(sys)
+                }
+            }
+        };
+
+        let pid = std::process::id();
+        let script_path = updates_dir.join("apply-update.sh");
+        let admin_cmd = format!(
+            "rm -rf {} && mv {} {}",
+            sh_quote(&target_app.display().to_string()),
+            sh_quote(&extracted_app.display().to_string()),
+            sh_quote(&target_app.display().to_string()),
+        );
+        let osascript_expr = format!(
+            "do shell script \"{}\" with administrator privileges",
+            admin_cmd.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        let script = format!(
+            r#"#!/bin/sh
+PID={pid}
+TARGET={target}
+NEW_APP={new_app}
+ZIP={zip}
+SELF={self_path}
+PARENT="$(dirname "$TARGET")"
+i=0
+while [ $i -lt 40 ]; do
+  kill -0 "$PID" 2>/dev/null || break
+  sleep 0.25
+  i=$((i + 1))
+done
+sleep 0.3
+mkdir -p "$PARENT" 2>/dev/null || true
+if rm -rf "$TARGET" 2>/dev/null && mv "$NEW_APP" "$TARGET" 2>/dev/null; then
+  :
+else
+  /usr/bin/osascript -e {osa}
+fi
+/usr/bin/xattr -cr "$TARGET" 2>/dev/null || true
+/usr/bin/open -n "$TARGET"
+rm -f "$ZIP" "$SELF"
+"#,
+            pid = pid,
+            target = sh_quote(&target_app.display().to_string()),
+            new_app = sh_quote(&extracted_app.display().to_string()),
+            zip = sh_quote(&zip_path.display().to_string()),
+            self_path = sh_quote(&script_path.display().to_string()),
+            osa = sh_quote(&osascript_expr),
+        );
+        std::fs::write(&script_path, script)
+            .map_err(|e| format!("macOS güncelleme betiği yazılamadı: {e}"))?;
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), state.disconnect_all_sessions()).await;
+        quit_flag.store(true, Ordering::SeqCst);
+        let _ = app.remove_tray_by_id("main-tray");
+
+        std::process::Command::new("/bin/sh")
+            .arg(&script_path)
+            .spawn()
+            .map_err(|e| format!("macOS güncelleyici başlatılamadı: {e}"))?;
+
+        app.exit(0);
         return Ok(());
     }
 
@@ -354,5 +520,35 @@ mod tests {
         assert!(parse_semver("v1.0.0") > parse_semver("0.9.9"));
         assert!(parse_semver("v0.2.0") == parse_semver("0.2.0"));
         assert!(!(parse_semver("0.2.0") > parse_semver("0.2.0")));
+    }
+
+    #[test]
+    fn compatible_download_url_filters_by_platform() {
+        assert!(is_compatible_download_url(
+            "https://example.com/MYL-AI-DESK-macOS-AppleSilicon.app.zip",
+            true
+        ));
+        assert!(is_compatible_download_url(
+            "https://example.com/MYL-AI-DESK-macOS-AppleSilicon.dmg?raw=1",
+            true
+        ));
+        assert!(!is_compatible_download_url(
+            "https://example.com/MYL-AI-DESK.exe",
+            true
+        ));
+        assert!(is_compatible_download_url(
+            "https://example.com/MYL-AI-DESK.exe",
+            false
+        ));
+        assert!(!is_compatible_download_url(
+            "https://example.com/MYL-AI-DESK-macOS-AppleSilicon.app.zip",
+            false
+        ));
+    }
+
+    #[test]
+    fn sh_quote_escapes_spaces_and_single_quotes() {
+        assert_eq!(sh_quote("/Applications/MYL AI DESK.app"), "'/Applications/MYL AI DESK.app'");
+        assert_eq!(sh_quote("O'Brien"), "'O'\\''Brien'");
     }
 }

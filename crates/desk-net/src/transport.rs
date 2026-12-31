@@ -20,12 +20,24 @@ pub struct ResolvedTarget {
     pub transport: TransportKind,
 }
 
+fn is_routable_lan_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local()
+        }
+        std::net::IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && (v6.segments()[0] & 0xffc0) != 0xfe80
+        }
+    }
+}
+
 fn parse_lan_addrs(peer: &LanPeer) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     for raw in &peer.direct_addrs {
         if let Ok(sa) = raw.parse::<SocketAddr>()
-            && !sa.ip().is_loopback()
-            && !sa.ip().is_unspecified()
+            && is_routable_lan_ip(sa.ip())
             && !out.contains(&sa)
         {
             out.push(sa);
@@ -33,14 +45,15 @@ fn parse_lan_addrs(peer: &LanPeer) -> Vec<SocketAddr> {
     }
     if let (Some(ip_str), Some(port)) = (&peer.source_ip, peer.quic_port)
         && let Ok(ip) = ip_str.parse::<std::net::IpAddr>()
-        && !ip.is_loopback()
-        && !ip.is_unspecified()
+        && is_routable_lan_ip(ip)
     {
         let sa = SocketAddr::new(ip, port);
         if !out.contains(&sa) {
             out.insert(0, sa);
         }
     }
+    // Prefer IPv4 ahead of IPv6 so LAN dialing connects cleanly without IPv6 scope issues.
+    out.sort_by_key(|sa| if sa.is_ipv4() { 0u8 } else { 1u8 });
     out
 }
 
@@ -330,19 +343,17 @@ impl DeskEndpoint {
 
     pub fn local_direct_addrs(&self) -> (Option<u16>, Vec<String>) {
         let mut first_port = None;
-        let mut addrs = Vec::new();
+        let mut addrs: Vec<SocketAddr> = Vec::new();
         for sa in self.endpoint.addr().ip_addrs() {
             if first_port.is_none() {
                 first_port = Some(sa.port());
             }
-            if !sa.ip().is_loopback() && !sa.ip().is_unspecified() {
-                let s = sa.to_string();
-                if !addrs.contains(&s) {
-                    addrs.push(s);
-                }
+            if is_routable_lan_ip(sa.ip()) && !addrs.contains(sa) {
+                addrs.push(*sa);
             }
         }
-        (first_port, addrs)
+        addrs.sort_by_key(|sa| if sa.is_ipv4() { 0u8 } else { 1u8 });
+        (first_port, addrs.into_iter().map(|s| s.to_string()).collect())
     }
 
     /// Resolves a `ConnectTarget` using LAN cache first, then global Pkarr HTTPS Relays / DHT.
@@ -628,5 +639,17 @@ mod tests {
             parse_proxy_server_value("10.0.0.3:3128"),
             Some("http://10.0.0.3:3128".to_string())
         );
+    }
+
+    #[test]
+    fn routable_lan_ip_filters_link_local_and_loopback() {
+        use std::net::IpAddr;
+        assert!(is_routable_lan_ip("192.168.1.42".parse::<IpAddr>().unwrap()));
+        assert!(is_routable_lan_ip("10.0.0.5".parse::<IpAddr>().unwrap()));
+        assert!(!is_routable_lan_ip("127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!is_routable_lan_ip("0.0.0.0".parse::<IpAddr>().unwrap()));
+        assert!(!is_routable_lan_ip("169.254.12.34".parse::<IpAddr>().unwrap()));
+        assert!(!is_routable_lan_ip("fe80::1".parse::<IpAddr>().unwrap()));
+        assert!(!is_routable_lan_ip("::1".parse::<IpAddr>().unwrap()));
     }
 }

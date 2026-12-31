@@ -713,7 +713,265 @@ pub fn uninstall_app() -> Result<String, String> {
     win::uninstall_app_core(true)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const APP_BUNDLE_NAME: &str = "MYL AI DESK.app";
+    const LAUNCH_AGENT_LABEL: &str = "com.myl.aidesk";
+
+    fn home_dir() -> PathBuf {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+    }
+
+    fn system_app_path() -> PathBuf {
+        PathBuf::from("/Applications").join(APP_BUNDLE_NAME)
+    }
+
+    fn user_app_path() -> PathBuf {
+        home_dir().join("Applications").join(APP_BUNDLE_NAME)
+    }
+
+    fn launch_agent_plist() -> PathBuf {
+        home_dir()
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{LAUNCH_AGENT_LABEL}.plist"))
+    }
+
+    fn running_app_bundle() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors()
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("app"))
+            .map(|p| p.to_path_buf())
+    }
+
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    pub fn get_install_status() -> InstallStatus {
+        let sys = system_app_path();
+        let usr = user_app_path();
+        let running = running_app_bundle();
+        let current_exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+
+        let (installed_path, scope) = if sys.is_dir() {
+            (Some(sys), "system")
+        } else if usr.is_dir() {
+            (Some(usr), "user")
+        } else {
+            (None, "portable")
+        };
+
+        let running_from_installed = match (&running, &installed_path) {
+            (Some(r), Some(i)) => r == i,
+            _ => false,
+        };
+        let agent_exists = launch_agent_plist().is_file();
+
+        InstallStatus {
+            is_installed: installed_path.is_some(),
+            running_from_installed,
+            install_path: installed_path.map(|p| p.display().to_string()),
+            current_exe,
+            autostart_enabled: agent_exists,
+            service_installed: agent_exists,
+            scope: if installed_path.is_some() {
+                scope.to_string()
+            } else {
+                "portable".to_string()
+            },
+        }
+    }
+
+    pub fn install_app(opts: InstallOptions) -> Result<InstallResult, String> {
+        let src_app = running_app_bundle()
+            .ok_or_else(|| "Kurulum için uygulamayı .app paketinden çalıştırın.".to_string())?;
+        let sys = system_app_path();
+        let usr = user_app_path();
+
+        let (target_app, scope) = if src_app == sys {
+            (sys, "system".to_string())
+        } else if src_app == usr {
+            (usr, "user".to_string())
+        } else {
+            let sys_copy = Command::new("/usr/bin/ditto")
+                .arg(&src_app)
+                .arg(&sys)
+                .status();
+            if sys_copy.map(|s| s.success()).unwrap_or(false) {
+                (sys, "system".to_string())
+            } else {
+                let usr_parent = usr
+                    .parent()
+                    .ok_or_else(|| "Hedef klasör belirlenemedi.".to_string())?;
+                fs::create_dir_all(usr_parent)
+                    .map_err(|e| format!("~/Applications oluşturulamadı: {e}"))?;
+                let _ = fs::remove_dir_all(&usr);
+                let usr_status = Command::new("/usr/bin/ditto")
+                    .arg(&src_app)
+                    .arg(&usr)
+                    .status()
+                    .map_err(|e| format!("Uygulama kopyalanamadı: {e}"))?;
+                if !usr_status.success() {
+                    return Err("MYL AI DESK.app kopyalanamadı.".to_string());
+                }
+                (usr, "user".to_string())
+            }
+        };
+
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-cr"])
+            .arg(&target_app)
+            .status();
+
+        let plist_path = launch_agent_plist();
+        let autostart_enabled = if opts.autostart || opts.install_service {
+            let exe_path = target_app
+                .join("Contents")
+                .join("MacOS")
+                .join("myl-ai-desk");
+            if let Some(parent) = plist_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("LaunchAgents klasörü oluşturulamadı: {e}"))?;
+            }
+            let plist = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{LAUNCH_AGENT_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{exe}</string>
+    <string>--minimized</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+</dict>
+</plist>
+"#,
+                exe = xml_escape(&exe_path.display().to_string()),
+            );
+            fs::write(&plist_path, plist)
+                .map_err(|e| format!("LaunchAgent yazılamadı: {e}"))?;
+            let _ = Command::new("/bin/launchctl")
+                .args(["unload", "-w"])
+                .arg(&plist_path)
+                .status();
+            let _ = Command::new("/bin/launchctl")
+                .args(["load", "-w"])
+                .arg(&plist_path)
+                .status();
+            true
+        } else {
+            if plist_path.is_file() {
+                let _ = Command::new("/bin/launchctl")
+                    .args(["unload", "-w"])
+                    .arg(&plist_path)
+                    .status();
+                let _ = fs::remove_file(&plist_path);
+            }
+            false
+        };
+
+        if opts.desktop_shortcut {
+            let desktop_link = home_dir().join("Desktop").join(APP_BUNDLE_NAME);
+            if desktop_link.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(&desktop_link);
+            }
+            let _ = symlink(&target_app, &desktop_link);
+        }
+
+        let relaunching = opts.relaunch && src_app != target_app;
+        if relaunching {
+            let _ = Command::new("/usr/bin/open")
+                .args(["-n"])
+                .arg(&target_app)
+                .spawn();
+        }
+
+        Ok(InstallResult {
+            installed_path: target_app.display().to_string(),
+            scope,
+            autostart_enabled,
+            service_installed: autostart_enabled,
+            relaunching,
+            message: format!(
+                "MYL AI DESK macOS üzerine kuruldu: {}",
+                target_app.display()
+            ),
+        })
+    }
+
+    pub fn launch_installed_app() -> Result<(), String> {
+        let sys = system_app_path();
+        let usr = user_app_path();
+        let target = if sys.is_dir() {
+            sys
+        } else if usr.is_dir() {
+            usr
+        } else {
+            return Err("Kurulu MYL AI DESK.app bulunamadı.".to_string());
+        };
+        Command::new("/usr/bin/open")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("Uygulama başlatılamadı: {e}"))?;
+        Ok(())
+    }
+
+    pub fn uninstall_app() -> Result<String, String> {
+        let plist_path = launch_agent_plist();
+        if plist_path.is_file() {
+            let _ = Command::new("/bin/launchctl")
+                .args(["unload", "-w"])
+                .arg(&plist_path)
+                .status();
+            let _ = fs::remove_file(&plist_path);
+        }
+        let desktop_link = home_dir().join("Desktop").join(APP_BUNDLE_NAME);
+        if desktop_link
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(&desktop_link);
+        }
+        let running = running_app_bundle();
+        for candidate in [system_app_path(), user_app_path()] {
+            if candidate.is_dir() && running.as_ref() != Some(&candidate) {
+                let _ = fs::remove_dir_all(&candidate);
+            }
+        }
+        Ok("MYL AI DESK otomatik başlatma ve kurulum kayıtları kaldırıldı.".to_string())
+    }
+
+    pub fn handle_cli_flags_if_any() -> Option<i32> {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use mac::{
+    get_install_status, handle_cli_flags_if_any, install_app, launch_installed_app, uninstall_app,
+};
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn get_install_status() -> InstallStatus {
     let current = std::env::current_exe()
         .map(|p| p.display().to_string())
@@ -729,22 +987,22 @@ pub fn get_install_status() -> InstallStatus {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn install_app(_opts: InstallOptions) -> Result<InstallResult, String> {
-    Err("Otomatik kurulum şu an yalnızca Windows üzerinde destekleniyor.".to_string())
+    Err("Otomatik kurulum bu platformda henüz desteklenmiyor.".to_string())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn launch_installed_app() -> Result<(), String> {
     Err("Bu platformda desteklenmiyor.".to_string())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn uninstall_app() -> Result<String, String> {
     Err("Bu platformda desteklenmiyor.".to_string())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn handle_cli_flags_if_any() -> Option<i32> {
     None
 }
