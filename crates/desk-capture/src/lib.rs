@@ -3,7 +3,9 @@ use thiserror::Error;
 
 #[cfg(windows)]
 mod windows_impl;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod macos_impl;
+#[cfg(not(any(windows, target_os = "macos")))]
 mod stub;
 
 #[derive(Debug, Error)]
@@ -94,7 +96,11 @@ pub fn create_capturer() -> Box<dyn ScreenCapturer> {
     {
         Box::new(windows_impl::WindowsCapturer::new())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos_impl::MacosCapturer::new())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Box::new(stub::StubCapturer)
     }

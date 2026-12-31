@@ -3,7 +3,9 @@ use thiserror::Error;
 
 #[cfg(windows)]
 mod windows_impl;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod macos_impl;
+#[cfg(not(any(windows, target_os = "macos")))]
 mod stub;
 
 #[derive(Debug, Error)]
@@ -15,8 +17,7 @@ pub enum InputError {
 }
 
 /// Platform-agnostic input injector trait.
-/// Windows uses SendInput + hardware scancodes (Phase 1);
-/// macOS CGEventPost and Linux uinput/XTest plug in cleanly for Phase 2.
+/// Windows uses SendInput + hardware scancodes; macOS uses CoreGraphics CGEventPost.
 pub trait InputInjector: Send {
     fn inject(&mut self, event: &InputEvent, bounds: MonitorRect) -> Result<(), InputError>;
     fn release_all(&mut self) -> Result<(), InputError>;
@@ -27,7 +28,11 @@ pub fn create_injector() -> Box<dyn InputInjector> {
     {
         Box::new(windows_impl::WindowsInjector::new())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos_impl::MacosInjector::new())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Box::new(stub::StubInjector)
     }

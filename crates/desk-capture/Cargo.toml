@@ -12,3 +12,6 @@ thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+xcap = "0.8"

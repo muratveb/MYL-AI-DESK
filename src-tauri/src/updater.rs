@@ -75,11 +75,17 @@ async fn fetch_github_release(client: &reqwest::Client) -> Option<UpdateInfo> {
         return None;
     }
     let rel: GithubRelease = resp.json().await.ok()?;
-    let download_url = rel
-        .assets
-        .iter()
-        .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-        .map(|a| a.browser_download_url.clone());
+    let download_url = if cfg!(target_os = "macos") {
+        rel.assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(".dmg"))
+            .map(|a| a.browser_download_url.clone())
+    } else {
+        rel.assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+            .map(|a| a.browser_download_url.clone())
+    };
     let current = env!("CARGO_PKG_VERSION").to_string();
     let latest = rel.tag_name.trim_start_matches(['v', 'V']).to_string();
     let update_available =
@@ -221,15 +227,22 @@ pub async fn download_and_apply_update(
             }
         }
     }
-    if bytes.len() < 1_000_000 || &bytes[..2] != b"MZ" {
+    if cfg!(windows) && (bytes.len() < 1_000_000 || &bytes[..2] != b"MZ") {
         return Err("İndirilen dosya geçerli bir MYL AI DESK çalıştırılabilir dosyası değil.".into());
+    }
+    if cfg!(target_os = "macos") && bytes.len() < 1_000_000 {
+        return Err("İndirilen macOS DMG dosyası eksik veya bozuk.".into());
     }
     let _ = app.emit(
         "update-progress",
         UpdateProgress {
             stage: "installing".into(),
             percent: 98,
-            message: "Kuruluyor ve yeniden başlatılıyor...".into(),
+            message: if cfg!(target_os = "macos") {
+                "DMG paketi açılıyor...".into()
+            } else {
+                "Kuruluyor ve yeniden başlatılıyor...".into()
+            },
         },
     );
 
@@ -237,14 +250,34 @@ pub async fn download_and_apply_update(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
         .collect();
+
+    #[cfg(target_os = "macos")]
+    {
+        let dl_dir = std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&dl_dir)
+            .map_err(|e| format!("İndirilenler klasörü oluşturulamadı: {e}"))?;
+        let dmg_path = dl_dir.join(format!("MYL-AI-DESK-v{safe_ver}.dmg"));
+        std::fs::write(&dmg_path, &bytes)
+            .map_err(|e| format!("DMG dosyası yazılamadı: {e}"))?;
+        let _ = std::process::Command::new("open").arg(&dmg_path).spawn();
+        let _ = (app, state, quit_flag);
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "macos"))]
     let base_dir = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("MYL AI DESK")
         .join("updates");
+    #[cfg(not(target_os = "macos"))]
     std::fs::create_dir_all(&base_dir)
         .map_err(|e| format!("Güncelleme klasörü oluşturulamadı: {e}"))?;
+    #[cfg(not(target_os = "macos"))]
     let new_exe = base_dir.join(format!("MYL-AI-DESK-v{safe_ver}.exe"));
+    #[cfg(not(target_os = "macos"))]
     std::fs::write(&new_exe, &bytes)
         .map_err(|e| format!("Güncelleme dosyası yazılamadı: {e}"))?;
 

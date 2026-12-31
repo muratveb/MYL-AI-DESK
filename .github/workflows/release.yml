@@ -37,8 +37,84 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
           Copy-Item -Force "$env:CARGO_TARGET_DIR\release\myl-ai-desk.exe" dist-release/MYL-AI-DESK.exe
 
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: dist-release/MYL-AI-DESK.exe
+
+  build-macos-arm64:
+    runs-on: macos-14
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Rust toolchain (Apple Silicon)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Build Desktop UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run macOS unit tests
+        run: |
+          cargo test --workspace --exclude myl-ai-desk
+          cargo test --lib --manifest-path src-tauri/Cargo.toml
+
+      - name: Build macOS Apple Silicon App & DMG
+        run: |
+          npx --yes @tauri-apps/cli@2 build --target aarch64-apple-darwin --bundles dmg,app
+          mkdir -p dist-release
+          DMG_FILE="$(find "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/bundle/dmg" -maxdepth 1 -name '*.dmg' | head -n 1)"
+          if [ -z "$DMG_FILE" ]; then
+            echo "DMG file not found!"
+            exit 1
+          fi
+          cp -f "$DMG_FILE" dist-release/MYL-AI-DESK-macOS-AppleSilicon.dmg
+          APP_DIR="$(find "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/bundle/macos" -maxdepth 1 -name '*.app' | head -n 1)"
+          if [ -n "$APP_DIR" ]; then
+            ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" dist-release/MYL-AI-DESK-macOS-AppleSilicon.app.zip
+          fi
+          ls -lh dist-release/
+
+      - name: Upload macOS Apple Silicon artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64-release
+          path: dist-release/*
+
+  publish-release:
+    needs: [build-windows, build-macos-arm64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: dist-release
+
+      - name: Download macOS Apple Silicon artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-arm64-release
+          path: dist-release
+
+      - name: List release files
+        run: ls -lh dist-release/
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist-release/MYL-AI-DESK.exe
+          files: dist-release/*
           generate_release_notes: true
