@@ -25,6 +25,7 @@ import {
   DeviceModal,
   IdentityMismatchModal,
   IncomingModal,
+  InstallModal,
   SettingsModal,
   VaultUnlockModal,
 } from "./components/Modals";
@@ -39,6 +40,7 @@ export default function App() {
   const [hostSession, setHostSession] = useState<HostSessionEvent | null>(null);
   const [showAliasModal, setShowAliasModal] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showInstallModal, setShowInstallModal] = useState(false);
   const [editingDevice, setEditingDevice] = useState<SavedDevice | null | undefined>(undefined);
   const [mismatch, setMismatch] = useState<{
     target: string;
@@ -346,6 +348,7 @@ export default function App() {
           <HubView
             identity={boot.identity}
             network={boot.network}
+            installStatus={boot.install_status}
             settings={boot.settings}
             devices={boot.devices}
             recent={boot.recent}
@@ -354,6 +357,8 @@ export default function App() {
             onConnect={(target, label, tone, pw) => void handleConnect(target, label, tone, pw)}
             onEditAlias={() => setShowAliasModal(true)}
             onOpenSettings={() => setShowSettings(true)}
+            onOpenInstall={() => setShowInstallModal(true)}
+            onLaunchInstalled={() => void api.launchInstalledApp()}
             onAddDevice={() => setEditingDevice(null)}
             onEditDevice={(d) => setEditingDevice(d)}
             onDeleteDevice={async (id) => {
@@ -367,6 +372,7 @@ export default function App() {
             onRefreshNetwork={async () => {
               const network_peers = await api.listNetworkPeers();
               setBoot((prev) => (prev ? { ...prev, network_peers } : prev));
+              void api.republishDirectory();
             }}
           />
         )}
@@ -502,6 +508,8 @@ export default function App() {
 
       {showSettings && (
         <SettingsModal
+          identity={boot.identity}
+          installStatus={boot.install_status}
           settings={boot.settings}
           hasMasterPassword={boot.vault_has_master_password}
           trustedPeers={boot.trusted_peers}
@@ -531,7 +539,31 @@ export default function App() {
             const trusted_peers = await api.removeTrustedPeer(key);
             setBoot((prev) => (prev ? { ...prev, trusted_peers } : prev));
           }}
+          onOpenInstall={() => {
+            setShowSettings(false);
+            setShowInstallModal(true);
+          }}
+          onUninstall={async () => {
+            try {
+              const msg = await api.uninstallApp();
+              await refreshBootstrap();
+              return msg;
+            } catch (e) {
+              return String(e);
+            }
+          }}
           onClose={() => setShowSettings(false)}
+        />
+      )}
+
+      {showInstallModal && (
+        <InstallModal
+          installStatus={boot.install_status}
+          onInstalled={() => {
+            setShowInstallModal(false);
+            void refreshBootstrap();
+          }}
+          onClose={() => setShowInstallModal(false)}
         />
       )}
 

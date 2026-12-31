@@ -15,9 +15,36 @@ export interface IdentityView {
 export interface NetworkStatus {
   online: boolean;
   dht_ready: boolean;
+  dht_published: boolean;
   lan_ready: boolean;
   endpoint_id: string;
   status_text: string;
+}
+
+export interface InstallStatus {
+  is_installed: boolean;
+  running_from_installed: boolean;
+  install_path: string | null;
+  current_exe: string;
+  autostart_enabled: boolean;
+  service_installed: boolean;
+  scope: "system" | "user" | "portable" | string;
+}
+
+export interface InstallOptions {
+  autostart: boolean;
+  desktop_shortcut: boolean;
+  install_service: boolean;
+  relaunch: boolean;
+}
+
+export interface InstallResult {
+  installed_path: string;
+  scope: string;
+  autostart_enabled: boolean;
+  service_installed: boolean;
+  relaunching: boolean;
+  message: string;
 }
 
 export interface Folder {
@@ -109,6 +136,7 @@ export interface NetworkPeerView {
 export interface BootstrapState {
   identity: IdentityView;
   network: NetworkStatus;
+  install_status: InstallStatus;
   vault_locked: boolean;
   vault_has_master_password: boolean;
   folders: Folder[];

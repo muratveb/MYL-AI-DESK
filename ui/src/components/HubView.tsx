@@ -2,12 +2,14 @@ import React, { useMemo, useState } from "react";
 import type {
   AppSettings,
   IdentityView,
+  InstallStatus,
   NetworkPeerView,
   NetworkStatus,
   RecentSession,
   SavedDevice,
 } from "../types";
 import { dict } from "../i18n";
+import { InstallRail } from "./InstallRail";
 import {
   IconArrowRight,
   IconClock,
@@ -29,6 +31,7 @@ type HubSection = "all" | "recent" | "favorites" | "network";
 interface Props {
   identity: IdentityView;
   network: NetworkStatus;
+  installStatus: InstallStatus;
   settings: AppSettings;
   devices: SavedDevice[];
   recent: RecentSession[];
@@ -37,6 +40,8 @@ interface Props {
   onConnect: (target: string, label: string, tone?: string, password?: string | null) => void;
   onEditAlias: () => void;
   onOpenSettings: () => void;
+  onOpenInstall: () => void;
+  onLaunchInstalled: () => void;
   onAddDevice: () => void;
   onEditDevice: (d: SavedDevice) => void;
   onDeleteDevice: (id: string) => void;
@@ -66,6 +71,7 @@ function timeAgo(ms: number) {
 export const HubView: React.FC<Props> = ({
   identity,
   network,
+  installStatus,
   settings,
   devices,
   recent,
@@ -74,6 +80,8 @@ export const HubView: React.FC<Props> = ({
   onConnect,
   onEditAlias,
   onOpenSettings,
+  onOpenInstall,
+  onLaunchInstalled,
   onAddDevice,
   onEditDevice,
   onDeleteDevice,
@@ -82,6 +90,8 @@ export const HubView: React.FC<Props> = ({
 }) => {
   const t = dict(settings.language);
   const [target, setTarget] = useState("");
+  const [quickPassword, setQuickPassword] = useState("");
+  const [showQuickPw, setShowQuickPw] = useState(false);
   const [section, setSection] = useState<HubSection>("all");
   const [listFilter, setListFilter] = useState("");
   const [copiedField, setCopiedField] = useState<string | null>(null);
@@ -100,8 +110,9 @@ export const HubView: React.FC<Props> = ({
     e.preventDefault();
     const trimmed = target.trim();
     if (!trimmed) return;
-    onConnect(trimmed, trimmed, "#38bdf8");
+    onConnect(trimmed, trimmed, "#38bdf8", quickPassword.trim() ? quickPassword : null);
     setTarget("");
+    setQuickPassword("");
   };
 
   const favorites = useMemo(
@@ -169,8 +180,30 @@ export const HubView: React.FC<Props> = ({
     { id: "network", label: t.tabNetwork, count: networkPeers.length, dot: onlineCount > 0 },
   ];
 
+  const showInstallRail = !installStatus.running_from_installed;
+  const networkLabel = network.dht_published
+    ? "P2P/DHT Yayınlandı ✓"
+    : network.online
+      ? "P2P hazır · DHT yayınlanıyor..."
+      : network.status_text;
+  const accessBadgeText = !settings.require_consent
+    ? "Otomatik Kabul"
+    : settings.allow_unattended
+      ? "Şifreli Erişim"
+      : t.unattendedOff;
+
   return (
-    <div className="hub-canvas flex-1 overflow-y-auto px-6 sm:px-9 py-7">
+    <div className="flex-1 flex min-h-0 overflow-hidden">
+      {showInstallRail && (
+        <InstallRail
+          installStatus={installStatus}
+          settings={settings}
+          onOpenInstall={onOpenInstall}
+          onLaunchInstalled={onLaunchInstalled}
+          onOpenSettings={onOpenSettings}
+        />
+      )}
+      <div className="hub-canvas flex-1 overflow-y-auto px-6 sm:px-9 py-7">
       <div className="max-w-[1060px] mx-auto space-y-7">
         {/* Monolithic Hero Band: This Device + Quick Connect */}
         <section
@@ -183,26 +216,30 @@ export const HubView: React.FC<Props> = ({
           {/* Left: This Device ID & Alias */}
           <div className="lg:col-span-5 flex flex-col gap-3 min-w-0 lg:pr-5 lg:border-r lg:border-white/[0.06]">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400 min-w-0">
                 <span
                   className="w-2 h-2 rounded-full lamp shrink-0"
-                  data-level={network.online ? "online" : network.lan_ready ? "service" : "down"}
+                  data-level={network.dht_published ? "online" : network.online ? "online" : network.lan_ready ? "service" : "down"}
                 />
-                <span>{t.thisDevice}</span>
-                <span className="font-normal normal-case tracking-normal text-slate-500">
-                  · {network.online ? "P2P/DHT hazır" : network.status_text}
+                <span className="shrink-0">{t.thisDevice}</span>
+                <span
+                  className={`font-normal normal-case tracking-normal truncate ${
+                    network.dht_published ? "text-emerald-400" : "text-slate-500"
+                  }`}
+                >
+                  · {networkLabel}
                 </span>
               </div>
               <button
                 onClick={onOpenSettings}
-                className={`px-2 py-0.5 rounded-full text-[10px] font-medium flex items-center gap-1 cursor-pointer border transition-colors ${
-                  settings.allow_unattended
+                className={`px-2 py-0.5 rounded-full text-[10px] font-medium flex items-center gap-1 cursor-pointer border transition-colors shrink-0 ${
+                  !settings.require_consent || settings.allow_unattended
                     ? "bg-emerald-950/60 border-emerald-700/50 text-emerald-300"
                     : "bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-slate-200"
                 }`}
               >
                 <IconShield className="w-3 h-3" />
-                {settings.allow_unattended ? t.unattendedOn : t.unattendedOff}
+                {accessBadgeText}
               </button>
             </div>
 
@@ -283,6 +320,18 @@ export const HubView: React.FC<Props> = ({
                 className="flex-1 min-w-0 px-3 py-2 bg-transparent text-sm text-slate-100 focus:outline-none font-mono placeholder:font-sans"
               />
               <button
+                type="button"
+                onClick={() => setShowQuickPw((s) => !s)}
+                title="Gözetimsiz şifre ile bağlan"
+                className={`p-2 rounded-lg cursor-pointer transition-colors shrink-0 mr-1 ${
+                  showQuickPw || quickPassword
+                    ? "bg-sky-500/15 text-sky-300"
+                    : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.06]"
+                }`}
+              >
+                <IconKey className="w-4 h-4" />
+              </button>
+              <button
                 type="submit"
                 className="px-5 py-2.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
               >
@@ -290,6 +339,19 @@ export const HubView: React.FC<Props> = ({
                 <IconArrowRight className="w-3.5 h-3.5" />
               </button>
             </div>
+            {showQuickPw && (
+              <input
+                type="password"
+                value={quickPassword}
+                onChange={(e) => setQuickPassword(e.target.value)}
+                placeholder="Gözetimsiz erişim şifresi (opsiyonel — boşsa karşıdan onay istenir)"
+                className="w-full px-3 py-2 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-sky-400/70"
+                style={{
+                  background: "var(--surface-input)",
+                  border: "1px solid var(--hairline)",
+                }}
+              />
+            )}
             <div className="flex items-center justify-between text-[11px] text-slate-500 px-0.5">
               <span>
                 Örnek: <span className="text-sky-400 font-mono">murat@myldesk</span> veya{" "}
@@ -642,6 +704,7 @@ export const HubView: React.FC<Props> = ({
             )}
           </section>
         )}
+      </div>
       </div>
     </div>
   );

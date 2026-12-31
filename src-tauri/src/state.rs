@@ -46,6 +46,7 @@ pub struct IncomingDecision {
 pub struct NetworkStatus {
     pub online: bool,
     pub dht_ready: bool,
+    pub dht_published: bool,
     pub lan_ready: bool,
     pub endpoint_id: String,
     pub status_text: String,
@@ -214,6 +215,7 @@ impl AppState {
             network_status: RwLock::new(NetworkStatus {
                 online: false,
                 dht_ready: false,
+                dht_published: false,
                 lan_ready: false,
                 endpoint_id,
                 status_text: "Ağ başlatılıyor...".to_string(),
@@ -364,15 +366,15 @@ impl AppState {
         views
     }
 
-    pub async fn publish_directory_now(&self) {
+    pub async fn publish_directory_now(&self, app: Option<&AppHandle>) -> bool {
         let dir_opt = self.directory.lock().await.clone();
-        let Some(dir) = dir_opt else { return };
+        let Some(dir) = dir_opt else { return false };
         let (sk, device_id, alias, eid) = {
             let Ok(id) = self.identity.read() else {
-                return;
+                return false;
             };
             let Ok(sk) = id.secret_key_bytes() else {
-                return;
+                return false;
             };
             (sk, id.device_id.clone(), id.alias.clone(), id.endpoint_id.clone())
         };
@@ -380,8 +382,21 @@ impl AppState {
             .publish_identity(sk, &device_id, alias.as_ref(), &eid)
             .await
         {
-            Ok(()) => info!("Published identity to global Pkarr DHT directory"),
-            Err(e) => warn!("Pkarr DHT publish warning: {e}"),
+            Ok(()) => {
+                info!("Published identity to global Pkarr DHT directory");
+                if let Ok(mut st) = self.network_status.write() {
+                    st.dht_published = true;
+                    st.status_text = "Çevrimiçi · P2P/DHT Yayınlandı".to_string();
+                }
+                if let Some(handle) = app {
+                    self.emit_network_status(handle);
+                }
+                true
+            }
+            Err(e) => {
+                warn!("Pkarr DHT publish warning: {e}");
+                false
+            }
         }
     }
 
@@ -536,10 +551,20 @@ impl AppState {
                 self.emit_network_status(&app);
 
                 let pub_state = Arc::clone(&self);
+                let pub_app = app.clone();
                 tokio::spawn(async move {
+                    // Retry aggressively on startup until the initial global DHT publish succeeds.
+                    for delay in [0u64, 3, 8, 15, 30] {
+                        if delay > 0 {
+                            tokio::time::sleep(Duration::from_secs(delay)).await;
+                        }
+                        if pub_state.publish_directory_now(Some(&pub_app)).await {
+                            break;
+                        }
+                    }
                     loop {
-                        pub_state.publish_directory_now().await;
-                        tokio::time::sleep(Duration::from_secs(25 * 60)).await;
+                        tokio::time::sleep(Duration::from_secs(20 * 60)).await;
+                        let _ = pub_state.publish_directory_now(Some(&pub_app)).await;
                     }
                 });
             }

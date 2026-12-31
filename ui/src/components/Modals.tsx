@@ -6,6 +6,8 @@ import type {
   ConnectErrorPayload,
   IdentityView,
   IncomingRequestPayload,
+  InstallOptions,
+  InstallStatus,
   LookMode,
   QualityPreset,
   SavedDevice,
@@ -211,9 +213,11 @@ export const AliasModal: React.FC<{
           <div className="bg-emerald-950/40 border border-emerald-600/30 rounded-xl px-3.5 py-2 text-[11px] text-emerald-300">
             {claimedKey.mailMode === "local_outbox"
               ? `✓ Yerel test modu: Kurtarma e-postası Admin Paneli → E-posta Kayıtları sekmesine düştü (${claimedKey.email}).`
-              : claimedKey.mailSent
-                ? `✓ Kurtarma bilgisi ${claimedKey.email} adresine gönderildi.`
-                : `⚠ E-posta gönderimi başarısız oldu; lütfen aşağıdaki PDF'i indirin.`}
+              : claimedKey.mailMode === "p2p_offline"
+                ? `✓ P2P/DHT çevrimdışı modu: İsmiz global DHT ağına yayınlandı. Merkezi sunucu çevrimdışı olduğu için e-posta gönderilemedi — lütfen bu anahtarı kopyalayın veya PDF olarak indirin.`
+                : claimedKey.mailSent
+                  ? `✓ Kurtarma bilgisi ${claimedKey.email} adresine gönderildi.`
+                  : `⚠ E-posta gönderimi başarısız oldu; lütfen aşağıdaki PDF'i indirin.`}
           </div>
 
           <div className="bg-slate-950 border border-white/10 rounded-xl p-4 space-y-2">
@@ -348,7 +352,9 @@ export const AliasModal: React.FC<{
                     {checking
                       ? "Kontrol ediliyor..."
                       : check?.available
-                        ? "✓ Bu isim uygun"
+                        ? check.server_reachable
+                          ? "✓ Bu isim uygun"
+                          : "✓ Uygun (P2P/DHT)"
                         : `✕ ${check?.reason || "Uygun değil"}`}
                   </span>
                 )}
@@ -752,6 +758,8 @@ export const DeviceModal: React.FC<{
 
 /* Settings Modal */
 export const SettingsModal: React.FC<{
+  identity: IdentityView;
+  installStatus: InstallStatus;
   settings: AppSettings;
   hasMasterPassword: boolean;
   trustedPeers: Record<string, TrustedPeer>;
@@ -759,8 +767,12 @@ export const SettingsModal: React.FC<{
   onSetUnattended: (password: string, enabled: boolean) => Promise<string | null>;
   onSetMasterPassword: (pw: string) => Promise<string | null>;
   onRemoveTrusted: (key: string) => Promise<void>;
+  onOpenInstall: () => void;
+  onUninstall: () => Promise<string | null>;
   onClose: () => void;
 }> = ({
+  identity,
+  installStatus,
   settings,
   hasMasterPassword,
   trustedPeers,
@@ -768,12 +780,15 @@ export const SettingsModal: React.FC<{
   onSetUnattended,
   onSetMasterPassword,
   onRemoveTrusted,
+  onOpenInstall,
+  onUninstall,
   onClose,
 }) => {
   const [unattPw, setUnattPw] = useState("");
   const [unattEnabled, setUnattEnabled] = useState(settings.allow_unattended);
   const [masterPw, setMasterPw] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [copiedEid, setCopiedEid] = useState(false);
 
   const patch = (partial: Partial<AppSettings>) =>
     void onUpdateSettings({ ...settings, ...partial });
@@ -850,6 +865,90 @@ export const SettingsModal: React.FC<{
               className="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-slate-100 font-mono"
             />
           </label>
+          <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-1.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">Direkt P2P Anahtarı (Yedek Adres / EndpointId)</span>
+              <button
+                type="button"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(identity.endpoint_id);
+                  setCopiedEid(true);
+                  setTimeout(() => setCopiedEid(false), 1600);
+                }}
+                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 text-[11px] flex items-center gap-1 cursor-pointer"
+              >
+                <IconCopy className="w-3 h-3" />
+                {copiedEid ? "Kopyalandı" : "Kopyala"}
+              </button>
+            </div>
+            <div className="font-mono text-[10.5px] text-slate-300 break-all selectable">
+              {identity.endpoint_id}
+            </div>
+            <div className="text-[10.5px] text-slate-500">
+              Kurumsal ağlarda DHT engellenirse karşı bilgisayardan doğrudan bu adresle bağlanabilirsiniz.
+            </div>
+          </div>
+        </section>
+
+        {/* Installation & Service */}
+        <section className="space-y-3 border-b border-slate-800 pb-4 text-xs">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Kurulum ve Servis
+          </h3>
+          <div className="bg-slate-950 border border-slate-800 rounded-lg p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-300">Çalışma Modu</span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10.5px] font-medium ${
+                  installStatus.running_from_installed
+                    ? "bg-emerald-500/15 text-emerald-300"
+                    : "bg-amber-500/15 text-amber-300"
+                }`}
+              >
+                {installStatus.running_from_installed
+                  ? installStatus.scope === "system"
+                    ? "Kurulu (Sistem / Servis)"
+                    : "Kurulu (Kullanıcı)"
+                  : "Taşınabilir Tek Dosya"}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">Otomatik Başlatma</span>
+              <span className={installStatus.autostart_enabled ? "text-emerald-400" : "text-slate-500"}>
+                {installStatus.autostart_enabled
+                  ? installStatus.service_installed
+                    ? "Etkin (Yönetici Görevi + Run)"
+                    : "Etkin (Açılışta --minimized)"
+                  : "Kapalı"}
+              </span>
+            </div>
+            {installStatus.install_path && (
+              <div className="font-mono text-[10px] text-slate-500 break-all">
+                Dizin: {installStatus.install_path}
+              </div>
+            )}
+            <div className="flex items-center justify-end gap-2 pt-1">
+              {installStatus.is_installed && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const msg = await onUninstall();
+                    if (msg) setFeedback(msg);
+                  }}
+                  className="px-3 py-1.5 rounded bg-red-900/60 hover:bg-red-700 text-red-100 text-[11px] font-medium cursor-pointer"
+                >
+                  Sistemden Kaldır
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenInstall}
+                className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold cursor-pointer"
+              >
+                {installStatus.is_installed ? "Kurulumu Güncelle" : "Bu Cihaza Kur..."}
+              </button>
+            </div>
+          </div>
         </section>
 
         {/* Security & Unattended Access */}
@@ -1001,6 +1100,151 @@ export const IdentityMismatchModal: React.FC<{
     </div>
   </div>
 );
+
+/* Self-Installer Modal */
+export const InstallModal: React.FC<{
+  installStatus: InstallStatus;
+  onInstalled: (msg: string) => void;
+  onClose: () => void;
+}> = ({ installStatus, onInstalled, onClose }) => {
+  const [autostart, setAutostart] = useState(true);
+  const [installService, setInstallService] = useState(true);
+  const [desktopShortcut, setDesktopShortcut] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const targetPreview = installService
+    ? "C:\\Program Files\\MYL AI DESK\\MYL-AI-DESK.exe"
+    : "%LOCALAPPDATA%\\Programs\\MYL AI DESK\\MYL-AI-DESK.exe";
+
+  const handleInstall = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    const opts: InstallOptions = {
+      autostart,
+      desktop_shortcut: desktopShortcut,
+      install_service: installService,
+      relaunch: true,
+    };
+    try {
+      const res = await api.installApp(opts);
+      onInstalled(res.message);
+    } catch (err) {
+      setError(String(err));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+      <form
+        onSubmit={handleInstall}
+        className="w-full max-w-md bg-slate-900 border border-sky-500/40 rounded-2xl p-6 shadow-2xl space-y-4"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center text-sky-300">
+              <IconShield className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-semibold text-slate-100">
+                {installStatus.is_installed
+                  ? "MYL AI DESK Kurulumunu Güncelle"
+                  : "MYL AI DESK'i Bu Cihaza Kur"}
+              </h2>
+              <p className="text-xs text-slate-400">
+                AnyDesk tarzı hızlı kurulum — birkaç saniyede tamamlanır.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-slate-400 hover:text-slate-100 cursor-pointer"
+          >
+            <IconX />
+          </button>
+        </div>
+
+        <div className="bg-slate-950 border border-white/[0.08] rounded-xl p-3 space-y-1">
+          <div className="text-[10px] uppercase tracking-wider text-slate-500">
+            Kurulum Dizini
+          </div>
+          <div className="font-mono text-[11px] text-sky-300 break-all">
+            {targetPreview}
+          </div>
+        </div>
+
+        <div className="space-y-2.5 text-xs text-slate-200">
+          <label className="flex items-start justify-between gap-3 cursor-pointer p-2.5 rounded-xl bg-white/[0.025] border border-white/[0.06]">
+            <div>
+              <div className="font-medium">Bilgisayar açılınca otomatik başlat</div>
+              <div className="text-[11px] text-slate-400">
+                Her yeniden başlatmada arka planda küçültülmüş olarak açılır ve bağlantı bekler.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={autostart}
+              onChange={(e) => setAutostart(e.target.checked)}
+              className="setting-check mt-0.5"
+            />
+          </label>
+
+          <label className="flex items-start justify-between gap-3 cursor-pointer p-2.5 rounded-xl bg-white/[0.025] border border-white/[0.06]">
+            <div>
+              <div className="font-medium">Yönetici servisi / yüksek öncelikli görevle kur</div>
+              <div className="text-[11px] text-slate-400">
+                Windows UAC izni ister. Admin yetkiniz yoksa kapatıp kullanıcı dizinine kurabilirsiniz.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={installService}
+              onChange={(e) => setInstallService(e.target.checked)}
+              className="setting-check mt-0.5"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-3 cursor-pointer p-2.5 rounded-xl bg-white/[0.025] border border-white/[0.06]">
+            <span className="font-medium">Masaüstü kısayolu oluştur</span>
+            <input
+              type="checkbox"
+              checked={desktopShortcut}
+              onChange={(e) => setDesktopShortcut(e.target.checked)}
+              className="setting-check"
+            />
+          </label>
+        </div>
+
+        {error && (
+          <div className="rounded-lg px-3 py-2 bg-red-950/60 border border-red-600/40 text-xs text-red-200 leading-relaxed">
+            {error}
+          </div>
+        )}
+
+        <div className="flex items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={busy}
+            className="px-4 py-2 rounded-lg text-xs text-slate-300 hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+          >
+            Vazgeç
+          </button>
+          <button
+            type="submit"
+            disabled={busy}
+            className="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-50"
+          >
+            {busy ? "Kuruluyor..." : "Kur ve Kurulu Dizinle Başlat"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};
 
 /* Vault Unlock Screen */
 export const VaultUnlockModal: React.FC<{

@@ -28,6 +28,7 @@ pub struct IdentityView {
 pub struct BootstrapState {
     pub identity: IdentityView,
     pub network: NetworkStatus,
+    pub install_status: crate::installer::InstallStatus,
     pub vault_locked: bool,
     pub vault_has_master_password: bool,
     pub folders: Vec<Folder>,
@@ -61,6 +62,7 @@ fn normalize_target_cmp(s: &str) -> String {
 pub async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<BootstrapState, String> {
     let identity = make_identity_view(&state);
     let network = state.network_status.read().unwrap().clone();
+    let install_status = crate::installer::get_install_status();
     let live = match state.lan.lock().await.as_ref() {
         Some(lan) => lan.list_peers(),
         None => Vec::new(),
@@ -71,6 +73,7 @@ pub async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Boot
     Ok(BootstrapState {
         identity,
         network,
+        install_status,
         vault_locked: v.locked,
         vault_has_master_password: v.mode == VaultMode::MasterPassword,
         folders: if v.locked { vec![] } else { v.data.folders.clone() },
@@ -84,6 +87,42 @@ pub async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Boot
         settings: v.data.settings.clone(),
         network_peers,
     })
+}
+
+#[tauri::command]
+pub async fn get_install_status() -> Result<crate::installer::InstallStatus, String> {
+    Ok(crate::installer::get_install_status())
+}
+
+#[tauri::command]
+pub async fn install_app(
+    options: crate::installer::InstallOptions,
+) -> Result<crate::installer::InstallResult, String> {
+    tokio::task::spawn_blocking(move || crate::installer::install_app(options))
+        .await
+        .map_err(|e| format!("Kurulum görevi hatası: {e}"))?
+}
+
+#[tauri::command]
+pub async fn launch_installed_app() -> Result<(), String> {
+    tokio::task::spawn_blocking(crate::installer::launch_installed_app)
+        .await
+        .map_err(|e| format!("Başlatma hatası: {e}"))?
+}
+
+#[tauri::command]
+pub async fn uninstall_app() -> Result<String, String> {
+    tokio::task::spawn_blocking(crate::installer::uninstall_app)
+        .await
+        .map_err(|e| format!("Kaldırma hatası: {e}"))?
+}
+
+#[tauri::command]
+pub async fn republish_directory(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<bool, String> {
+    Ok(state.publish_directory_now(Some(&app)).await)
 }
 
 #[tauri::command]
@@ -145,6 +184,7 @@ pub async fn set_master_password(
 pub async fn set_alias(
     alias: String,
     state: State<'_, Arc<AppState>>,
+    app: AppHandle,
 ) -> Result<IdentityView, String> {
     let trimmed = alias.trim();
     let parsed = if trimmed.is_empty() {
@@ -158,8 +198,9 @@ pub async fn set_alias(
         lan.update_alias(parsed.map(|a| a.to_string()));
     }
     let state_pub = Arc::clone(&state);
+    let app_pub = app.clone();
     tokio::spawn(async move {
-        state_pub.publish_directory_now().await;
+        let _ = state_pub.publish_directory_now(Some(&app_pub)).await;
     });
 
     Ok(make_identity_view(&state))
@@ -182,7 +223,46 @@ pub async fn check_alias_availability(
 ) -> Result<crate::registry::AliasCheckResult, String> {
     let url = state.current_settings().registry_url;
     let device_id = state.identity.read().unwrap().device_id.as_str().to_string();
-    Ok(crate::registry::check_alias(&url, &name, &device_id).await)
+    let res = crate::registry::check_alias(&url, &name, &device_id).await;
+    if res.server_reachable {
+        return Ok(res);
+    }
+
+    // Offline registry fallback: validate locally and check global Pkarr DHT directly.
+    let normalized = match DeviceAlias::normalize(&name) {
+        Ok(a) => a,
+        Err(e) => {
+            return Ok(crate::registry::AliasCheckResult {
+                normalized: None,
+                valid: false,
+                available: false,
+                reason: Some(e.to_string()),
+                server_reachable: false,
+            });
+        }
+    };
+
+    let dir_opt = state.directory.lock().await.clone();
+    if let Some(dir) = dir_opt
+        && let Some(existing) = dir.resolve("alias", normalized.as_str()).await
+        && existing.device_id != device_id
+    {
+        return Ok(crate::registry::AliasCheckResult {
+            normalized: Some(normalized.to_string()),
+            valid: true,
+            available: false,
+            reason: Some("Bu isim P2P/DHT ağında başka bir cihazda kayıtlı.".into()),
+            server_reachable: false,
+        });
+    }
+
+    Ok(crate::registry::AliasCheckResult {
+        normalized: Some(normalized.to_string()),
+        valid: true,
+        available: true,
+        reason: Some("Merkezi sunucu çevrimdışı · P2P/DHT üzerinden kaydedilebilir".into()),
+        server_reachable: false,
+    })
 }
 
 #[tauri::command]
@@ -190,6 +270,7 @@ pub async fn claim_alias(
     name: String,
     email: String,
     state: State<'_, Arc<AppState>>,
+    app: AppHandle,
 ) -> Result<ClaimAliasResponse, String> {
     let normalized = DeviceAlias::normalize(&name).map_err(|e| e.to_string())?;
     let valid_email = desk_core::validate_email(&email).map_err(|e| e.to_string())?;
@@ -203,7 +284,7 @@ pub async fn claim_alias(
         )
     };
 
-    let res = crate::registry::claim_alias(
+    let (recovery_key, claimed_at_ms, mail_delivery_mode, mail_sent) = match crate::registry::claim_alias(
         &url,
         normalized.as_str(),
         &valid_email,
@@ -211,24 +292,50 @@ pub async fn claim_alias(
         &endpoint_id,
         &hostname,
     )
-    .await?;
+    .await
+    {
+        Ok(res) => (
+            res.recovery_key,
+            res.claimed_at_ms,
+            res.mail_delivery_mode,
+            res.mail_sent,
+        ),
+        Err(err) if err.contains("bağlanılamadı") || err.contains("ayarlı değil") => {
+            // Check DHT collision before saving offline so we don't steal an active peer's alias.
+            if let Some(dir) = state.directory.lock().await.clone()
+                && let Some(existing) = dir.resolve("alias", normalized.as_str()).await
+                && existing.device_id != device_id
+            {
+                return Err("Bu isim P2P/DHT ağında başka bir cihaz tarafından kullanılıyor.".into());
+            }
+            let local_key = desk_core::generate_recovery_key_64().map_err(|e| e.to_string())?;
+            (
+                local_key,
+                crate::state::now_ms(),
+                "p2p_offline".to_string(),
+                false,
+            )
+        }
+        Err(err) => return Err(err),
+    };
 
     state.update_alias_and_persist(Some(normalized.clone()))?;
     if let Some(lan) = state.lan.lock().await.as_ref() {
         lan.update_alias(Some(normalized.to_string()));
     }
     let state_pub = Arc::clone(&state);
+    let app_pub = app.clone();
     tokio::spawn(async move {
-        state_pub.publish_directory_now().await;
+        let _ = state_pub.publish_directory_now(Some(&app_pub)).await;
     });
 
     Ok(ClaimAliasResponse {
         identity: make_identity_view(&state),
-        email: res.email,
-        recovery_key: res.recovery_key,
-        claimed_at_ms: res.claimed_at_ms,
-        mail_delivery_mode: res.mail_delivery_mode,
-        mail_sent: res.mail_sent,
+        email: valid_email,
+        recovery_key,
+        claimed_at_ms,
+        mail_delivery_mode,
+        mail_sent,
     })
 }
 
@@ -252,6 +359,7 @@ pub async fn confirm_alias_recovery(
     otp_code: String,
     restore_device_id: bool,
     state: State<'_, Arc<AppState>>,
+    app: AppHandle,
 ) -> Result<IdentityView, String> {
     let url = state.current_settings().registry_url;
     let (device_id, endpoint_id) = {
@@ -281,8 +389,9 @@ pub async fn confirm_alias_recovery(
         lan.update_alias(Some(normalized.to_string()));
     }
     let state_pub = Arc::clone(&state);
+    let app_pub = app.clone();
     tokio::spawn(async move {
-        state_pub.publish_directory_now().await;
+        let _ = state_pub.publish_directory_now(Some(&app_pub)).await;
     });
 
     Ok(make_identity_view(&state))

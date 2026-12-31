@@ -6,6 +6,9 @@ import type {
   ClaimAliasResponse,
   IdentityView,
   InputEvent,
+  InstallOptions,
+  InstallResult,
+  InstallStatus,
   NetworkPeerView,
   QualityPreset,
   RecoveryChallengeResponse,
@@ -16,6 +19,12 @@ import type {
 
 export const api = {
   getBootstrapState: () => invoke<BootstrapState>("get_bootstrap_state"),
+  getInstallStatus: () => invoke<InstallStatus>("get_install_status"),
+  installApp: (options: InstallOptions) =>
+    invoke<InstallResult>("install_app", { options }),
+  launchInstalledApp: () => invoke<void>("launch_installed_app"),
+  uninstallApp: () => invoke<string>("uninstall_app"),
+  republishDirectory: () => invoke<boolean>("republish_directory"),
   unlockVault: (masterPassword: string) =>
     invoke<BootstrapState>("unlock_vault", { masterPassword }),
   lockVault: () => invoke<void>("lock_vault"),

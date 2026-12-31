@@ -1,6 +1,7 @@
 pub mod client;
 pub mod commands;
 pub mod host;
+pub mod installer;
 pub mod recovery_pdf;
 pub mod registry;
 pub mod state;
@@ -65,12 +66,17 @@ fn trim_working_set_hint() {
 }
 
 pub fn run() {
+    if let Some(code) = installer::handle_cli_flags_if_any() {
+        std::process::exit(code);
+    }
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .try_init();
 
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
     let data_dir = parse_data_dir_arg().unwrap_or_else(default_data_dir);
     info!("MYL AI DESK data directory: {}", data_dir.display());
 
@@ -79,6 +85,13 @@ pub fn run() {
     tauri::Builder::default()
         .manage(Arc::clone(&app_state))
         .setup(move |app| {
+            if start_minimized {
+                use tauri::Manager;
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.minimize();
+                }
+            }
+
             let handle = app.handle().clone();
             let state = Arc::clone(&app_state);
             tauri::async_runtime::spawn(async move {
@@ -95,6 +108,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap_state,
+            commands::get_install_status,
+            commands::install_app,
+            commands::launch_installed_app,
+            commands::uninstall_app,
+            commands::republish_directory,
             commands::unlock_vault,
             commands::lock_vault,
             commands::set_master_password,
