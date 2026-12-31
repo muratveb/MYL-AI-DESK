@@ -496,7 +496,7 @@ pub async fn connect_to_peer(
     let reg_url_end = registry_url.clone();
     let host_id_end = host_id.clone();
     let host_alias_end = host_alias.clone();
-    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(128);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
     let ctrl_tx_ack = ctrl_tx.clone();
     let rtt_shared = Arc::new(Mutex::new(0u64));
     let fps_shared = Arc::new(Mutex::new(0f32));
@@ -531,6 +531,11 @@ pub async fn connect_to_peer(
                                 )
                             {
                                 compact.pop();
+                            } else if let ControlMessage::FrameAck { seq } = msg
+                                && let Some(ControlMessage::FrameAck { seq: prev_seq }) = compact.last_mut()
+                            {
+                                *prev_seq = (*prev_seq).max(seq);
+                                continue;
                             }
                             compact.push(msg);
                         }

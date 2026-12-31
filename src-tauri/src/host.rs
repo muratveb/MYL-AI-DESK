@@ -280,6 +280,9 @@ async fn handle_incoming_connection(
     // Control stream runs at priority 10, video at -10 so input/ack ALWAYS preempts video.
     let sent_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let acked_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let peer_acks_frames = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let last_ack_rtt_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_frame_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let last_sent_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let last_input_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let probe_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -307,6 +310,9 @@ async fn handle_incoming_connection(
     let cap_input_wake = Arc::clone(&input_wake);
     let cap_sent = Arc::clone(&sent_seq);
     let cap_acked = Arc::clone(&acked_seq);
+    let cap_peer_acks = Arc::clone(&peer_acks_frames);
+    let cap_last_rtt = Arc::clone(&last_ack_rtt_ms);
+    let cap_last_bytes = Arc::clone(&last_frame_bytes);
     let cap_last_sent_ms = Arc::clone(&last_sent_at_ms);
     let cap_last_input_ms = Arc::clone(&last_input_at_ms);
     let cap_adapt = Arc::clone(&adapt_level);
@@ -321,13 +327,13 @@ async fn handle_incoming_connection(
         let mut last_sent = Instant::now() - Duration::from_secs(10);
         let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
         // Keep native resolution across Levels 0-2 so exact dirty-rect deltas stay active!
-        // Only downscale on severe/extreme congestion (and never below 1280px).
+        // Only gently downscale on severe congestion (never below 1440px).
         const AUTO_LEVELS: [(Option<usize>, u8); 5] = [
             (None, 72),       // Level 0: Native res + dirty-rect, crisp
             (None, 58),       // Level 1: Native res + dirty-rect, fast
             (None, 46),       // Level 2: Native res + dirty-rect, compact
-            (Some(1600), 46), // Level 3: Severe congestion
-            (Some(1280), 40), // Level 4: Extreme congestion (never 800px)
+            (Some(1600), 48), // Level 3: Severe congestion
+            (Some(1440), 44), // Level 4: Extreme congestion (stays sharp!)
         ];
 
         loop {
@@ -335,16 +341,26 @@ async fn handle_incoming_connection(
                 break;
             }
             let level = cap_adapt.load(Ordering::Relaxed).min(4);
-            let max_in_flight = if level <= 2 { 3u64 } else { 2u64 };
+            let rtt_now = cap_last_rtt.load(Ordering::Relaxed);
+            let bytes_now = cap_last_bytes.load(Ordering::Relaxed);
+            // Allow 2 in-flight frames ONLY on fast links with small dirty rects;
+            // otherwise strict stop-and-wait (max 1 in-flight) makes multi-second relay bufferbloat impossible!
+            let max_in_flight = if rtt_now > 0 && rtt_now <= 120 && bytes_now <= 40_000 {
+                2u64
+            } else {
+                1u64
+            };
 
-            // Wait until fewer than max_in_flight frames are in flight.
-            // 650 ms safety timeout prevents deadlocks with older clients or dropped FrameAcks.
             let s = cap_sent.load(Ordering::Relaxed);
             let a = cap_acked.load(Ordering::Relaxed);
             let last_ms = cap_last_sent_ms.load(Ordering::Relaxed);
+            let ack_supported = cap_peer_acks.load(Ordering::Relaxed);
+            // Once peer sends even 1 FrameAck, NEVER bypass flow control on a short timer (10s dead-link watchdog only).
+            // For legacy v0.2.0 clients that never send FrameAck, fall back after 2.5s so we never flood.
+            let watchdog_ms = if ack_supported { 10_000 } else { 2_500 };
             if s.saturating_sub(a) >= max_in_flight
                 && last_ms > 0
-                && now_ms().saturating_sub(last_ms) < 650
+                && now_ms().saturating_sub(last_ms) < watchdog_ms
             {
                 tokio::select! {
                     _ = cap_ack_notify.notified() => {}
@@ -364,8 +380,8 @@ async fn handle_incoming_connection(
                 && level <= 2
                 && !refined_sent
                 && last_hash.is_some()
-                && last_change_at.elapsed() >= Duration::from_millis(500)
-                && idle_since_input >= 700;
+                && last_change_at.elapsed() >= Duration::from_millis(450)
+                && idle_since_input >= 650;
 
             let (opts, hash_arg) = match quality {
                 QualityPreset::High => (
@@ -483,6 +499,8 @@ async fn handle_incoming_connection(
     let send_probe_seq = Arc::clone(&probe_seq);
     let send_probe_ms = Arc::clone(&probe_sent_ms);
     let send_write_ms = Arc::clone(&last_write_ms);
+    let send_last_bytes = Arc::clone(&last_frame_bytes);
+    let send_last_rtt = Arc::clone(&last_ack_rtt_ms);
     let send_adapt = Arc::clone(&adapt_level);
     let send_streak = Arc::clone(&good_streak);
     let send_acked_ref = Arc::clone(&acked_seq);
@@ -505,6 +523,8 @@ async fn handle_incoming_connection(
                 continue;
             };
             seq += 1;
+            let payload_bytes = frame.jpeg_bytes.len() as u64;
+            let is_full_frame = frame.dirty_rect.is_none();
             let write_started = Instant::now();
             let write_res = if let Some(r) = frame.dirty_rect {
                 let mut payload = Vec::with_capacity(8 + frame.jpeg_bytes.len());
@@ -538,9 +558,21 @@ async fn handle_incoming_connection(
             }
             let write_ms = write_started.elapsed().as_millis() as u64;
             let sent_ts = now_ms();
+            send_last_bytes.store(payload_bytes, Ordering::Relaxed);
             send_write_ms.store(write_ms, Ordering::Relaxed);
             send_last_ms_ref.store(sent_ts, Ordering::Relaxed);
             send_seq_ref.store(seq, Ordering::Relaxed);
+
+            if is_full_frame
+                && payload_bytes > 120_000
+                && send_last_rtt.load(Ordering::Relaxed) > 180
+            {
+                let cur = send_adapt.load(Ordering::Relaxed);
+                if cur < 3 {
+                    send_adapt.store(cur + 1, Ordering::Relaxed);
+                    send_streak.store(0, Ordering::Relaxed);
+                }
+            }
 
             let prev_probe = send_probe_seq.load(Ordering::Relaxed);
             if prev_probe == 0 || send_acked_ref.load(Ordering::Relaxed) >= prev_probe {
@@ -621,6 +653,7 @@ async fn handle_incoming_connection(
                 let _ = write_control_message(&mut s, &ControlMessage::Pong { ts_ms }).await;
             }
             ControlMessage::FrameAck { seq } => {
+                peer_acks_frames.store(true, Ordering::Relaxed);
                 acked_seq.fetch_max(seq, Ordering::Relaxed);
                 let p_seq = probe_seq.load(Ordering::Relaxed);
                 if p_seq > 0 && seq >= p_seq {
@@ -631,6 +664,7 @@ async fn handle_incoming_connection(
                         && p_ms > 0
                     {
                         let ack_delay_ms = now_ms().saturating_sub(p_ms);
+                        last_ack_rtt_ms.store(ack_delay_ms, Ordering::Relaxed);
                         let baseline = min_rtt_ms.fetch_min(ack_delay_ms.max(10), Ordering::Relaxed);
                         let min_rtt = baseline.min(ack_delay_ms.max(10));
                         let excess_ms = ack_delay_ms.saturating_sub(min_rtt);
