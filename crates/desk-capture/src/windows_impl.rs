@@ -31,7 +31,6 @@ use crate::{CaptureError, CaptureOptions, CapturedFrame, DirtyRect, MonitorDescr
 const MONITORINFOF_PRIMARY: u32 = 1;
 const MONITOR_CACHE_TTL: Duration = Duration::from_secs(3);
 const DXGI_RETRY_BACKOFF: Duration = Duration::from_secs(2);
-const PARALLEL_PIXEL_THRESHOLD: usize = 240_000;
 
 enum DxgiGrab {
     Updated,
@@ -441,7 +440,7 @@ impl WindowsCapturer {
                 }
             }
             if let Some(d) = self.dxgi.as_mut() {
-                let wait_ms = if has_last_hash { 8 } else { 16 };
+                let wait_ms = if has_last_hash { 2 } else { 12 };
                 match d.0.grab_frame(&mut self.bgra_buf, w, h, wait_ms) {
                     Ok(DxgiGrab::Updated) => {
                         self.dxgi_has_frame = true;
@@ -1033,27 +1032,9 @@ impl ScreenCapturer for WindowsCapturer {
         let mut hash = [0u8; 32];
         hash[..8].copy_from_slice(&self.change_seq.to_le_bytes());
 
-        // Large frames encode across 4 parallel CPU threads (~2.5-4ms on 1080p!).
-        let large_enough = reg_w * reg_h >= PARALLEL_PIXEL_THRESHOLD && reg_h >= 192;
+        // Direct LAN / P2P mode (`max_chunk_bytes == 0`): encode ONE atomic frame with
+        // AVX2 SIMD + ColorType::Bgra (zero strip-thread overhead, zero tearing, 1 FrameAck!).
         if max_chunk_bytes == 0 {
-            if large_enough {
-                return encode_strips_parallel(
-                    src,
-                    bpp,
-                    color_type,
-                    enc_w as u16,
-                    enc_h as u16,
-                    base_x,
-                    base_y,
-                    reg_w,
-                    reg_h,
-                    4,
-                    opts.jpeg_quality,
-                    sampling,
-                    0,
-                    hash,
-                );
-            }
             let jpeg_bytes = encode_one_jpeg(
                 src,
                 reg_w as u16,

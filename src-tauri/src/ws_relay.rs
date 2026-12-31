@@ -787,6 +787,13 @@ pub async fn try_connect_ws_client_session(
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
     let ctrl_tx_ack = ctrl_tx.clone();
+    let local_ws_hub = state.local_ws.lock().await.clone();
+    let (frame_sink, local_ws_url, local_ws_token) = if let Some(ref hub) = local_ws_hub {
+        let sink = hub.register_session(session_id.clone(), ctrl_tx.clone(), frame_channel);
+        (sink, Some(hub.ws_url()), Some(hub.token().to_string()))
+    } else {
+        (crate::local_ws::LocalFrameSink::fallback_only(frame_channel), None, None)
+    };
     let rtt_shared = Arc::new(Mutex::new(0u64));
     let fps_shared = Arc::new(Mutex::new(0f32));
 
@@ -1014,7 +1021,7 @@ pub async fn try_connect_ws_client_session(
                         };
                         let _ = ctrl_tx_ack.try_send(ControlMessage::FrameAck { seq: frame.s });
                         if let Some(raw) = frame_payload_to_raw_channel_bytes(&frame) {
-                            let _ = frame_channel.send(InvokeResponseBody::Raw(raw));
+                            frame_sink.send_frame(raw);
                             frames_in_window += 1;
                             let elapsed = window_start.elapsed().as_secs_f32();
                             if elapsed >= 1.0 {
@@ -1072,6 +1079,9 @@ pub async fn try_connect_ws_client_session(
             .await;
 
         state_task.client_sessions.lock().await.remove(&sid_task);
+        if let Some(hub) = state_task.local_ws.lock().await.as_ref() {
+            hub.unregister_session(&sid_task);
+        }
         let dur_secs = started_at.elapsed().as_secs();
         tokio::spawn(crate::registry::report_session_event(
             reg_url,
@@ -1113,6 +1123,8 @@ pub async fn try_connect_ws_client_session(
         monitors,
         permissions,
         transport: TransportKind::Relay,
+        local_ws_url,
+        local_ws_token,
     })
 }
 

@@ -9,7 +9,6 @@ use crate::{
 };
 
 const MONITOR_CACHE_TTL: Duration = Duration::from_secs(3);
-const PARALLEL_PIXEL_THRESHOLD: usize = 240_000;
 
 pub struct MacosCapturer {
     rect_rgba: Vec<u8>,
@@ -507,40 +506,23 @@ impl ScreenCapturer for MacosCapturer {
             SamplingFactor::F_2_2
         };
 
-        let large_enough = reg_w * reg_h >= PARALLEL_PIXEL_THRESHOLD && reg_h >= 192;
         let out = if max_chunk_bytes == 0 {
-            if large_enough {
-                encode_rgba_strips_parallel(
-                    src_slice,
-                    enc_w as u16,
-                    enc_h as u16,
-                    base_x,
-                    base_y,
-                    reg_w,
-                    reg_h,
-                    4,
-                    opts.jpeg_quality,
-                    sampling,
-                    0,
-                    hash,
-                )?
-            } else {
-                let jpeg_bytes = encode_one_rgba_jpeg(
-                    src_slice,
-                    reg_w as u16,
-                    reg_h as u16,
-                    opts.jpeg_quality,
-                    sampling,
-                    0,
-                )?;
-                vec![CapturedFrame {
-                    width: enc_w as u16,
-                    height: enc_h as u16,
-                    jpeg_bytes,
-                    hash,
-                    dirty_rect,
-                }]
-            }
+            // Direct LAN / P2P mode: single atomic RGBA JPEG frame (no strip tearing, 1 FrameAck!).
+            let jpeg_bytes = encode_one_rgba_jpeg(
+                src_slice,
+                reg_w as u16,
+                reg_h as u16,
+                opts.jpeg_quality,
+                sampling,
+                0,
+            )?;
+            vec![CapturedFrame {
+                width: enc_w as u16,
+                height: enc_h as u16,
+                jpeg_bytes,
+                hash,
+                dirty_rect,
+            }]
         } else {
             let single = encode_one_rgba_jpeg(
                 src_slice,

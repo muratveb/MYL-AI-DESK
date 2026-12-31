@@ -880,6 +880,13 @@ pub async fn connect_via_https_tunnel(
     }
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
+    let local_ws_hub = state.local_ws.lock().await.clone();
+    let (frame_sink, local_ws_url, local_ws_token) = if let Some(ref hub) = local_ws_hub {
+        let sink = hub.register_session(session_id.clone(), ctrl_tx.clone(), frame_channel);
+        (sink, Some(hub.ws_url()), Some(hub.token().to_string()))
+    } else {
+        (crate::local_ws::LocalFrameSink::fallback_only(frame_channel), None, None)
+    };
     let rtt_shared = Arc::new(Mutex::new(0u64));
     let fps_shared = Arc::new(Mutex::new(0f32));
 
@@ -1019,7 +1026,7 @@ pub async fn connect_via_https_tunnel(
                             payload.extend_from_slice(&w.to_le_bytes());
                             payload.extend_from_slice(&h.to_le_bytes());
                             payload.extend_from_slice(&bytes);
-                            let _ = frame_channel.send(InvokeResponseBody::Raw(payload));
+                            frame_sink.send_frame(payload);
                             frames += 1;
                             let elapsed = window.elapsed().as_secs_f32();
                             if elapsed >= 1.0 {
@@ -1064,6 +1071,9 @@ pub async fn connect_via_https_tunnel(
         post_tunnel_close(&reg_close, &tid_close, &close_reason).await;
 
         state_task.client_sessions.lock().await.remove(&sid_task);
+        if let Some(hub) = state_task.local_ws.lock().await.as_ref() {
+            hub.unregister_session(&sid_task);
+        }
         let dur_secs = started_at.elapsed().as_secs();
         tokio::spawn(crate::registry::report_session_event(
             reg_close,
@@ -1111,5 +1121,7 @@ pub async fn connect_via_https_tunnel(
         monitors: status.monitors,
         permissions: status.permissions,
         transport: TransportKind::Relay,
+        local_ws_url,
+        local_ws_token,
     })
 }

@@ -3,6 +3,7 @@ pub mod commands;
 pub mod host;
 pub mod http_tunnel;
 pub mod installer;
+pub mod local_ws;
 pub mod recovery_pdf;
 pub mod registry;
 pub mod state;

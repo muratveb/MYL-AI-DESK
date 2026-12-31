@@ -13,7 +13,7 @@ use desk_net::{DeskEndpoint, read_control_message, write_control_message, write_
 use iroh::endpoint::Connection;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{RwLock, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -273,10 +273,14 @@ async fn handle_incoming_connection(
         },
     );
 
-    let active_monitor = Arc::new(RwLock::new(0usize));
-    let active_quality = Arc::new(RwLock::new(settings.default_quality));
-    let active_bounds = Arc::new(RwLock::new(initial_bounds));
-    let quality_notify = Arc::new(tokio::sync::Notify::new());
+    let active_monitor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let active_quality = Arc::new(std::sync::atomic::AtomicU8::new(quality_to_u8(
+        settings.default_quality,
+    )));
+    let active_bounds = Arc::new(std::sync::RwLock::new(initial_bounds));
+    let force_refresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wake_cv = Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
     let send_lock = Arc::new(tokio::sync::Mutex::new(ctrl_send));
 
     // Credit-based QUIC flow control with latest-frame-wins queue and adaptive pacing.
@@ -298,24 +302,43 @@ async fn handle_incoming_connection(
     let min_rtt_ms = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
     let adapt_level = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let good_streak = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let ack_notify = Arc::new(tokio::sync::Notify::new());
-    let input_wake = Arc::new(tokio::sync::Notify::new());
     let mouse_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let (frame_tx, mut frame_rx) =
-        watch::channel::<Option<Arc<Vec<desk_capture::CapturedFrame>>>>(None);
+        watch::channel::<Option<Arc<desk_capture::CapturedFrame>>>(None);
+    let (cursor_tx, mut cursor_rx) = tokio::sync::mpsc::channel::<&'static str>(16);
     let mut video_send = conn
         .open_uni()
         .await
         .map_err(|e| format!("Video uni-stream open failed: {e}"))?;
     let _ = video_send.set_priority(-10);
 
-    let mut cap_stop = stop_rx.clone();
+    // Lightweight async cursor-shape sender so the dedicated capture thread never blocks on QUIC.
+    let cursor_send_lock = Arc::clone(&send_lock);
+    let cursor_task = tokio::spawn(async move {
+        while let Some(shape) = cursor_rx.recv().await {
+            let mut s = cursor_send_lock.lock().await;
+            if write_control_message(
+                &mut s,
+                &ControlMessage::CursorShape {
+                    shape: shape.to_string(),
+                },
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    // Dedicated pinned OS thread for DXGI Desktop Duplication + AVX2 SIMD encode (<0.05ms Condvar wake!).
+    let cap_stop_flag = Arc::clone(&stop_flag);
+    let cap_wake = Arc::clone(&wake_cv);
+    let cap_force = Arc::clone(&force_refresh);
     let vid_monitor = Arc::clone(&active_monitor);
     let vid_quality = Arc::clone(&active_quality);
     let vid_bounds = Arc::clone(&active_bounds);
-    let cap_notify = Arc::clone(&quality_notify);
-    let cap_input_wake = Arc::clone(&input_wake);
     let cap_sent = Arc::clone(&sent_seq);
     let cap_acked = Arc::clone(&acked_seq);
     let cap_peer_acks = Arc::clone(&peer_acks_frames);
@@ -325,237 +348,265 @@ async fn handle_incoming_connection(
     let cap_last_sent_ms = Arc::clone(&last_sent_at_ms);
     let cap_last_input_ms = Arc::clone(&last_input_at_ms);
     let cap_adapt = Arc::clone(&adapt_level);
-    let cap_ack_notify = Arc::clone(&ack_notify);
-    let cap_send_lock = Arc::clone(&send_lock);
 
-    let capture_task = tokio::spawn(async move {
-        use std::sync::atomic::Ordering;
-        let mut cap = capturer;
-        let mut last_hash: Option<[u8; 32]> = None;
-        let mut last_change_at = Instant::now();
-        let mut refined_sent = false;
-        let mut last_sent_was_native = false;
-        let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
-        let mut last_cursor: Option<&'static str> = None;
-        // Fast P2P / LAN levels (when throughput >= 150 KB/s): native res + dirty-rect.
-        const AUTO_LEVELS: [(Option<usize>, u8); 5] = [
-            (None, 72),       // Level 0: Native res + dirty-rect, crisp
-            (None, 58),       // Level 1: Native res + dirty-rect, fast
-            (None, 46),       // Level 2: Native res + dirty-rect, compact
-            (Some(1440), 46), // Level 3: Moderate congestion
-            (Some(1280), 40), // Level 4: Heavy congestion
-        ];
+    let capture_thread = std::thread::Builder::new()
+        .name("desk-host-cap".to_string())
+        .spawn(move || {
+            use std::sync::atomic::Ordering;
+            let mut cap = capturer;
+            let mut last_hash: Option<[u8; 32]> = None;
+            let mut last_change_at = Instant::now();
+            let mut refined_sent = false;
+            let mut last_was_420_motion = false;
+            let mut last_sent_was_native = false;
+            let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
+            let mut last_cursor: Option<&'static str> = None;
+            const AUTO_LEVELS: [(Option<usize>, u8); 5] = [
+                (None, 72),
+                (None, 58),
+                (None, 46),
+                (Some(1440), 46),
+                (Some(1280), 40),
+            ];
 
-        loop {
-            if *cap_stop.borrow() {
-                break;
-            }
-            let level = cap_adapt.load(Ordering::Relaxed).min(4);
-            let rtt_now = cap_last_rtt.load(Ordering::Relaxed);
-            let bytes_now = cap_last_bytes.load(Ordering::Relaxed);
-            let bps = cap_throughput.load(Ordering::Relaxed);
-            // Slow relay detected when measured throughput is below 150 KB/s (e.g. n0 relay ~45 KB/s).
-            let slow_relay = bps > 0 && bps < 150_000;
-
-            // Allow 8 in-flight chunks (2 full 4-strip frames) on fast LAN/P2P links for true 60 FPS!
-            // On slow public relays (~45 KB/s), strict stop-and-wait (max 1) prevents bufferbloat.
-            let fast_link = !slow_relay && (rtt_now == 0 || rtt_now <= 80);
-            let max_in_flight = if fast_link {
-                8u64
-            } else if !slow_relay && rtt_now <= 160 && bytes_now <= 60_000 {
-                2u64
-            } else {
-                1u64
-            };
-
-            let s = cap_sent.load(Ordering::Relaxed);
-            let a = cap_acked.load(Ordering::Relaxed);
-            let last_ms = cap_last_sent_ms.load(Ordering::Relaxed);
-            let ack_supported = cap_peer_acks.load(Ordering::Relaxed);
-            // Once peer sends even 1 FrameAck, NEVER bypass flow control on a short timer (10s dead-link watchdog only).
-            let watchdog_ms = if ack_supported { 10_000 } else { 2_500 };
-            if s.saturating_sub(a) >= max_in_flight
-                && last_ms > 0
-                && now_ms().saturating_sub(last_ms) < watchdog_ms
-            {
-                tokio::select! {
-                    _ = cap_ack_notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(35)) => {}
-                    _ = cap_stop.changed() => { break; }
+            loop {
+                if cap_stop_flag.load(Ordering::Acquire) {
+                    break;
                 }
-                continue;
-            }
+                if cap_force.swap(false, Ordering::AcqRel) {
+                    last_hash = None;
+                    refined_sent = false;
+                    last_sent_was_native = false;
+                    last_was_420_motion = false;
+                }
 
-            let mon_idx = *vid_monitor.read().await;
-            let quality = *vid_quality.read().await;
-            let frame_interval = Duration::from_millis((1000 / quality.target_fps()).max(16));
-            // NO periodic full-screen heartbeat! Control Ping (1s) keeps QUIC alive;
-            // sending pointless 150 KB full frames on idle screens saturates 45 KB/s relays for 4+ seconds!
-            let idle_since_input =
-                now_ms().saturating_sub(cap_last_input_ms.load(Ordering::Relaxed));
-            let active_motion = idle_since_input < 550;
-            let need_refine = matches!(quality, QualityPreset::Auto | QualityPreset::Balanced)
-                && !refined_sent
-                && last_hash.is_some()
-                && last_change_at.elapsed() >= Duration::from_millis(500)
-                && idle_since_input >= 700;
+                let level = cap_adapt.load(Ordering::Relaxed).min(4);
+                let rtt_now = cap_last_rtt.load(Ordering::Relaxed);
+                let bytes_now = cap_last_bytes.load(Ordering::Relaxed);
+                let bps = cap_throughput.load(Ordering::Relaxed);
+                let slow_relay = bps > 0 && bps < 150_000;
 
-            let (opts, hash_arg) = match quality {
-                QualityPreset::Ultra => (
-                    desk_capture::CaptureOptions {
-                        jpeg_quality: 94,
-                        max_width: None,
-                        sharp_chroma_444: true,
-                        allow_dirty_rect: last_sent_was_native,
-                    },
-                    last_hash,
-                ),
-                QualityPreset::High => (
-                    desk_capture::CaptureOptions {
-                        jpeg_quality: if slow_relay { 78 } else { 86 },
-                        max_width: None,
-                        sharp_chroma_444: !slow_relay,
-                        allow_dirty_rect: last_sent_was_native,
-                    },
-                    last_hash,
-                ),
-                QualityPreset::LowBandwidth => (
-                    desk_capture::CaptureOptions {
-                        jpeg_quality: 38,
-                        max_width: Some(960),
-                        sharp_chroma_444: false,
-                        allow_dirty_rect: false,
-                    },
-                    last_hash,
-                ),
-                QualityPreset::Auto | QualityPreset::Balanced => {
-                    if need_refine {
-                        // Single crisp native-res frame once motion stops, so subsequent clicks/typing
-                        // can use tiny 2-15 KB native dirty-rects!
-                        (
-                            desk_capture::CaptureOptions {
-                                jpeg_quality: if slow_relay { 76 } else { 88 },
-                                max_width: None,
-                                sharp_chroma_444: !slow_relay,
-                                allow_dirty_rect: false,
-                            },
-                            None,
-                        )
-                    } else if slow_relay && active_motion && bytes_now > 55_000 {
-                        // Large full-screen change on slow relay: stay at readable 1280p (never blurry 960px!).
-                        (
-                            desk_capture::CaptureOptions {
-                                jpeg_quality: 44,
-                                max_width: Some(1280),
-                                sharp_chroma_444: false,
-                                allow_dirty_rect: false,
-                            },
-                            last_hash,
-                        )
-                    } else {
-                        let (mw, jq) = if slow_relay {
-                            // Keep native res so small clicks/cursor/text changes send tiny 2-15 KB dirty-rects!
-                            (None, 52)
+                // 3 atomic frames in flight overlaps DXGI capture + QUIC + decode with zero RTT creep!
+                let fast_link = !slow_relay && (rtt_now == 0 || rtt_now <= 80);
+                let max_in_flight = if fast_link {
+                    3u64
+                } else if !slow_relay && rtt_now <= 160 && bytes_now <= 60_000 {
+                    2u64
+                } else {
+                    1u64
+                };
+
+                let s = cap_sent.load(Ordering::Relaxed);
+                let a = cap_acked.load(Ordering::Relaxed);
+                let last_ms = cap_last_sent_ms.load(Ordering::Relaxed);
+                let ack_supported = cap_peer_acks.load(Ordering::Relaxed);
+                let watchdog_ms = if ack_supported { 10_000 } else { 2_500 };
+                if s.saturating_sub(a) >= max_in_flight
+                    && last_ms > 0
+                    && now_ms().saturating_sub(last_ms) < watchdog_ms
+                {
+                    wait_wake(&cap_wake, Duration::from_millis(12));
+                    continue;
+                }
+
+                let mon_idx = vid_monitor.load(Ordering::Relaxed);
+                let quality = u8_to_quality(vid_quality.load(Ordering::Relaxed));
+                let frame_interval = Duration::from_millis((1000 / quality.target_fps()).max(16));
+                let idle_since_input =
+                    now_ms().saturating_sub(cap_last_input_ms.load(Ordering::Relaxed));
+                let active_motion = idle_since_input < 140;
+                let heavy_motion = active_motion && bytes_now > 95_000;
+                let need_refine = match quality {
+                    QualityPreset::Ultra | QualityPreset::High => {
+                        last_was_420_motion
+                            && last_hash.is_some()
+                            && last_change_at.elapsed() >= Duration::from_millis(120)
+                            && idle_since_input >= 120
+                    }
+                    QualityPreset::Auto | QualityPreset::Balanced => {
+                        !refined_sent
+                            && last_hash.is_some()
+                            && last_change_at.elapsed() >= Duration::from_millis(200)
+                            && idle_since_input >= 200
+                    }
+                    QualityPreset::LowBandwidth => false,
+                };
+
+                let (opts, hash_arg, used_420_motion) = match quality {
+                    QualityPreset::Ultra => {
+                        if need_refine {
+                            (
+                                desk_capture::CaptureOptions {
+                                    jpeg_quality: 94,
+                                    max_width: None,
+                                    sharp_chroma_444: true,
+                                    allow_dirty_rect: false,
+                                },
+                                None,
+                                false,
+                            )
+                        } else if heavy_motion {
+                            (
+                                desk_capture::CaptureOptions {
+                                    jpeg_quality: 78,
+                                    max_width: None,
+                                    sharp_chroma_444: false,
+                                    allow_dirty_rect: last_sent_was_native,
+                                },
+                                last_hash,
+                                true,
+                            )
                         } else {
-                            AUTO_LEVELS[level as usize]
-                        };
-                        (
-                            desk_capture::CaptureOptions {
-                                jpeg_quality: jq,
-                                max_width: mw,
-                                sharp_chroma_444: false,
-                                allow_dirty_rect: last_sent_was_native,
-                            },
-                            last_hash,
-                        )
-                    }
-                }
-            };
-            let refresh_mons = last_mon_refresh.elapsed() >= Duration::from_secs(3);
-
-            let started = Instant::now();
-            let frame_res = tokio::task::spawn_blocking(move || {
-                let mons = if refresh_mons {
-                    cap.monitors().ok()
-                } else {
-                    None
-                };
-                let cursor_shape = if supports_cursor {
-                    cap.cursor_css_shape()
-                } else {
-                    None
-                };
-                let res = cap.capture_tiles_with_options(mon_idx, opts, hash_arg, 0);
-                (cap, mons, cursor_shape, res)
-            })
-            .await;
-
-            let Ok((returned_cap, mons_opt, cursor_shape, res)) = frame_res else {
-                break;
-            };
-            cap = returned_cap;
-
-            if refresh_mons {
-                last_mon_refresh = Instant::now();
-            }
-            if let Some(mons) = mons_opt
-                && let Some(m) = mons.get(mon_idx).or_else(|| mons.first())
-            {
-                *vid_bounds.write().await = m.rect;
-            }
-            if let Some(shape) = cursor_shape
-                && last_cursor != Some(shape)
-            {
-                last_cursor = Some(shape);
-                let mut s = cap_send_lock.lock().await;
-                let _ = write_control_message(
-                    &mut s,
-                    &ControlMessage::CursorShape {
-                        shape: shape.to_string(),
-                    },
-                )
-                .await;
-            }
-
-            match res {
-                Ok(tiles) if !tiles.is_empty() => {
-                    let first_hash = tiles[0].hash;
-                    last_sent_was_native = opts.max_width.is_none();
-                    if need_refine {
-                        refined_sent = true;
-                    } else {
-                        if last_hash != Some(first_hash) {
-                            last_change_at = Instant::now();
-                            refined_sent = false;
+                            (
+                                desk_capture::CaptureOptions {
+                                    jpeg_quality: 94,
+                                    max_width: None,
+                                    sharp_chroma_444: true,
+                                    allow_dirty_rect: last_sent_was_native,
+                                },
+                                last_hash,
+                                false,
+                            )
                         }
-                        last_hash = Some(first_hash);
                     }
-                    if frame_tx.send(Some(Arc::new(tiles))).is_err() {
-                        break;
+                    QualityPreset::High => {
+                        if need_refine {
+                            (
+                                desk_capture::CaptureOptions {
+                                    jpeg_quality: if slow_relay { 78 } else { 86 },
+                                    max_width: None,
+                                    sharp_chroma_444: !slow_relay,
+                                    allow_dirty_rect: false,
+                                },
+                                None,
+                                false,
+                            )
+                        } else if heavy_motion && !slow_relay {
+                            (
+                                desk_capture::CaptureOptions {
+                                    jpeg_quality: 72,
+                                    max_width: None,
+                                    sharp_chroma_444: false,
+                                    allow_dirty_rect: last_sent_was_native,
+                                },
+                                last_hash,
+                                true,
+                            )
+                        } else {
+                            (
+                                desk_capture::CaptureOptions {
+                                    jpeg_quality: if slow_relay { 78 } else { 86 },
+                                    max_width: None,
+                                    sharp_chroma_444: !slow_relay,
+                                    allow_dirty_rect: last_sent_was_native,
+                                },
+                                last_hash,
+                                false,
+                            )
+                        }
                     }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    warn!("Screen capture error: {e}");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-            }
+                    QualityPreset::LowBandwidth => (
+                        desk_capture::CaptureOptions {
+                            jpeg_quality: 38,
+                            max_width: Some(960),
+                            sharp_chroma_444: false,
+                            allow_dirty_rect: false,
+                        },
+                        last_hash,
+                        false,
+                    ),
+                    QualityPreset::Auto | QualityPreset::Balanced => {
+                        if need_refine {
+                            (
+                                desk_capture::CaptureOptions {
+                                    jpeg_quality: if slow_relay { 76 } else { 88 },
+                                    max_width: None,
+                                    sharp_chroma_444: !slow_relay,
+                                    allow_dirty_rect: false,
+                                },
+                                None,
+                                false,
+                            )
+                        } else if slow_relay && active_motion && bytes_now > 55_000 {
+                            (
+                                desk_capture::CaptureOptions {
+                                    jpeg_quality: 44,
+                                    max_width: Some(1280),
+                                    sharp_chroma_444: false,
+                                    allow_dirty_rect: false,
+                                },
+                                last_hash,
+                                false,
+                            )
+                        } else {
+                            let (mw, jq) = if slow_relay {
+                                (None, 52)
+                            } else {
+                                AUTO_LEVELS[level as usize]
+                            };
+                            (
+                                desk_capture::CaptureOptions {
+                                    jpeg_quality: jq,
+                                    max_width: mw,
+                                    sharp_chroma_444: false,
+                                    allow_dirty_rect: last_sent_was_native,
+                                },
+                                last_hash,
+                                false,
+                            )
+                        }
+                    }
+                };
 
-            let elapsed = started.elapsed();
-            if elapsed < frame_interval {
-                tokio::select! {
-                    _ = tokio::time::sleep(frame_interval - elapsed) => {}
-                    _ = cap_input_wake.notified() => {}
-                    _ = cap_notify.notified() => {
-                        last_hash = None;
-                        refined_sent = false;
-                        last_sent_was_native = false;
+                let started = Instant::now();
+                if last_mon_refresh.elapsed() >= Duration::from_secs(3) {
+                    last_mon_refresh = Instant::now();
+                    if let Ok(mons) = cap.monitors()
+                        && let Some(m) = mons.get(mon_idx).or_else(|| mons.first())
+                        && let Ok(mut b) = vid_bounds.write()
+                    {
+                        *b = m.rect;
                     }
-                    _ = cap_stop.changed() => { break; }
+                }
+                if supports_cursor
+                    && let Some(shape) = cap.cursor_css_shape()
+                    && last_cursor != Some(shape)
+                {
+                    last_cursor = Some(shape);
+                    let _ = cursor_tx.try_send(shape);
+                }
+
+                match cap.capture_tiles_with_options(mon_idx, opts, hash_arg, 0) {
+                    Ok(mut tiles) if !tiles.is_empty() => {
+                        let frame = tiles.remove(0);
+                        last_sent_was_native = opts.max_width.is_none();
+                        last_was_420_motion = used_420_motion;
+                        if need_refine {
+                            refined_sent = true;
+                        } else {
+                            if last_hash != Some(frame.hash) {
+                                last_change_at = Instant::now();
+                                refined_sent = false;
+                            }
+                            last_hash = Some(frame.hash);
+                        }
+                        if frame_tx.send(Some(Arc::new(frame))).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!("Screen capture error: {e}");
+                        wait_wake(&cap_wake, Duration::from_millis(120));
+                    }
+                }
+
+                let elapsed = started.elapsed();
+                if elapsed < frame_interval {
+                    wait_wake(&cap_wake, frame_interval - elapsed);
                 }
             }
-        }
-    });
+        });
 
     let mut send_stop = stop_rx.clone();
     let send_seq_ref = Arc::clone(&sent_seq);
@@ -584,83 +635,76 @@ async fn handle_incoming_connection(
                     break;
                 }
             };
-            let Some(tiles) = frame_opt else {
+            let Some(frame) = frame_opt else {
                 continue;
             };
-            let mut failed = false;
-            for frame in tiles.iter() {
-                seq += 1;
-                let payload_bytes = frame.jpeg_bytes.len() as u64;
-                let is_full_frame = frame.dirty_rect.is_none();
-                let write_started = Instant::now();
-                let write_res = if let Some(r) = frame.dirty_rect {
-                    let mut payload = Vec::with_capacity(8 + frame.jpeg_bytes.len());
-                    payload.extend_from_slice(&r.x.to_le_bytes());
-                    payload.extend_from_slice(&r.y.to_le_bytes());
-                    payload.extend_from_slice(&r.width.to_le_bytes());
-                    payload.extend_from_slice(&r.height.to_le_bytes());
-                    payload.extend_from_slice(&frame.jpeg_bytes);
-                    write_frame_codec(
-                        &mut video_send,
-                        FRAME_CODEC_JPEG_RECT,
-                        frame.width,
-                        frame.height,
-                        seq,
-                        &payload,
-                    )
-                    .await
-                } else {
-                    write_frame_codec(
-                        &mut video_send,
-                        FRAME_CODEC_JPEG,
-                        frame.width,
-                        frame.height,
-                        seq,
-                        &frame.jpeg_bytes,
-                    )
-                    .await
-                };
-                if write_res.is_err() {
-                    failed = true;
-                    break;
-                }
-                let write_ms = write_started.elapsed().as_millis() as u64;
-                let sent_ts = now_ms();
-                send_last_bytes.store(payload_bytes, Ordering::Relaxed);
-                send_write_ms.store(write_ms, Ordering::Relaxed);
-                send_last_ms_ref.store(sent_ts, Ordering::Relaxed);
-                send_seq_ref.store(seq, Ordering::Relaxed);
+            seq += 1;
+            let payload_bytes = frame.jpeg_bytes.len() as u64;
+            let is_full_frame = frame.dirty_rect.is_none();
+            let write_started = Instant::now();
+            let write_res = if let Some(r) = frame.dirty_rect {
+                let mut payload = Vec::with_capacity(8 + frame.jpeg_bytes.len());
+                payload.extend_from_slice(&r.x.to_le_bytes());
+                payload.extend_from_slice(&r.y.to_le_bytes());
+                payload.extend_from_slice(&r.width.to_le_bytes());
+                payload.extend_from_slice(&r.height.to_le_bytes());
+                payload.extend_from_slice(&frame.jpeg_bytes);
+                write_frame_codec(
+                    &mut video_send,
+                    FRAME_CODEC_JPEG_RECT,
+                    frame.width,
+                    frame.height,
+                    seq,
+                    &payload,
+                )
+                .await
+            } else {
+                write_frame_codec(
+                    &mut video_send,
+                    FRAME_CODEC_JPEG,
+                    frame.width,
+                    frame.height,
+                    seq,
+                    &frame.jpeg_bytes,
+                )
+                .await
+            };
+            if write_res.is_err() {
+                break;
+            }
+            let write_ms = write_started.elapsed().as_millis() as u64;
+            let sent_ts = now_ms();
+            send_last_bytes.store(payload_bytes, Ordering::Relaxed);
+            send_write_ms.store(write_ms, Ordering::Relaxed);
+            send_last_ms_ref.store(sent_ts, Ordering::Relaxed);
+            send_seq_ref.store(seq, Ordering::Relaxed);
 
-                if is_full_frame
-                    && payload_bytes > 120_000
-                    && send_last_rtt.load(Ordering::Relaxed) > 180
-                {
-                    let cur = send_adapt.load(Ordering::Relaxed);
-                    if cur < 3 {
-                        send_adapt.store(cur + 1, Ordering::Relaxed);
-                        send_streak.store(0, Ordering::Relaxed);
-                    }
-                }
-
-                let prev_probe = send_probe_seq.load(Ordering::Relaxed);
-                if prev_probe == 0 || send_acked_ref.load(Ordering::Relaxed) >= prev_probe {
-                    send_probe_ms.store(sent_ts, Ordering::Relaxed);
-                    send_probe_bytes.store(payload_bytes, Ordering::Relaxed);
-                    send_probe_seq.store(seq, Ordering::Relaxed);
-                }
-
-                if write_ms > 350 {
-                    let cur = send_adapt.load(Ordering::Relaxed);
-                    send_adapt.store(cur.saturating_add(2).min(4), Ordering::Relaxed);
-                    send_streak.store(0, Ordering::Relaxed);
-                } else if write_ms > 180 {
-                    let cur = send_adapt.load(Ordering::Relaxed);
-                    send_adapt.store(cur.saturating_add(1).min(4), Ordering::Relaxed);
+            if is_full_frame
+                && payload_bytes > 120_000
+                && send_last_rtt.load(Ordering::Relaxed) > 180
+            {
+                let cur = send_adapt.load(Ordering::Relaxed);
+                if cur < 3 {
+                    send_adapt.store(cur + 1, Ordering::Relaxed);
                     send_streak.store(0, Ordering::Relaxed);
                 }
             }
-            if failed {
-                break;
+
+            let prev_probe = send_probe_seq.load(Ordering::Relaxed);
+            if prev_probe == 0 || send_acked_ref.load(Ordering::Relaxed) >= prev_probe {
+                send_probe_ms.store(sent_ts, Ordering::Relaxed);
+                send_probe_bytes.store(payload_bytes, Ordering::Relaxed);
+                send_probe_seq.store(seq, Ordering::Relaxed);
+            }
+
+            if write_ms > 350 {
+                let cur = send_adapt.load(Ordering::Relaxed);
+                send_adapt.store(cur.saturating_add(2).min(4), Ordering::Relaxed);
+                send_streak.store(0, Ordering::Relaxed);
+            } else if write_ms > 180 {
+                let cur = send_adapt.load(Ordering::Relaxed);
+                send_adapt.store(cur.saturating_add(1).min(4), Ordering::Relaxed);
+                send_streak.store(0, Ordering::Relaxed);
             }
         }
     });
@@ -703,10 +747,10 @@ async fn handle_incoming_connection(
                                 | desk_core::InputEvent::Key { .. }
                                 | desk_core::InputEvent::MouseWheel { .. }
                         );
-                    let bounds = *active_bounds.read().await;
+                    let bounds = active_bounds.read().map(|b| *b).unwrap_or(initial_bounds);
                     let _ = injector.inject(&ev, bounds);
                     if wake {
-                        input_wake.notify_one();
+                        signal_wake(&wake_cv);
                     }
                 }
             }
@@ -720,12 +764,14 @@ async fn handle_incoming_connection(
                 }
             }
             ControlMessage::SelectMonitor { index } => {
-                *active_monitor.write().await = index;
-                quality_notify.notify_one();
+                active_monitor.store(index, Ordering::Relaxed);
+                force_refresh.store(true, Ordering::Release);
+                signal_wake(&wake_cv);
             }
             ControlMessage::SetQuality { preset } => {
-                *active_quality.write().await = preset;
-                quality_notify.notify_one();
+                active_quality.store(quality_to_u8(preset), Ordering::Relaxed);
+                force_refresh.store(true, Ordering::Release);
+                signal_wake(&wake_cv);
             }
             ControlMessage::Ping { ts_ms } => {
                 let mut s = send_lock.lock().await;
@@ -780,7 +826,7 @@ async fn handle_incoming_connection(
                         }
                     }
                 }
-                ack_notify.notify_one();
+                signal_wake(&wake_cv);
             }
             ControlMessage::Disconnect { .. } => break,
             _ => {}
@@ -788,8 +834,13 @@ async fn handle_incoming_connection(
     }
 
     let _ = injector.release_all();
-    capture_task.abort();
+    stop_flag.store(true, std::sync::atomic::Ordering::Release);
+    signal_wake(&wake_cv);
     video_send_task.abort();
+    cursor_task.abort();
+    if let Ok(handle) = capture_thread {
+        let _ = handle.join();
+    }
     state.host_sessions.lock().await.remove(&session_id);
     let _ = app.emit(
         "host-session-status",
@@ -805,5 +856,37 @@ async fn handle_incoming_connection(
     Ok(())
 }
 
-#[allow(dead_code)]
-fn _keep_quality(_q: QualityPreset) {}
+fn quality_to_u8(q: QualityPreset) -> u8 {
+    match q {
+        QualityPreset::Auto => 0,
+        QualityPreset::Ultra => 1,
+        QualityPreset::High => 2,
+        QualityPreset::Balanced => 3,
+        QualityPreset::LowBandwidth => 4,
+    }
+}
+
+fn u8_to_quality(v: u8) -> QualityPreset {
+    match v {
+        1 => QualityPreset::Ultra,
+        2 => QualityPreset::High,
+        3 => QualityPreset::Balanced,
+        4 => QualityPreset::LowBandwidth,
+        _ => QualityPreset::Auto,
+    }
+}
+
+fn signal_wake(pair: &(std::sync::Mutex<u64>, std::sync::Condvar)) {
+    let (lock, cv) = pair;
+    if let Ok(mut g) = lock.lock() {
+        *g = g.wrapping_add(1);
+        cv.notify_one();
+    }
+}
+
+fn wait_wake(pair: &(std::sync::Mutex<u64>, std::sync::Condvar), dur: Duration) {
+    let (lock, cv) = pair;
+    if let Ok(g) = lock.lock() {
+        let _ = cv.wait_timeout(g, dur);
+    }
+}

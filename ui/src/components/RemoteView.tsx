@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from "react";
-import type { QualityPreset, RemoteTab } from "../types";
+import type { InputEvent, QualityPreset, RemoteTab } from "../types";
 import { api } from "../api";
 import { dict } from "../i18n";
 import { IconClipboard, IconMaximize, IconMonitor, IconRefresh, IconX } from "./Icons";
@@ -8,6 +8,7 @@ interface Props {
   tab: RemoteTab;
   lang: string;
   registerCanvas: (tabId: string, canvas: HTMLCanvasElement | null) => void;
+  onSendInput: (sessionId: string, ev: InputEvent) => void;
   onChangeMonitor: (tabId: string, index: number) => void;
   onChangeQuality: (tabId: string, preset: QualityPreset) => void;
   onReconnect: (tab: RemoteTab) => void;
@@ -18,6 +19,7 @@ export const RemoteView: React.FC<Props> = ({
   tab,
   lang,
   registerCanvas,
+  onSendInput,
   onChangeMonitor,
   onChangeQuality,
   onReconnect,
@@ -74,15 +76,15 @@ export const RemoteView: React.FC<Props> = ({
     return null;
   };
 
-  const sendInput = (ev: Parameters<typeof api.sendInput>[1]) => {
+  const sendInput = (ev: InputEvent) => {
     if (!tab.sessionId || tab.status !== "connected" || !tab.permissions.allow_input) return;
-    void api.sendInput(tab.sessionId, ev);
+    onSendInput(tab.sessionId, ev);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const now = performance.now();
     const isDirect = tab.transport !== "relay";
-    const minDelta = isDirect ? (e.buttons !== 0 ? 6 : 10) : e.buttons !== 0 ? 16 : 32;
+    const minDelta = isDirect ? (e.buttons !== 0 ? 8 : 12) : e.buttons !== 0 ? 16 : 32;
     if (now - lastMoveRef.current < minDelta) return;
     lastMoveRef.current = now;
     const pos = toNormalized(e);

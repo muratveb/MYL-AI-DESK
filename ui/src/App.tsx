@@ -10,6 +10,7 @@ import type {
   DeviceOnlineStatus,
   HostSessionEvent,
   IncomingRequestPayload,
+  InputEvent,
   NetworkPeerView,
   NetworkStatus,
   QualityPreset,
@@ -76,6 +77,7 @@ export default function App() {
   const quickInputRef = useRef<HTMLInputElement | null>(null);
   const canvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const canvasCtxRef = useRef<Map<string, CanvasRenderingContext2D>>(new Map());
+  const localWsRef = useRef<Map<string, WebSocket>>(new Map());
   const sessionToTabRef = useRef<Map<string, string>>(new Map());
   const drainingRef = useRef<Map<string, boolean>>(new Map());
   const decodeQueueRef = useRef<
@@ -93,6 +95,49 @@ export default function App() {
       }>
     >
   >(new Map());
+
+  const sendFastInput = useCallback((sessionId: string, ev: InputEvent) => {
+    const ws = localWsRef.current.get(sessionId);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      if (ev.kind === "mouse_move") {
+        const buf = new ArrayBuffer(9);
+        const dv = new DataView(buf);
+        dv.setUint8(0, 1);
+        dv.setFloat32(1, ev.x, true);
+        dv.setFloat32(5, ev.y, true);
+        ws.send(buf);
+        return;
+      }
+      if (ev.kind === "mouse_button") {
+        const b = ev.button === "left" ? 0 : ev.button === "middle" ? 1 : 2;
+        ws.send(new Uint8Array([2, b, ev.down ? 1 : 0]));
+        return;
+      }
+      if (ev.kind === "mouse_wheel") {
+        const buf = new ArrayBuffer(9);
+        const dv = new DataView(buf);
+        dv.setUint8(0, 3);
+        dv.setInt32(1, ev.dx, true);
+        dv.setInt32(5, ev.dy, true);
+        ws.send(buf);
+        return;
+      }
+      if (ev.kind === "key") {
+        const enc = new TextEncoder().encode(ev.code);
+        const out = new Uint8Array(2 + enc.length);
+        out[0] = 4;
+        out[1] = ev.down ? 1 : 0;
+        out.set(enc, 2);
+        ws.send(out);
+        return;
+      }
+      if (ev.kind === "release_all_keys") {
+        ws.send(new Uint8Array([5]));
+        return;
+      }
+    }
+    void api.sendInput(sessionId, ev);
+  }, []);
 
   const registerCanvas = useCallback((tabId: string, canvas: HTMLCanvasElement | null) => {
     if (canvas) {
@@ -277,6 +322,15 @@ export default function App() {
     }).then((u) => unsubs.push(u));
 
     void listen<SessionClosedEvent>("session-closed", (ev) => {
+      const ws = localWsRef.current.get(ev.payload.session_id);
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        localWsRef.current.delete(ev.payload.session_id);
+      }
       const tabId = sessionToTabRef.current.get(ev.payload.session_id);
       if (!tabId) return;
       sessionToTabRef.current.delete(ev.payload.session_id);
@@ -403,8 +457,7 @@ export default function App() {
               }
             }
             if (ctx) {
-              ctx.imageSmoothingEnabled = true;
-              ctx.imageSmoothingQuality = "high";
+              ctx.imageSmoothingEnabled = false;
               ctx.drawImage(bitmap, job.dx, job.dy, job.dw, job.dh);
             }
             bitmap.close();
@@ -414,9 +467,8 @@ export default function App() {
         }
       };
 
-      const channel = new Channel<ArrayBuffer>();
-      channel.onmessage = (buf) => {
-        if (!(buf instanceof ArrayBuffer) || buf.byteLength < 7) return;
+      const enqueueFrameBuffer = (buf: ArrayBuffer) => {
+        if (buf.byteLength < 7) return;
         const view = new DataView(buf);
         const codec = view.getUint8(0);
         const fullW = view.getUint16(1, true);
@@ -434,7 +486,6 @@ export default function App() {
           dh = view.getUint16(11, true);
           jpegOffset = 13;
         }
-        // Start decoding immediately in Chromium's worker pool so 4 parallel strips decode concurrently!
         const blob = new Blob([new Uint8Array(buf, jpegOffset)], { type: "image/jpeg" });
         const job = {
           fullW,
@@ -465,6 +516,13 @@ export default function App() {
         void drainPaintQueue(tabId);
       };
 
+      const channel = new Channel<ArrayBuffer>();
+      channel.onmessage = (buf) => {
+        if (buf instanceof ArrayBuffer) {
+          enqueueFrameBuffer(buf);
+        }
+      };
+
       try {
         const started = await api.connectRemote(
           target,
@@ -473,6 +531,37 @@ export default function App() {
           channel,
           manualConsent,
         );
+        if (started.local_ws_url && started.local_ws_token) {
+          try {
+            const ws = new WebSocket(started.local_ws_url);
+            ws.binaryType = "arraybuffer";
+            const tok = started.local_ws_token;
+            const sid = started.session_id;
+            ws.onopen = () => {
+              ws.send(JSON.stringify({ token: tok, session_id: sid }));
+              localWsRef.current.set(sid, ws);
+            };
+            ws.onmessage = (ev) => {
+              if (ev.data instanceof ArrayBuffer) {
+                enqueueFrameBuffer(ev.data);
+              }
+            };
+            ws.onclose = () => {
+              if (localWsRef.current.get(sid) === ws) {
+                localWsRef.current.delete(sid);
+              }
+            };
+            ws.onerror = () => {
+              try {
+                ws.close();
+              } catch {
+                // ignore
+              }
+            };
+          } catch {
+            // fallback to Tauri Channel automatically
+          }
+        }
         if (rememberPassword && password) {
           void api
             .saveDevicePassword(target, started.host_alias || label || started.host_hostname, password)
@@ -542,6 +631,15 @@ export default function App() {
     async (tabId: string) => {
       const tab = tabs.find((t) => t.tabId === tabId);
       if (tab?.sessionId) {
+        const ws = localWsRef.current.get(tab.sessionId);
+        if (ws) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          localWsRef.current.delete(tab.sessionId);
+        }
         sessionToTabRef.current.delete(tab.sessionId);
         void api.disconnectRemote(tab.sessionId);
       }
@@ -680,6 +778,7 @@ export default function App() {
               tab={tab}
               lang={boot.settings.language}
               registerCanvas={registerCanvas}
+              onSendInput={sendFastInput}
               onChangeMonitor={(tabId, idx) => {
                 const found = tabs.find((x) => x.tabId === tabId);
                 if (found?.sessionId) void api.selectMonitor(found.sessionId, idx);

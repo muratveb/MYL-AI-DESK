@@ -225,6 +225,8 @@ export interface SessionStarted {
   monitors: MonitorInfo[];
   permissions: SessionPermissions;
   transport: TransportKind;
+  local_ws_url?: string;
+  local_ws_token?: string;
 }
 
 export interface SessionStatsEvent {

@@ -137,6 +137,7 @@ pub struct AppState {
     pub host_sessions: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub auth_limiter: Mutex<AuthRateLimiter>,
     pub heartbeat_notify: Arc<tokio::sync::Notify>,
+    pub local_ws: Mutex<Option<Arc<crate::local_ws::LocalWsHub>>>,
 }
 
 fn migrate_legacy_registry_url(data: &mut VaultData) -> bool {
@@ -327,6 +328,7 @@ impl AppState {
             host_sessions: Mutex::new(HashMap::new()),
             auth_limiter: Mutex::new(AuthRateLimiter::new()),
             heartbeat_notify: Arc::new(tokio::sync::Notify::new()),
+            local_ws: Mutex::new(None),
         };
 
         if need_save {
@@ -534,6 +536,9 @@ impl AppState {
     }
 
     pub async fn start_networking(self: Arc<Self>, app: AppHandle) {
+        if let Some(hub) = crate::local_ws::start_local_ws_hub().await {
+            *self.local_ws.lock().await = Some(hub);
+        }
         let (sk_bytes, device_id, alias, eid, hostname) = {
             let id = self.identity.read().unwrap();
             (

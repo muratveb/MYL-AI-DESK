@@ -27,6 +27,10 @@ pub struct SessionStarted {
     pub monitors: Vec<MonitorInfo>,
     pub permissions: SessionPermissions,
     pub transport: TransportKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_ws_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_ws_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -558,6 +562,13 @@ pub async fn connect_to_peer(
     let host_alias_end = host_alias.clone();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
     let ctrl_tx_ack = ctrl_tx.clone();
+    let local_ws_hub = state.local_ws.lock().await.clone();
+    let (frame_sink, local_ws_url, local_ws_token) = if let Some(ref hub) = local_ws_hub {
+        let sink = hub.register_session(session_id.clone(), ctrl_tx.clone(), frame_channel);
+        (sink, Some(hub.ws_url()), Some(hub.token().to_string()))
+    } else {
+        (crate::local_ws::LocalFrameSink::fallback_only(frame_channel), None, None)
+    };
     let rtt_shared = Arc::new(Mutex::new(0u64));
     let fps_shared = Arc::new(Mutex::new(0f32));
 
@@ -669,14 +680,14 @@ pub async fn connect_to_peer(
                     payload.extend_from_slice(&header.width.to_le_bytes());
                     payload.extend_from_slice(&header.height.to_le_bytes());
                     payload.extend_from_slice(&data);
-                    let _ = frame_channel.send(InvokeResponseBody::Raw(payload));
+                    frame_sink.send_frame(payload);
                 } else {
                     let mut payload = Vec::with_capacity(5 + data.len());
                     payload.push(FRAME_CODEC_JPEG);
                     payload.extend_from_slice(&header.width.to_le_bytes());
                     payload.extend_from_slice(&header.height.to_le_bytes());
                     payload.extend_from_slice(&data);
-                    let _ = frame_channel.send(InvokeResponseBody::Raw(payload));
+                    frame_sink.send_frame(payload);
                 }
 
                 frames_in_window += 1;
@@ -721,6 +732,9 @@ pub async fn connect_to_peer(
         stats_task.abort();
 
         state_task.client_sessions.lock().await.remove(&sid_task);
+        if let Some(hub) = state_task.local_ws.lock().await.as_ref() {
+            hub.unregister_session(&sid_task);
+        }
         let dur_secs = session_started_at.elapsed().as_secs();
         tokio::spawn(crate::registry::report_session_event(
             reg_url_end,
@@ -762,6 +776,8 @@ pub async fn connect_to_peer(
         monitors,
         permissions,
         transport,
+        local_ws_url,
+        local_ws_token,
     })
 }
 
