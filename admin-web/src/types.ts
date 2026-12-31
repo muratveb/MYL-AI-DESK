@@ -18,9 +18,21 @@ export interface AliasRecord {
   alias: string;
   device_id: string;
   endpoint_id: string;
+  email: string;
   recovery_count: number;
   created_at_ms: number;
   updated_at_ms: number;
+}
+
+export interface MailLogRecord {
+  id: number;
+  to_email: string;
+  subject: string;
+  body_text: string;
+  kind: string;
+  delivery_mode: string;
+  status: string;
+  created_at_ms: number;
 }
 
 export interface SessionRecord {
@@ -47,12 +59,14 @@ export interface AuditLogRecord {
 
 export interface OverviewStats {
   db_mode: string;
+  mail_mode: string;
   online_devices: number;
   total_devices: number;
   banned_devices: number;
   active_sessions: number;
   total_sessions: number;
   total_aliases: number;
+  total_mails: number;
   avg_session_secs: number;
   hourly_sessions: Array<{ hour_label: string; count: number }>;
   os_breakdown: Array<{ label: string; count: number }>;

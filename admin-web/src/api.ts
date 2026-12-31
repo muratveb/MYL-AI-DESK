@@ -2,6 +2,7 @@ import type {
   AliasRecord,
   AuditLogRecord,
   DeviceRecord,
+  MailLogRecord,
   OverviewStats,
   SessionRecord,
 } from "./types";
@@ -36,7 +37,7 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const adminApi = {
   login: (password: string) =>
-    req<{ token: string; db_mode: string }>("/api/admin/login", {
+    req<{ token: string; db_mode: string; mail_mode: string }>("/api/admin/login", {
       method: "POST",
       body: JSON.stringify({ password }),
     }),
@@ -58,5 +59,6 @@ export const adminApi = {
       method: "POST",
     }),
   logs: () => req<AuditLogRecord[]>("/api/admin/logs"),
+  mails: () => req<MailLogRecord[]>("/api/admin/mails"),
   schema: () => req<{ sql: string; subdomain: string }>("/api/admin/schema"),
 };

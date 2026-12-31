@@ -39,24 +39,38 @@ export const AliasModal: React.FC<{
   const [name, setName] = useState(
     identity.alias ? identity.alias.split("@")[0] : "",
   );
+  const [email, setEmail] = useState("");
   const [check, setCheck] = useState<AliasCheckResult | null>(null);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [claimedKey, setClaimedKey] = useState<{
     alias: string;
+    email: string;
     key: string;
     identity: IdentityView;
+    mailMode: string;
+    mailSent: boolean;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
   const [savedFileMsg, setSavedFileMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
-  // Recovery state
+  // 2-Step Recovery state
   const [recAlias, setRecAlias] = useState("");
+  const [recEmail, setRecEmail] = useState("");
   const [recKey, setRecKey] = useState("");
+  const [challenge, setChallenge] = useState<{
+    id: string;
+    maskedEmail: string;
+    deliveryMode: string;
+  } | null>(null);
+  const [otpCode, setOtpCode] = useState("");
   const [restoreId, setRestoreId] = useState(true);
   const [recError, setRecError] = useState<string | null>(null);
   const [recBusy, setRecBusy] = useState(false);
+
+  const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+  const recEmailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recEmail.trim());
 
   // Live debounced availability check (AnyDesk-style)
   useEffect(() => {
@@ -89,15 +103,18 @@ export const AliasModal: React.FC<{
 
   const handleClaim = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!check?.available) return;
+    if (!check?.available || !emailValid) return;
     setBusy(true);
     setError(null);
     try {
-      const res = await api.claimAlias(name.trim());
+      const res = await api.claimAlias(name.trim(), email.trim());
       setClaimedKey({
         alias: res.identity.alias || name.trim(),
+        email: res.email,
         key: res.recovery_key,
         identity: res.identity,
+        mailMode: res.mail_delivery_mode,
+        mailSent: res.mail_sent,
       });
     } catch (err) {
       setError(String(err));
@@ -121,12 +138,40 @@ export const AliasModal: React.FC<{
     }
   };
 
-  const handleRecover = async (e: React.FormEvent) => {
+  const handleRequestOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     setRecBusy(true);
     setRecError(null);
     try {
-      const restored = await api.recoverAlias(recAlias.trim(), recKey.trim(), restoreId);
+      const res = await api.requestAliasRecovery(
+        recAlias.trim(),
+        recEmail.trim(),
+        recKey.trim(),
+      );
+      setChallenge({
+        id: res.challenge_id,
+        maskedEmail: res.masked_email,
+        deliveryMode: res.delivery_mode,
+      });
+      setOtpCode("");
+    } catch (err) {
+      setRecError(String(err));
+    } finally {
+      setRecBusy(false);
+    }
+  };
+
+  const handleConfirmOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!challenge) return;
+    setRecBusy(true);
+    setRecError(null);
+    try {
+      const restored = await api.confirmAliasRecovery(
+        challenge.id,
+        otpCode.trim(),
+        restoreId,
+      );
       onRecovered(restored);
     } catch (err) {
       setRecError(String(err));
@@ -157,9 +202,18 @@ export const AliasModal: React.FC<{
           </div>
 
           <div className="bg-amber-950/50 border border-amber-600/40 rounded-xl p-3 text-xs text-amber-200 leading-relaxed">
-            <strong>ÖNEMLİ:</strong> Bu anahtar güvenlik nedeniyle sunucuda düz metin olarak
-            saklanmaz ve <strong>yalnızca bir kez</strong> gösterilir. Bilgisayarınıza format
-            attığınızda aynı <code>@myldesk</code> ismini bu kodla geri alabilirsiniz.
+            <strong>ÖNEMLİ:</strong> Bu 64 haneli anahtar sunucuda düz metin olarak saklanmaz ve{" "}
+            <strong>yalnızca bir kez</strong> gösterilir. Format sonrasında hem bu kod, hem{" "}
+            <strong>{claimedKey.email}</strong> adresiniz hem de e-postanıza gelen 6 haneli kod
+            istenecektir.
+          </div>
+
+          <div className="bg-emerald-950/40 border border-emerald-600/30 rounded-xl px-3.5 py-2 text-[11px] text-emerald-300">
+            {claimedKey.mailMode === "local_outbox"
+              ? `✓ Yerel test modu: Kurtarma e-postası Admin Paneli → E-posta Kayıtları sekmesine düştü (${claimedKey.email}).`
+              : claimedKey.mailSent
+                ? `✓ Kurtarma bilgisi ${claimedKey.email} adresine gönderildi.`
+                : `⚠ E-posta gönderimi başarısız oldu; lütfen aşağıdaki PDF'i indirin.`}
           </div>
 
           <div className="bg-slate-950 border border-white/10 rounded-xl p-4 space-y-2">
@@ -321,9 +375,29 @@ export const AliasModal: React.FC<{
                   @myldesk
                 </span>
               </div>
-              <p className="text-[11px] text-slate-500 mt-1.5">
-                3–32 karakter (a-z, 0-9, nokta, tire, alt tire). Kaydettiğinizde size 64 haneli
-                kurtarma kodu verilir.
+              <p className="text-[11px] text-slate-500 mt-1">
+                3–32 karakter (a-z, 0-9, nokta, tire, alt tire).
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                E-posta Adresiniz (Zorunlu)
+              </label>
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="ornek@muratyalcin.com.tr"
+                required
+                className={`w-full px-3 py-2.5 rounded-xl bg-slate-950 border text-sm text-slate-100 focus:outline-none ${
+                  email.trim().length > 0 && !emailValid
+                    ? "border-red-500/70"
+                    : "border-slate-700 focus:border-sky-400"
+                }`}
+              />
+              <p className="text-[11px] text-slate-500 mt-1">
+                64 haneli kurtarma kodu ve format sonrası 6 haneli doğrulama kodu buraya gönderilir.
               </p>
               {error && <p className="text-xs text-red-400 mt-1.5">{error}</p>}
             </div>
@@ -338,15 +412,15 @@ export const AliasModal: React.FC<{
               </button>
               <button
                 type="submit"
-                disabled={busy || checking || !check?.available}
+                disabled={busy || checking || !check?.available || !emailValid}
                 className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 {busy ? "Kaydediliyor..." : "Kaydet ve Yayınla"}
               </button>
             </div>
           </form>
-        ) : (
-          <form onSubmit={handleRecover} className="space-y-3.5">
+        ) : !challenge ? (
+          <form onSubmit={handleRequestOtp} className="space-y-3">
             <div>
               <label className="block text-xs font-medium text-slate-300 mb-1">
                 Eski Takma Adınız
@@ -363,6 +437,20 @@ export const AliasModal: React.FC<{
                   @myldesk
                 </span>
               </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1">
+                Kayıtlı E-posta Adresiniz
+              </label>
+              <input
+                type="email"
+                value={recEmail}
+                onChange={(e) => setRecEmail(e.target.value)}
+                placeholder="ornek@muratyalcin.com.tr"
+                required
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm text-slate-100 focus:outline-none focus:border-sky-400"
+              />
             </div>
 
             <div>
@@ -388,16 +476,6 @@ export const AliasModal: React.FC<{
               />
             </div>
 
-            <label className="flex items-center justify-between gap-3 text-xs text-slate-300 cursor-pointer">
-              <span>Eski 16 haneli numaramı da geri yükle</span>
-              <input
-                type="checkbox"
-                checked={restoreId}
-                onChange={(e) => setRestoreId(e.target.checked)}
-                className="setting-check"
-              />
-            </label>
-
             {recError && <p className="text-xs text-red-400">{recError}</p>}
 
             <div className="flex items-center justify-end gap-2 pt-1">
@@ -410,10 +488,69 @@ export const AliasModal: React.FC<{
               </button>
               <button
                 type="submit"
-                disabled={recBusy || cleanRecLen !== 64}
+                disabled={recBusy || cleanRecLen !== 64 || !recEmailValid}
+                className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-40"
+              >
+                {recBusy ? "Doğrulanıyor..." : "6 Haneli Kod Gönder"}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <form onSubmit={handleConfirmOtp} className="space-y-4">
+            <div className="bg-emerald-950/40 border border-emerald-600/35 rounded-xl p-3 text-xs text-emerald-200 leading-relaxed">
+              <strong>{challenge.maskedEmail}</strong> adresine <strong>6 haneli doğrulama kodu</strong>{" "}
+              gönderildi (10 dk geçerli).
+              {challenge.deliveryMode === "local_outbox" && (
+                <div className="mt-1 text-[11px] text-amber-300">
+                  Yerel test modu: Kodu Admin Paneli → E-posta Kayıtları sekmesinden görebilirsiniz.
+                </div>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5 text-center">
+                6 Haneli Doğrulama Kodu
+              </label>
+              <input
+                value={otpCode}
+                onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                placeholder="123456"
+                inputMode="numeric"
+                autoFocus
+                required
+                className="w-full px-3 py-3 rounded-xl bg-slate-950 border border-slate-700 text-center font-mono text-2xl font-bold tracking-[0.4em] text-emerald-300 focus:outline-none focus:border-emerald-400"
+              />
+            </div>
+
+            <label className="flex items-center justify-between gap-3 text-xs text-slate-300 cursor-pointer">
+              <span>Eski 16 haneli numaramı da geri yükle</span>
+              <input
+                type="checkbox"
+                checked={restoreId}
+                onChange={(e) => setRestoreId(e.target.checked)}
+                className="setting-check"
+              />
+            </label>
+
+            {recError && <p className="text-xs text-red-400">{recError}</p>}
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setChallenge(null);
+                  setRecError(null);
+                }}
+                className="px-3 py-2 rounded-lg text-xs text-slate-400 hover:bg-slate-800 cursor-pointer"
+              >
+                ← Geri
+              </button>
+              <button
+                type="submit"
+                disabled={recBusy || otpCode.length !== 6}
                 className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-40"
               >
-                {recBusy ? "Doğrulanıyor..." : "İsmimi Geri Al"}
+                {recBusy ? "Onaylanıyor..." : "Doğrula ve İsmimi Geri Al"}
               </button>
             </div>
           </form>

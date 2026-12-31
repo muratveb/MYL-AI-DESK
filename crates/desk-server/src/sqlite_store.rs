@@ -5,8 +5,9 @@ use std::sync::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::store::{
-    AliasRecord, AuditLogRecord, BoxFut, BucketCount, DeviceRecord, ONLINE_WINDOW_MS,
-    OverviewStats, SessionRecord, Store, StoreError, build_hourly_buckets, now_ms,
+    AliasRecord, AuditLogRecord, BoxFut, BucketCount, DeviceRecord, MailLogRecord,
+    ONLINE_WINDOW_MS, OverviewStats, RecoveryOtpRecord, SessionRecord, Store, StoreError,
+    build_hourly_buckets, now_ms,
 };
 
 pub struct SqliteStore {
@@ -54,10 +55,31 @@ impl SqliteStore {
                  alias TEXT PRIMARY KEY,
                  device_id TEXT NOT NULL,
                  endpoint_id TEXT NOT NULL,
+                 email TEXT NOT NULL DEFAULT '',
                  recovery_hash TEXT NOT NULL,
                  recovery_count INTEGER NOT NULL DEFAULT 0,
                  created_at_ms INTEGER NOT NULL,
                  updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS recovery_otps (
+                 challenge_id TEXT PRIMARY KEY,
+                 alias TEXT NOT NULL,
+                 email TEXT NOT NULL,
+                 otp_hash TEXT NOT NULL,
+                 attempts INTEGER NOT NULL DEFAULT 0,
+                 expires_at_ms INTEGER NOT NULL,
+                 used INTEGER NOT NULL DEFAULT 0,
+                 created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS mail_outbox (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 to_email TEXT NOT NULL,
+                 subject TEXT NOT NULL,
+                 body_text TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 delivery_mode TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS sessions (
                  session_id TEXT PRIMARY KEY,
@@ -82,9 +104,17 @@ impl SqliteStore {
              CREATE INDEX IF NOT EXISTS idx_devices_last_seen ON devices (last_seen_ms DESC);
              CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions (status);
              CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions (started_at_ms DESC);
-             CREATE INDEX IF NOT EXISTS idx_logs_created ON audit_logs (created_at_ms DESC);",
+             CREATE INDEX IF NOT EXISTS idx_logs_created ON audit_logs (created_at_ms DESC);
+             CREATE INDEX IF NOT EXISTS idx_mail_created ON mail_outbox (created_at_ms DESC);",
         )
-        .map_err(|e| StoreError::Backend(e.to_string()))
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+
+        // Safe upgrade for existing local SQLite databases created before email column existed.
+        let _ = conn.execute(
+            "ALTER TABLE aliases ADD COLUMN email TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        Ok(())
     }
 }
 
@@ -117,7 +147,7 @@ impl Store for SqliteStore {
             let conn = self.conn.lock().map_err(|_| StoreError::Backend("lock".into()))?;
             let rec = conn
                 .query_row(
-                    "SELECT alias, device_id, endpoint_id, recovery_hash, recovery_count, created_at_ms, updated_at_ms
+                    "SELECT alias, device_id, endpoint_id, email, recovery_hash, recovery_count, created_at_ms, updated_at_ms
                      FROM aliases WHERE alias = ?1",
                     params![alias],
                     |row| {
@@ -125,10 +155,11 @@ impl Store for SqliteStore {
                             alias: row.get(0)?,
                             device_id: row.get(1)?,
                             endpoint_id: row.get(2)?,
-                            recovery_hash: Some(row.get(3)?),
-                            recovery_count: row.get(4)?,
-                            created_at_ms: row.get::<_, i64>(5)? as u64,
-                            updated_at_ms: row.get::<_, i64>(6)? as u64,
+                            email: row.get(3)?,
+                            recovery_hash: Some(row.get(4)?),
+                            recovery_count: row.get(5)?,
+                            created_at_ms: row.get::<_, i64>(6)? as u64,
+                            updated_at_ms: row.get::<_, i64>(7)? as u64,
                         })
                     },
                 )
@@ -142,11 +173,12 @@ impl Store for SqliteStore {
         Box::pin(async move {
             let conn = self.conn.lock().map_err(|_| StoreError::Backend("lock".into()))?;
             conn.execute(
-                "INSERT INTO aliases (alias, device_id, endpoint_id, recovery_hash, recovery_count, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO aliases (alias, device_id, endpoint_id, email, recovery_hash, recovery_count, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(alias) DO UPDATE SET
                    device_id = excluded.device_id,
                    endpoint_id = excluded.endpoint_id,
+                   email = excluded.email,
                    recovery_hash = excluded.recovery_hash,
                    recovery_count = excluded.recovery_count,
                    updated_at_ms = excluded.updated_at_ms",
@@ -154,6 +186,7 @@ impl Store for SqliteStore {
                     rec.alias,
                     rec.device_id,
                     rec.endpoint_id,
+                    rec.email,
                     rec.recovery_hash.unwrap_or_default(),
                     rec.recovery_count,
                     rec.created_at_ms as i64,
@@ -161,7 +194,6 @@ impl Store for SqliteStore {
                 ],
             )
             .map_err(|e| StoreError::Backend(e.to_string()))?;
-            // Sync alias onto owning device record if present.
             let _ = conn.execute(
                 "UPDATE devices SET alias = ?1 WHERE device_id = ?2",
                 params![rec.alias, rec.device_id],
@@ -189,7 +221,7 @@ impl Store for SqliteStore {
             let conn = self.conn.lock().map_err(|_| StoreError::Backend("lock".into()))?;
             let mut stmt = conn
                 .prepare(
-                    "SELECT alias, device_id, endpoint_id, recovery_count, created_at_ms, updated_at_ms
+                    "SELECT alias, device_id, endpoint_id, email, recovery_count, created_at_ms, updated_at_ms
                      FROM aliases ORDER BY updated_at_ms DESC",
                 )
                 .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -199,10 +231,135 @@ impl Store for SqliteStore {
                         alias: row.get(0)?,
                         device_id: row.get(1)?,
                         endpoint_id: row.get(2)?,
+                        email: row.get(3)?,
                         recovery_hash: None,
-                        recovery_count: row.get(3)?,
-                        created_at_ms: row.get::<_, i64>(4)? as u64,
-                        updated_at_ms: row.get::<_, i64>(5)? as u64,
+                        recovery_count: row.get(4)?,
+                        created_at_ms: row.get::<_, i64>(5)? as u64,
+                        updated_at_ms: row.get::<_, i64>(6)? as u64,
+                    })
+                })
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| StoreError::Backend(e.to_string()))?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn create_otp<'a>(&'a self, otp: RecoveryOtpRecord) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let conn = self.conn.lock().map_err(|_| StoreError::Backend("lock".into()))?;
+            conn.execute(
+                "INSERT INTO recovery_otps (challenge_id, alias, email, otp_hash, attempts, expires_at_ms, used, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                params![
+                    otp.challenge_id,
+                    otp.alias,
+                    otp.email,
+                    otp.otp_hash,
+                    otp.attempts,
+                    otp.expires_at_ms as i64,
+                    otp.created_at_ms as i64,
+                ],
+            )
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    fn get_otp<'a>(&'a self, challenge_id: &'a str) -> BoxFut<'a, Option<RecoveryOtpRecord>> {
+        Box::pin(async move {
+            let conn = self.conn.lock().map_err(|_| StoreError::Backend("lock".into()))?;
+            let rec = conn
+                .query_row(
+                    "SELECT challenge_id, alias, email, otp_hash, attempts, expires_at_ms, used, created_at_ms
+                     FROM recovery_otps WHERE challenge_id = ?1",
+                    params![challenge_id],
+                    |row| {
+                        Ok(RecoveryOtpRecord {
+                            challenge_id: row.get(0)?,
+                            alias: row.get(1)?,
+                            email: row.get(2)?,
+                            otp_hash: row.get(3)?,
+                            attempts: row.get(4)?,
+                            expires_at_ms: row.get::<_, i64>(5)? as u64,
+                            used: row.get::<_, i64>(6)? != 0,
+                            created_at_ms: row.get::<_, i64>(7)? as u64,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            Ok(rec)
+        })
+    }
+
+    fn increment_otp_attempts<'a>(&'a self, challenge_id: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let conn = self.conn.lock().map_err(|_| StoreError::Backend("lock".into()))?;
+            conn.execute(
+                "UPDATE recovery_otps SET attempts = attempts + 1 WHERE challenge_id = ?1",
+                params![challenge_id],
+            )
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    fn mark_otp_used<'a>(&'a self, challenge_id: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let conn = self.conn.lock().map_err(|_| StoreError::Backend("lock".into()))?;
+            conn.execute(
+                "UPDATE recovery_otps SET used = 1 WHERE challenge_id = ?1",
+                params![challenge_id],
+            )
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    fn add_mail_log<'a>(
+        &'a self,
+        to_email: &'a str,
+        subject: &'a str,
+        body_text: &'a str,
+        kind: &'a str,
+        delivery_mode: &'a str,
+        status: &'a str,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let conn = self.conn.lock().map_err(|_| StoreError::Backend("lock".into()))?;
+            conn.execute(
+                "INSERT INTO mail_outbox (to_email, subject, body_text, kind, delivery_mode, status, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![to_email, subject, body_text, kind, delivery_mode, status, now_ms() as i64],
+            )
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    fn list_mail_logs<'a>(&'a self, limit: i64) -> BoxFut<'a, Vec<MailLogRecord>> {
+        Box::pin(async move {
+            let conn = self.conn.lock().map_err(|_| StoreError::Backend("lock".into()))?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, to_email, subject, body_text, kind, delivery_mode, status, created_at_ms
+                     FROM mail_outbox ORDER BY id DESC LIMIT ?1",
+                )
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![limit.clamp(1, 500)], |row| {
+                    Ok(MailLogRecord {
+                        id: row.get(0)?,
+                        to_email: row.get(1)?,
+                        subject: row.get(2)?,
+                        body_text: row.get(3)?,
+                        kind: row.get(4)?,
+                        delivery_mode: row.get(5)?,
+                        status: row.get(6)?,
+                        created_at_ms: row.get::<_, i64>(7)? as u64,
                     })
                 })
                 .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -470,6 +627,7 @@ impl Store for SqliteStore {
             let aliases = self.list_aliases().await?;
             let sessions = self.list_sessions(500).await?;
             let recent_logs = self.list_logs(6).await?;
+            let total_mails = self.list_mail_logs(500).await?.len() as i64;
 
             let online_devices = devices.iter().filter(|d| d.online).count() as i64;
             let banned_devices = devices.iter().filter(|d| d.banned).count() as i64;
@@ -507,12 +665,14 @@ impl Store for SqliteStore {
 
             Ok(OverviewStats {
                 db_mode: self.mode_name().to_string(),
+                mail_mode: String::new(),
                 online_devices,
                 total_devices: devices.len() as i64,
                 banned_devices,
                 active_sessions,
                 total_sessions: sessions.len() as i64,
                 total_aliases: aliases.len() as i64,
+                total_mails,
                 avg_session_secs,
                 hourly_sessions: build_hourly_buckets(&sessions, now),
                 os_breakdown,

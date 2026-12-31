@@ -26,8 +26,19 @@ pub struct AliasCheckResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimAliasResult {
     pub alias: String,
+    pub email: String,
     pub recovery_key: String,
     pub claimed_at_ms: u64,
+    pub mail_delivery_mode: String,
+    pub mail_sent: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryChallengeResult {
+    pub challenge_id: String,
+    pub masked_email: String,
+    pub expires_in_secs: u64,
+    pub delivery_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +159,7 @@ pub async fn check_alias(registry_url: &str, name: &str, device_id: &str) -> Ali
 pub async fn claim_alias(
     registry_url: &str,
     alias: &str,
+    email: &str,
     device_id: &str,
     endpoint_id: &str,
     hostname: &str,
@@ -160,6 +172,7 @@ pub async fn claim_alias(
         .post(format!("{b}/api/v1/aliases/claim"))
         .json(&serde_json::json!({
             "alias": alias,
+            "email": email,
             "device_id": device_id,
             "endpoint_id": endpoint_id,
             "hostname": hostname,
@@ -181,10 +194,42 @@ pub async fn claim_alias(
         .map_err(|e| format!("Sunucu yanıtı okunamadı: {e}"))
 }
 
-pub async fn recover_alias(
+pub async fn request_alias_recovery(
     registry_url: &str,
     alias: &str,
+    email: &str,
     recovery_key: &str,
+) -> Result<RecoveryChallengeResult, String> {
+    let b = base(registry_url);
+    if b.is_empty() {
+        return Err("Kayıt sunucusu adresi ayarlı değil.".into());
+    }
+    let resp = http_client()
+        .post(format!("{b}/api/v1/aliases/recover/request"))
+        .json(&serde_json::json!({
+            "alias": alias,
+            "email": email,
+            "recovery_key": recovery_key,
+        }))
+        .send()
+        .await
+        .map_err(|_| "Kayıt sunucusuna bağlanılamadı.".to_string())?;
+    if !resp.status().is_success() {
+        let err_val: serde_json::Value = resp.json().await.unwrap_or_default();
+        return Err(err_val["error"]
+            .as_str()
+            .unwrap_or("Kurtarma doğrulaması başlatılamadı.")
+            .to_string());
+    }
+    resp.json::<RecoveryChallengeResult>()
+        .await
+        .map_err(|e| format!("Sunucu yanıtı okunamadı: {e}"))
+}
+
+pub async fn confirm_alias_recovery(
+    registry_url: &str,
+    challenge_id: &str,
+    otp_code: &str,
     new_endpoint_id: &str,
     new_device_id: &str,
     restore_original_device_id: bool,
@@ -194,10 +239,10 @@ pub async fn recover_alias(
         return Err("Kayıt sunucusu adresi ayarlı değil.".into());
     }
     let resp = http_client()
-        .post(format!("{b}/api/v1/aliases/recover"))
+        .post(format!("{b}/api/v1/aliases/recover/confirm"))
         .json(&serde_json::json!({
-            "alias": alias,
-            "recovery_key": recovery_key,
+            "challenge_id": challenge_id,
+            "otp_code": otp_code,
             "new_endpoint_id": new_endpoint_id,
             "new_device_id": new_device_id,
             "restore_original_device_id": restore_original_device_id,
@@ -209,7 +254,7 @@ pub async fn recover_alias(
         let err_val: serde_json::Value = resp.json().await.unwrap_or_default();
         return Err(err_val["error"]
             .as_str()
-            .unwrap_or("Kurtarma işlemi başarısız oldu.")
+            .unwrap_or("Doğrulama kodu onaylanamadı.")
             .to_string());
     }
     resp.json::<RecoverAliasResult>()

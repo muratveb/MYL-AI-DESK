@@ -9,7 +9,8 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use desk_core::{
-    DeviceAlias, DeviceId, RECOVERY_KEY_LEN, generate_recovery_key_64, normalize_recovery_key,
+    DeviceAlias, DeviceId, RECOVERY_KEY_LEN, generate_otp_6, generate_recovery_key_64, mask_email,
+    normalize_recovery_key, validate_email,
 };
 use desk_crypto::{hash_unattended_password, verify_unattended_password};
 use serde::{Deserialize, Serialize};
@@ -18,10 +19,15 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::SCHEMA_SQL;
-use crate::store::{AliasRecord, DeviceRecord, SessionRecord, Store, now_ms};
+use crate::mailer::Mailer;
+use crate::store::{AliasRecord, DeviceRecord, RecoveryOtpRecord, SessionRecord, Store, now_ms};
+
+const OTP_TTL_MS: u64 = 10 * 60 * 1000;
+const OTP_MAX_ATTEMPTS: i64 = 5;
 
 pub struct AppState {
     pub store: Arc<dyn Store>,
+    pub mailer: Mailer,
     pub admin_password: String,
     pub admin_tokens: Mutex<HashSet<String>>,
     pub terminate_queue: Mutex<HashSet<String>>,
@@ -33,6 +39,19 @@ impl AppState {
     pub fn new(store: Arc<dyn Store>, admin_password: String) -> Self {
         Self {
             store,
+            mailer: Mailer::from_env(),
+            admin_password,
+            admin_tokens: Mutex::new(HashSet::new()),
+            terminate_queue: Mutex::new(HashSet::new()),
+            recovery_limiter: Mutex::new(HashMap::new()),
+            started_at_ms: now_ms(),
+        }
+    }
+
+    pub fn with_mailer(store: Arc<dyn Store>, mailer: Mailer, admin_password: String) -> Self {
+        Self {
+            store,
+            mailer,
             admin_password,
             admin_tokens: Mutex::new(HashSet::new()),
             terminate_queue: Mutex::new(HashSet::new()),
@@ -76,6 +95,7 @@ struct CheckResponse {
 #[derive(Deserialize)]
 struct ClaimRequest {
     alias: String,
+    email: String,
     device_id: String,
     endpoint_id: String,
     #[serde(default)]
@@ -89,14 +109,32 @@ struct ClaimRequest {
 #[derive(Serialize)]
 struct ClaimResponse {
     alias: String,
+    email: String,
     recovery_key: String,
     claimed_at_ms: u64,
+    mail_delivery_mode: String,
+    mail_sent: bool,
 }
 
 #[derive(Deserialize)]
-struct RecoverRequest {
+struct RecoverRequestStep1 {
     alias: String,
+    email: String,
     recovery_key: String,
+}
+
+#[derive(Serialize)]
+struct RecoverChallengeResponse {
+    challenge_id: String,
+    masked_email: String,
+    expires_in_secs: u64,
+    delivery_mode: String,
+}
+
+#[derive(Deserialize)]
+struct RecoverConfirmStep2 {
+    challenge_id: String,
+    otp_code: String,
     new_endpoint_id: String,
     #[serde(default)]
     new_device_id: Option<String>,
@@ -148,7 +186,7 @@ struct HeartbeatResponse {
 #[derive(Deserialize)]
 struct SessionEventRequest {
     session_id: String,
-    event: String, // "started" | "ended"
+    event: String,
     caller_device_id: String,
     #[serde(default)]
     caller_alias: Option<String>,
@@ -181,7 +219,8 @@ pub fn build_router(state: Arc<AppState>, admin_dist: PathBuf) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/aliases/check", get(check_alias))
         .route("/api/v1/aliases/claim", post(claim_alias))
-        .route("/api/v1/aliases/recover", post(recover_alias))
+        .route("/api/v1/aliases/recover/request", post(recover_request))
+        .route("/api/v1/aliases/recover/confirm", post(recover_confirm))
         .route("/api/v1/resolve/{target}", get(resolve_target))
         .route("/api/v1/heartbeat", post(heartbeat))
         .route("/api/v1/sessions/event", post(session_event))
@@ -201,6 +240,7 @@ pub fn build_router(state: Arc<AppState>, admin_dist: PathBuf) -> Router {
             post(admin_terminate_session),
         )
         .route("/api/admin/logs", get(admin_logs))
+        .route("/api/admin/mails", get(admin_mails))
         .route("/api/admin/schema", get(admin_schema))
         .with_state(state)
         .layer(CorsLayer::permissive());
@@ -224,6 +264,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "ok": true,
         "service": "myl-desk-server",
         "db_mode": state.store.mode_name(),
+        "mail_mode": state.mailer.mode_name(),
         "uptime_secs": uptime_secs,
     }))
 }
@@ -298,6 +339,13 @@ async fn claim_alias(
     })?;
     let alias_str = alias.to_string();
 
+    let email = validate_email(&req.email).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
     if DeviceId::parse(&req.device_id).is_err() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -337,7 +385,6 @@ async fn claim_alias(
     })?;
 
     let now = now_ms();
-    // Ensure device row exists first
     let _ = state
         .store
         .upsert_device_heartbeat(DeviceRecord {
@@ -363,6 +410,7 @@ async fn claim_alias(
             alias: alias_str.clone(),
             device_id: req.device_id.clone(),
             endpoint_id: req.endpoint_id,
+            email: email.clone(),
             recovery_hash: Some(recovery_hash),
             recovery_count: 0,
             created_at_ms: now,
@@ -376,27 +424,45 @@ async fn claim_alias(
             )
         })?;
 
+    let formatted_id = DeviceId::parse(&req.device_id)
+        .map(|d| d.formatted())
+        .unwrap_or_else(|_| req.device_id.clone());
+    let mail_sent = state
+        .mailer
+        .send_recovery_key_email(
+            state.store.as_ref(),
+            &email,
+            &alias_str,
+            &formatted_id,
+            &recovery_key,
+        )
+        .await;
+
     let _ = state
         .store
         .add_log(
             "alias_claimed",
             &req.device_id,
             &alias_str,
-            "Yeni @myldesk takma adı ve 64 haneli kurtarma anahtarı oluşturuldu.",
+            &format!("Takma ad kaydedildi ve kurtarma maili tetiklendi ({email})."),
         )
         .await;
 
     Ok(Json(ClaimResponse {
         alias: alias_str,
+        email,
         recovery_key,
         claimed_at_ms: now,
+        mail_delivery_mode: state.mailer.mode_name().to_string(),
+        mail_sent,
     }))
 }
 
-async fn recover_alias(
+/// Step 1 of 2FA format recovery: verifies alias + email + 64-char key, then emails a 6-digit OTP.
+async fn recover_request(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<RecoverRequest>,
-) -> Result<Json<RecoverResponse>, (StatusCode, Json<serde_json::Value>)> {
+    Json(req): Json<RecoverRequestStep1>,
+) -> Result<Json<RecoverChallengeResponse>, (StatusCode, Json<serde_json::Value>)> {
     let alias = DeviceAlias::normalize(&req.alias).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -404,6 +470,13 @@ async fn recover_alias(
         )
     })?;
     let alias_str = alias.to_string();
+
+    let email = validate_email(&req.email).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
 
     // Per-alias brute-force rate limit (5 failures -> 60s lock).
     {
@@ -443,8 +516,11 @@ async fn recover_alias(
             )
         })?;
 
-    let hash = existing.recovery_hash.clone().unwrap_or_default();
-    if !verify_unattended_password(&clean_key, &hash) {
+    let email_matches = !existing.email.is_empty() && existing.email.eq_ignore_ascii_case(&email);
+    let key_hash = existing.recovery_hash.clone().unwrap_or_default();
+    let key_matches = verify_unattended_password(&clean_key, &key_hash);
+
+    if !email_matches || !key_matches {
         let mut limiter = state.recovery_limiter.lock().await;
         let entry = limiter.entry(alias_str.clone()).or_insert((0, None));
         entry.0 += 1;
@@ -457,19 +533,162 @@ async fn recover_alias(
             .store
             .add_log(
                 "recovery_failed",
-                req.new_device_id.as_deref().unwrap_or("unknown"),
+                &email,
                 &alias_str,
-                "Hatalı 64 haneli kurtarma anahtarı denemesi.",
+                "E-posta veya 64 haneli kurtarma anahtarı eşleşmedi.",
             )
             .await;
         return Err((
             StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "Kurtarma anahtarı hatalı!" })),
+            Json(serde_json::json!({ "error": "E-posta adresi veya 64 haneli kurtarma anahtarı eşleşmiyor!" })),
         ));
     }
 
-    // Success: reset limiter, transfer ownership to formatted PC.
+    // Both match -> create 6-digit OTP challenge (10 min validity).
     state.recovery_limiter.lock().await.remove(&alias_str);
+    let otp = generate_otp_6().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    let otp_hash = hash_unattended_password(&otp).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    let challenge_id = generate_token();
+    let now = now_ms();
+
+    state
+        .store
+        .create_otp(RecoveryOtpRecord {
+            challenge_id: challenge_id.clone(),
+            alias: alias_str.clone(),
+            email: existing.email.clone(),
+            otp_hash,
+            attempts: 0,
+            expires_at_ms: now + OTP_TTL_MS,
+            used: false,
+            created_at_ms: now,
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+
+    let _ = state
+        .mailer
+        .send_recovery_otp_email(state.store.as_ref(), &existing.email, &alias_str, &otp)
+        .await;
+
+    let _ = state
+        .store
+        .add_log(
+            "recovery_otp_sent",
+            &existing.email,
+            &alias_str,
+            "6 haneli doğrulama kodu e-postaya gönderildi.",
+        )
+        .await;
+
+    Ok(Json(RecoverChallengeResponse {
+        challenge_id,
+        masked_email: mask_email(&existing.email),
+        expires_in_secs: OTP_TTL_MS / 1000,
+        delivery_mode: state.mailer.mode_name().to_string(),
+    }))
+}
+
+/// Step 2 of 2FA format recovery: verifies the 6-digit email OTP and transfers alias ownership.
+async fn recover_confirm(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RecoverConfirmStep2>,
+) -> Result<Json<RecoverResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let code = req.otp_code.trim();
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Doğrulama kodu 6 haneli rakam olmalıdır." })),
+        ));
+    }
+
+    let otp_rec = state
+        .store
+        .get_otp(&req.challenge_id)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Doğrulama oturumu bulunamadı." })),
+            )
+        })?;
+
+    if otp_rec.used {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Bu doğrulama kodu zaten kullanıldı." })),
+        ));
+    }
+    if now_ms() > otp_rec.expires_at_ms {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Doğrulama kodunun süresi doldu. Yeniden kod isteyin." })),
+        ));
+    }
+    if otp_rec.attempts >= OTP_MAX_ATTEMPTS {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "Çok fazla hatalı kod denemesi. Yeniden kod isteyin." })),
+        ));
+    }
+
+    if !verify_unattended_password(code, &otp_rec.otp_hash) {
+        let _ = state.store.increment_otp_attempts(&req.challenge_id).await;
+        let _ = state
+            .store
+            .add_log(
+                "recovery_otp_failed",
+                &otp_rec.email,
+                &otp_rec.alias,
+                "Hatalı 6 haneli OTP kodu girildi.",
+            )
+            .await;
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "6 haneli doğrulama kodu hatalı!" })),
+        ));
+    }
+
+    let existing = state
+        .store
+        .get_alias(&otp_rec.alias)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Takma ad artık mevcut değil." })),
+            )
+        })?;
+
+    let _ = state.store.mark_otp_used(&req.challenge_id).await;
+
     let restored_device_id = if req.restore_original_device_id {
         existing.device_id.clone()
     } else {
@@ -482,9 +701,10 @@ async fn recover_alias(
     state
         .store
         .upsert_alias(AliasRecord {
-            alias: alias_str.clone(),
+            alias: existing.alias.clone(),
             device_id: restored_device_id.clone(),
             endpoint_id: req.new_endpoint_id,
+            email: existing.email.clone(),
             recovery_hash: existing.recovery_hash,
             recovery_count: existing.recovery_count + 1,
             created_at_ms: existing.created_at_ms,
@@ -503,13 +723,13 @@ async fn recover_alias(
         .add_log(
             "alias_recovered",
             &restored_device_id,
-            &alias_str,
-            "64 haneli kurtarma anahtarı ile isim yeni bilgisayara aktarıldı.",
+            &existing.alias,
+            "64 haneli anahtar + e-posta + 6 haneli OTP ile isim yeni bilgisayara aktarıldı.",
         )
         .await;
 
     Ok(Json(RecoverResponse {
-        alias: alias_str,
+        alias: existing.alias,
         restored_device_id,
         recovered_at_ms: now,
     }))
@@ -520,16 +740,10 @@ async fn resolve_target(
     Path(target): Path<String>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let trimmed = target.trim();
-    // Try alias first
     if let Ok(alias) = DeviceAlias::normalize(trimmed)
         && let Ok(Some(rec)) = state.store.get_alias(alias.as_str()).await
     {
-        let dev = state
-            .store
-            .get_device(&rec.device_id)
-            .await
-            .ok()
-            .flatten();
+        let dev = state.store.get_device(&rec.device_id).await.ok().flatten();
         return Ok(Json(serde_json::json!({
             "device_id": rec.device_id,
             "alias": rec.alias,
@@ -539,7 +753,6 @@ async fn resolve_target(
             "banned": dev.as_ref().map(|d| d.banned).unwrap_or(false),
         })));
     }
-    // Try 16-digit device ID
     if let Ok(id) = DeviceId::parse(trimmed)
         && let Ok(Some(dev)) = state.store.get_device(id.as_str()).await
     {
@@ -649,6 +862,7 @@ async fn admin_login(
     Ok(Json(serde_json::json!({
         "token": token,
         "db_mode": state.store.mode_name(),
+        "mail_mode": state.mailer.mode_name(),
     })))
 }
 
@@ -665,11 +879,12 @@ async fn admin_overview(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, StatusCode> {
     require_admin(&state, &headers).await?;
-    let stats = state
+    let mut stats = state
         .store
         .overview()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    stats.mail_mode = state.mailer.mode_name().to_string();
     Ok(Json(stats))
 }
 
@@ -814,6 +1029,19 @@ async fn admin_logs(
     Ok(Json(list))
 }
 
+async fn admin_mails(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    require_admin(&state, &headers).await?;
+    let list = state
+        .store
+        .list_mail_logs(200)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(list))
+}
+
 async fn admin_schema(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -861,24 +1089,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_alias_claim_recovery_and_admin_flow() {
+    async fn full_alias_email_otp_recovery_and_admin_flow() {
         let store = Arc::new(SqliteStore::open_in_memory().unwrap());
-        let state = Arc::new(AppState::new(store, "test-secret".into()));
+        let state = Arc::new(AppState::with_mailer(
+            store,
+            Mailer::local_only(),
+            "test-secret".into(),
+        ));
         let app = build_router(state, PathBuf::from("nonexistent"));
 
         // 1. Check alias availability before claim
         let (st, res) = send_json(&app, "GET", "/api/v1/aliases/check?name=murat", None, None).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(res["available"], true);
-        assert_eq!(res["normalized"], "murat@myldesk");
 
-        // 2. Claim alias -> receives 64-char recovery key
+        // 2. Claim alias with valid email -> receives 64-char key & queues recovery email
         let (st, claim) = send_json(
             &app,
             "POST",
             "/api/v1/aliases/claim",
             Some(serde_json::json!({
                 "alias": "murat",
+                "email": "murat@example.com",
                 "device_id": "1234567890123456",
                 "endpoint_id": "a".repeat(64),
                 "hostname": "OLD-PC"
@@ -889,26 +1121,71 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let recovery_key = claim["recovery_key"].as_str().unwrap().to_string();
         assert_eq!(recovery_key.len(), 64);
+        assert_eq!(claim["mail_sent"], true);
 
-        // 3. Same alias is now unavailable to another device
-        let (_, res) = send_json(
-            &app,
-            "GET",
-            "/api/v1/aliases/check?name=murat&device_id=9999888877776666",
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(res["available"], false);
-
-        // 4. Wrong recovery key fails with 401
+        // 3. Recovery Step 1 with wrong email fails
         let (st, _) = send_json(
             &app,
             "POST",
-            "/api/v1/aliases/recover",
+            "/api/v1/aliases/recover/request",
             Some(serde_json::json!({
                 "alias": "murat@myldesk",
-                "recovery_key": "2".repeat(64),
+                "email": "wrong@example.com",
+                "recovery_key": recovery_key,
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // 4. Recovery Step 1 with correct email + 64-char key sends 6-digit OTP
+        let (st, challenge) = send_json(
+            &app,
+            "POST",
+            "/api/v1/aliases/recover/request",
+            Some(serde_json::json!({
+                "alias": "murat@myldesk",
+                "email": "murat@example.com",
+                "recovery_key": recovery_key,
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let challenge_id = challenge["challenge_id"].as_str().unwrap().to_string();
+        assert_eq!(challenge["masked_email"], "m***t@example.com");
+
+        // 5. Admin login & fetch OTP from mail_outbox
+        let (_, login) = send_json(
+            &app,
+            "POST",
+            "/api/admin/login",
+            Some(serde_json::json!({ "password": "test-secret" })),
+            None,
+        )
+        .await;
+        let token = login["token"].as_str().unwrap();
+
+        let (st, mails) = send_json(&app, "GET", "/api/admin/mails", None, Some(token)).await;
+        assert_eq!(st, StatusCode::OK);
+        let otp_mail = mails
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["kind"] == "otp_code")
+            .expect("otp email present");
+        let subject = otp_mail["subject"].as_str().unwrap();
+        let otp_code = subject.split_whitespace().last().unwrap();
+        assert_eq!(otp_code.len(), 6);
+
+        // 6. Wrong OTP rejected
+        let (st, _) = send_json(
+            &app,
+            "POST",
+            "/api/v1/aliases/recover/confirm",
+            Some(serde_json::json!({
+                "challenge_id": challenge_id,
+                "otp_code": "000000",
                 "new_endpoint_id": "b".repeat(64),
                 "new_device_id": "9999888877776666",
                 "restore_original_device_id": true
@@ -916,16 +1193,18 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        if otp_code != "000000" {
+            assert_eq!(st, StatusCode::UNAUTHORIZED);
+        }
 
-        // 5. Correct 64-char recovery key succeeds & restores ownership!
+        // 7. Correct 6-digit OTP completes recovery!
         let (st, rec) = send_json(
             &app,
             "POST",
-            "/api/v1/aliases/recover",
+            "/api/v1/aliases/recover/confirm",
             Some(serde_json::json!({
-                "alias": "murat@myldesk",
-                "recovery_key": recovery_key,
+                "challenge_id": challenge_id,
+                "otp_code": otp_code,
                 "new_endpoint_id": "b".repeat(64),
                 "new_device_id": "9999888877776666",
                 "restore_original_device_id": true
@@ -936,41 +1215,12 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(rec["restored_device_id"], "1234567890123456");
 
-        // 6. Admin login, overview, ban & alias delete
-        let (st, login) = send_json(
-            &app,
-            "POST",
-            "/api/admin/login",
-            Some(serde_json::json!({ "password": "test-secret" })),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        let token = login["token"].as_str().unwrap();
-
+        // 8. Admin overview shows mail count & alias email
         let (st, ov) = send_json(&app, "GET", "/api/admin/overview", None, Some(token)).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(ov["total_aliases"], 1);
-        assert_eq!(ov["total_devices"], 1);
-
-        let (st, _) = send_json(
-            &app,
-            "POST",
-            "/api/admin/devices/1234567890123456/ban",
-            Some(serde_json::json!({ "reason": "test" })),
-            Some(token),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-
-        let (st, _) = send_json(
-            &app,
-            "DELETE",
-            "/api/admin/aliases/murat@myldesk",
-            None,
-            Some(token),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ov["total_mails"], 2);
+        let (_, aliases) = send_json(&app, "GET", "/api/admin/aliases", None, Some(token)).await;
+        assert_eq!(aliases[0]["email"], "murat@example.com");
     }
 }

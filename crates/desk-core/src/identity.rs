@@ -12,6 +12,8 @@ pub enum IdentityError {
     InvalidAlias,
     #[error("Geçersiz bağlantı hedefi: '{0}'")]
     InvalidTarget(String),
+    #[error("Geçersiz e-posta adresi.")]
+    InvalidEmail,
     #[error("Rastgele sayı üretimi başarısız oldu: {0}")]
     RandomFailure(String),
 }
@@ -216,6 +218,49 @@ pub fn format_recovery_key(raw: &str) -> String {
         .join("-")
 }
 
+/// Validates and lowercases an email address (`local@domain.tld`).
+pub fn validate_email(input: &str) -> Result<String, IdentityError> {
+    let trimmed = input.trim().to_ascii_lowercase();
+    if trimmed.len() < 5 || trimmed.len() > 254 || trimmed.contains(char::is_whitespace) {
+        return Err(IdentityError::InvalidEmail);
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return Err(IdentityError::InvalidEmail);
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
+        return Err(IdentityError::InvalidEmail);
+    }
+    Ok(trimmed)
+}
+
+/// Masks an email address for safe UI display (e.g. `murat@example.com` -> `m***t@example.com`).
+pub fn mask_email(email: &str) -> String {
+    let Some((local, domain)) = email.split_once('@') else {
+        return "***".to_string();
+    };
+    let chars: Vec<char> = local.chars().collect();
+    if chars.len() <= 2 {
+        format!("{}***@{domain}", chars.first().copied().unwrap_or('*'))
+    } else {
+        format!("{}***{}@{domain}", chars[0], chars[chars.len() - 1])
+    }
+}
+
+/// Generates a cryptographically random 6-digit numeric OTP code (`000000..=999999`).
+pub fn generate_otp_6() -> Result<String, IdentityError> {
+    let mut bytes = [0u8; 4];
+    getrandom::fill(&mut bytes).map_err(|e| IdentityError::RandomFailure(e.to_string()))?;
+    let val = u32::from_le_bytes(bytes) % 1_000_000;
+    Ok(format!("{val:06}"))
+}
+
 /// Computes a human-friendly 6-char uppercase fingerprint (`XXX-XXX`) from a 32-byte public key.
 pub fn safety_fingerprint_from_pubkey(pubkey_bytes: &[u8]) -> String {
     let hash = blake3::hash(pubkey_bytes);
@@ -327,5 +372,21 @@ mod tests {
         let formatted = format_recovery_key(&k1);
         assert_eq!(normalize_recovery_key(&formatted), k1);
         assert_eq!(formatted.split('-').count(), 4);
+    }
+
+    #[test]
+    fn email_validation_mask_and_otp() {
+        assert_eq!(
+            validate_email("  Murat@Example.COM ").unwrap(),
+            "murat@example.com"
+        );
+        assert!(validate_email("not-an-email").is_err());
+        assert!(validate_email("a@b").is_err());
+        assert!(validate_email("a@b..com").is_err());
+        assert_eq!(mask_email("murat@example.com"), "m***t@example.com");
+        assert_eq!(mask_email("ab@example.com"), "a***@example.com");
+        let otp = generate_otp_6().unwrap();
+        assert_eq!(otp.len(), 6);
+        assert!(otp.bytes().all(|b| b.is_ascii_digit()));
     }
 }

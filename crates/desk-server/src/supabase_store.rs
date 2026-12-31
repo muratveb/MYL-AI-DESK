@@ -5,8 +5,9 @@ use reqwest::Client;
 use serde_json::json;
 
 use crate::store::{
-    AliasRecord, AuditLogRecord, BoxFut, BucketCount, DeviceRecord, ONLINE_WINDOW_MS,
-    OverviewStats, SessionRecord, Store, StoreError, build_hourly_buckets, now_ms,
+    AliasRecord, AuditLogRecord, BoxFut, BucketCount, DeviceRecord, MailLogRecord,
+    ONLINE_WINDOW_MS, OverviewStats, RecoveryOtpRecord, SessionRecord, Store, StoreError,
+    build_hourly_buckets, now_ms,
 };
 
 /// PostgREST adapter for Supabase PostgreSQL.
@@ -68,6 +69,7 @@ impl Store for SupabaseStore {
                 "alias": rec.alias,
                 "device_id": rec.device_id,
                 "endpoint_id": rec.endpoint_id,
+                "email": rec.email,
                 "recovery_hash": rec.recovery_hash.unwrap_or_default(),
                 "recovery_count": rec.recovery_count,
                 "created_at_ms": rec.created_at_ms,
@@ -112,7 +114,109 @@ impl Store for SupabaseStore {
             let res = self
                 .req(
                     reqwest::Method::GET,
-                    "aliases?select=alias,device_id,endpoint_id,recovery_count,created_at_ms,updated_at_ms&order=updated_at_ms.desc",
+                    "aliases?select=alias,device_id,endpoint_id,email,recovery_count,created_at_ms,updated_at_ms&order=updated_at_ms.desc",
+                )
+                .send()
+                .await
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            res.json()
+                .await
+                .map_err(|e| StoreError::Backend(e.to_string()))
+        })
+    }
+
+    fn create_otp<'a>(&'a self, otp: RecoveryOtpRecord) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            self.req(reqwest::Method::POST, "recovery_otps")
+                .json(&otp)
+                .send()
+                .await
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    fn get_otp<'a>(&'a self, challenge_id: &'a str) -> BoxFut<'a, Option<RecoveryOtpRecord>> {
+        Box::pin(async move {
+            let res = self
+                .req(
+                    reqwest::Method::GET,
+                    &format!("recovery_otps?challenge_id=eq.{challenge_id}&select=*"),
+                )
+                .send()
+                .await
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            let list: Vec<RecoveryOtpRecord> = res
+                .json()
+                .await
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            Ok(list.into_iter().next())
+        })
+    }
+
+    fn increment_otp_attempts<'a>(&'a self, challenge_id: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            if let Some(existing) = self.get_otp(challenge_id).await? {
+                let _ = self
+                    .req(
+                        reqwest::Method::PATCH,
+                        &format!("recovery_otps?challenge_id=eq.{challenge_id}"),
+                    )
+                    .json(&json!({ "attempts": existing.attempts + 1 }))
+                    .send()
+                    .await;
+            }
+            Ok(())
+        })
+    }
+
+    fn mark_otp_used<'a>(&'a self, challenge_id: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let _ = self
+                .req(
+                    reqwest::Method::PATCH,
+                    &format!("recovery_otps?challenge_id=eq.{challenge_id}"),
+                )
+                .json(&json!({ "used": true }))
+                .send()
+                .await;
+            Ok(())
+        })
+    }
+
+    fn add_mail_log<'a>(
+        &'a self,
+        to_email: &'a str,
+        subject: &'a str,
+        body_text: &'a str,
+        kind: &'a str,
+        delivery_mode: &'a str,
+        status: &'a str,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            self.req(reqwest::Method::POST, "mail_outbox")
+                .json(&json!({
+                    "to_email": to_email,
+                    "subject": subject,
+                    "body_text": body_text,
+                    "kind": kind,
+                    "delivery_mode": delivery_mode,
+                    "status": status,
+                    "created_at_ms": now_ms(),
+                }))
+                .send()
+                .await
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    fn list_mail_logs<'a>(&'a self, limit: i64) -> BoxFut<'a, Vec<MailLogRecord>> {
+        Box::pin(async move {
+            let res = self
+                .req(
+                    reqwest::Method::GET,
+                    &format!("mail_outbox?select=*&order=id.desc&limit={}", limit.clamp(1, 500)),
                 )
                 .send()
                 .await
@@ -341,6 +445,7 @@ impl Store for SupabaseStore {
             let aliases = self.list_aliases().await?;
             let sessions = self.list_sessions(500).await?;
             let recent_logs = self.list_logs(6).await?;
+            let total_mails = self.list_mail_logs(500).await?.len() as i64;
 
             let online_devices = devices.iter().filter(|d| d.online).count() as i64;
             let banned_devices = devices.iter().filter(|d| d.banned).count() as i64;
@@ -376,12 +481,14 @@ impl Store for SupabaseStore {
 
             Ok(OverviewStats {
                 db_mode: self.mode_name().to_string(),
+                mail_mode: String::new(),
                 online_devices,
                 total_devices: devices.len() as i64,
                 banned_devices,
                 active_sessions,
                 total_sessions: sessions.len() as i64,
                 total_aliases: aliases.len() as i64,
+                total_mails,
                 avg_session_secs,
                 hourly_sessions: build_hourly_buckets(&sessions, now),
                 os_breakdown,

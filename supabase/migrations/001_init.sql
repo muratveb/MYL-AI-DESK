@@ -1,4 +1,4 @@
--- MYL AI DESK — Supabase PostgreSQL Initial Schema
+-- MYL AI DESK — Supabase PostgreSQL Schema
 -- Target subdomain: https://mylaidesk.muratyalcin.com.tr
 -- Run this script in Supabase Dashboard -> SQL Editor.
 
@@ -21,10 +21,33 @@ CREATE TABLE IF NOT EXISTS aliases (
     alias           TEXT PRIMARY KEY,
     device_id       TEXT NOT NULL,
     endpoint_id     TEXT NOT NULL,
+    email           TEXT NOT NULL DEFAULT '',
     recovery_hash   TEXT NOT NULL,
     recovery_count  INTEGER NOT NULL DEFAULT 0,
     created_at_ms   BIGINT NOT NULL,
     updated_at_ms   BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recovery_otps (
+    challenge_id    TEXT PRIMARY KEY,
+    alias           TEXT NOT NULL,
+    email           TEXT NOT NULL,
+    otp_hash        TEXT NOT NULL,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    expires_at_ms   BIGINT NOT NULL,
+    used            BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at_ms   BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mail_outbox (
+    id              BIGSERIAL PRIMARY KEY,
+    to_email        TEXT NOT NULL,
+    subject         TEXT NOT NULL,
+    body_text       TEXT NOT NULL,
+    kind            TEXT NOT NULL,
+    delivery_mode   TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    created_at_ms   BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -52,12 +75,17 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 CREATE INDEX IF NOT EXISTS idx_devices_last_seen ON devices (last_seen_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_devices_alias ON devices (alias);
 CREATE INDEX IF NOT EXISTS idx_aliases_device_id ON aliases (device_id);
+CREATE INDEX IF NOT EXISTS idx_aliases_email ON aliases (email);
+CREATE INDEX IF NOT EXISTS idx_recovery_otps_alias ON recovery_otps (alias);
+CREATE INDEX IF NOT EXISTS idx_mail_outbox_created ON mail_outbox (created_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions (status);
 CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions (started_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs (created_at_ms DESC);
 
--- Enable Row Level Security (only the MYL AI DESK server using service_role accesses these tables directly).
+-- Enable Row Level Security (only the MYL AI DESK server using service_role accesses these tables).
 ALTER TABLE devices ENABLE ROW LEVEL SECURITY;
 ALTER TABLE aliases ENABLE ROW LEVEL SECURITY;
+ALTER TABLE recovery_otps ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mail_outbox ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;

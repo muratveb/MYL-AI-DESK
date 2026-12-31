@@ -82,8 +82,18 @@ export interface AliasCheckResult {
 
 export interface ClaimAliasResponse {
   identity: IdentityView;
+  email: string;
   recovery_key: string;
   claimed_at_ms: number;
+  mail_delivery_mode: string;
+  mail_sent: boolean;
+}
+
+export interface RecoveryChallengeResponse {
+  challenge_id: string;
+  masked_email: string;
+  expires_in_secs: number;
+  delivery_mode: string;
 }
 
 export interface NetworkPeerView {

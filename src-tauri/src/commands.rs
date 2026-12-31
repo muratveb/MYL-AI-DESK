@@ -168,8 +168,11 @@ pub async fn set_alias(
 #[derive(Debug, Clone, Serialize)]
 pub struct ClaimAliasResponse {
     pub identity: IdentityView,
+    pub email: String,
     pub recovery_key: String,
     pub claimed_at_ms: u64,
+    pub mail_delivery_mode: String,
+    pub mail_sent: bool,
 }
 
 #[tauri::command]
@@ -185,9 +188,11 @@ pub async fn check_alias_availability(
 #[tauri::command]
 pub async fn claim_alias(
     name: String,
+    email: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ClaimAliasResponse, String> {
     let normalized = DeviceAlias::normalize(&name).map_err(|e| e.to_string())?;
+    let valid_email = desk_core::validate_email(&email).map_err(|e| e.to_string())?;
     let url = state.current_settings().registry_url;
     let (device_id, endpoint_id, hostname) = {
         let id = state.identity.read().unwrap();
@@ -198,9 +203,15 @@ pub async fn claim_alias(
         )
     };
 
-    let res =
-        crate::registry::claim_alias(&url, normalized.as_str(), &device_id, &endpoint_id, &hostname)
-            .await?;
+    let res = crate::registry::claim_alias(
+        &url,
+        normalized.as_str(),
+        &valid_email,
+        &device_id,
+        &endpoint_id,
+        &hostname,
+    )
+    .await?;
 
     state.update_alias_and_persist(Some(normalized.clone()))?;
     if let Some(lan) = state.lan.lock().await.as_ref() {
@@ -213,35 +224,52 @@ pub async fn claim_alias(
 
     Ok(ClaimAliasResponse {
         identity: make_identity_view(&state),
+        email: res.email,
         recovery_key: res.recovery_key,
         claimed_at_ms: res.claimed_at_ms,
+        mail_delivery_mode: res.mail_delivery_mode,
+        mail_sent: res.mail_sent,
     })
 }
 
 #[tauri::command]
-pub async fn recover_alias(
+pub async fn request_alias_recovery(
     alias: String,
+    email: String,
     recovery_key: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::registry::RecoveryChallengeResult, String> {
+    let normalized = DeviceAlias::normalize(&alias).map_err(|e| e.to_string())?;
+    let valid_email = desk_core::validate_email(&email).map_err(|e| e.to_string())?;
+    let url = state.current_settings().registry_url;
+    crate::registry::request_alias_recovery(&url, normalized.as_str(), &valid_email, &recovery_key)
+        .await
+}
+
+#[tauri::command]
+pub async fn confirm_alias_recovery(
+    challenge_id: String,
+    otp_code: String,
     restore_device_id: bool,
     state: State<'_, Arc<AppState>>,
 ) -> Result<IdentityView, String> {
-    let normalized = DeviceAlias::normalize(&alias).map_err(|e| e.to_string())?;
     let url = state.current_settings().registry_url;
     let (device_id, endpoint_id) = {
         let id = state.identity.read().unwrap();
         (id.device_id.as_str().to_string(), id.endpoint_id.clone())
     };
 
-    let res = crate::registry::recover_alias(
+    let res = crate::registry::confirm_alias_recovery(
         &url,
-        normalized.as_str(),
-        &recovery_key,
+        &challenge_id,
+        &otp_code,
         &endpoint_id,
         &device_id,
         restore_device_id,
     )
     .await?;
 
+    let normalized = DeviceAlias::normalize(&res.alias).map_err(|e| e.to_string())?;
     let restored_did = if restore_device_id {
         DeviceId::parse(&res.restored_device_id).ok()
     } else {

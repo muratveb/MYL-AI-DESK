@@ -45,11 +45,37 @@ pub struct AliasRecord {
     pub alias: String,
     pub device_id: String,
     pub endpoint_id: String,
+    #[serde(default)]
+    pub email: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_hash: Option<String>,
     pub recovery_count: i64,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryOtpRecord {
+    pub challenge_id: String,
+    pub alias: String,
+    pub email: String,
+    pub otp_hash: String,
+    pub attempts: i64,
+    pub expires_at_ms: u64,
+    pub used: bool,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MailLogRecord {
+    pub id: i64,
+    pub to_email: String,
+    pub subject: String,
+    pub body_text: String,
+    pub kind: String,
+    pub delivery_mode: String,
+    pub status: String,
+    pub created_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,12 +117,14 @@ pub struct BucketCount {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverviewStats {
     pub db_mode: String,
+    pub mail_mode: String,
     pub online_devices: i64,
     pub total_devices: i64,
     pub banned_devices: i64,
     pub active_sessions: i64,
     pub total_sessions: i64,
     pub total_aliases: i64,
+    pub total_mails: i64,
     pub avg_session_secs: i64,
     pub hourly_sessions: Vec<HourlyPoint>,
     pub os_breakdown: Vec<BucketCount>,
@@ -113,6 +141,22 @@ pub trait Store: Send + Sync {
     fn upsert_alias<'a>(&'a self, rec: AliasRecord) -> BoxFut<'a, ()>;
     fn delete_alias<'a>(&'a self, alias: &'a str) -> BoxFut<'a, bool>;
     fn list_aliases<'a>(&'a self) -> BoxFut<'a, Vec<AliasRecord>>;
+
+    fn create_otp<'a>(&'a self, otp: RecoveryOtpRecord) -> BoxFut<'a, ()>;
+    fn get_otp<'a>(&'a self, challenge_id: &'a str) -> BoxFut<'a, Option<RecoveryOtpRecord>>;
+    fn increment_otp_attempts<'a>(&'a self, challenge_id: &'a str) -> BoxFut<'a, ()>;
+    fn mark_otp_used<'a>(&'a self, challenge_id: &'a str) -> BoxFut<'a, ()>;
+
+    fn add_mail_log<'a>(
+        &'a self,
+        to_email: &'a str,
+        subject: &'a str,
+        body_text: &'a str,
+        kind: &'a str,
+        delivery_mode: &'a str,
+        status: &'a str,
+    ) -> BoxFut<'a, ()>;
+    fn list_mail_logs<'a>(&'a self, limit: i64) -> BoxFut<'a, Vec<MailLogRecord>>;
 
     fn get_device<'a>(&'a self, device_id: &'a str) -> BoxFut<'a, Option<DeviceRecord>>;
     fn upsert_device_heartbeat<'a>(&'a self, dev: DeviceRecord) -> BoxFut<'a, DeviceRecord>;

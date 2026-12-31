@@ -8,6 +8,7 @@ import type {
   InputEvent,
   NetworkPeerView,
   QualityPreset,
+  RecoveryChallengeResponse,
   SavedDevice,
   SessionStarted,
   TrustedPeer,
@@ -23,12 +24,22 @@ export const api = {
   setAlias: (alias: string) => invoke<IdentityView>("set_alias", { alias }),
   checkAliasAvailability: (name: string) =>
     invoke<AliasCheckResult>("check_alias_availability", { name }),
-  claimAlias: (name: string) =>
-    invoke<ClaimAliasResponse>("claim_alias", { name }),
-  recoverAlias: (alias: string, recoveryKey: string, restoreDeviceId: boolean) =>
-    invoke<IdentityView>("recover_alias", {
+  claimAlias: (name: string, email: string) =>
+    invoke<ClaimAliasResponse>("claim_alias", { name, email }),
+  requestAliasRecovery: (alias: string, email: string, recoveryKey: string) =>
+    invoke<RecoveryChallengeResponse>("request_alias_recovery", {
       alias,
+      email,
       recoveryKey,
+    }),
+  confirmAliasRecovery: (
+    challengeId: string,
+    otpCode: string,
+    restoreDeviceId: boolean,
+  ) =>
+    invoke<IdentityView>("confirm_alias_recovery", {
+      challengeId,
+      otpCode,
       restoreDeviceId,
     }),
   dismissAliasPrompt: () => invoke<void>("dismiss_alias_prompt"),
