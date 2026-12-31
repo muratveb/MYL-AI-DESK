@@ -9,5 +9,5 @@ pub use directory::{
 pub use lan::{LanDiscovery, LanPeer};
 pub use transport::{
     DeskEndpoint, NetError, build_http_client, detect_system_proxy_url, format_error_chain,
-    read_control_message, read_frame, write_control_message, write_frame,
+    read_control_message, read_frame, write_control_message, write_frame, write_frame_codec,
 };

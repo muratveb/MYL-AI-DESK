@@ -364,6 +364,7 @@ async fn handle_tunnel_session(
                         jpeg_quality: (lvl_q + 20).min(90),
                         max_width: Some(lvl_w),
                         sharp_chroma_444: level == 0,
+                        allow_dirty_rect: false,
                     },
                     Duration::from_millis(50),
                     if need_heartbeat { None } else { last_hash },
@@ -373,6 +374,7 @@ async fn handle_tunnel_session(
                         jpeg_quality: lvl_q,
                         max_width: Some(lvl_w.min(1280)),
                         sharp_chroma_444: false,
+                        allow_dirty_rect: false,
                     },
                     Duration::from_millis(90),
                     if need_heartbeat { None } else { last_hash },
@@ -384,6 +386,7 @@ async fn handle_tunnel_session(
                                 jpeg_quality: 86,
                                 max_width: Some(1920),
                                 sharp_chroma_444: true,
+                                allow_dirty_rect: false,
                             },
                             Duration::from_millis(60),
                             None,
@@ -394,6 +397,7 @@ async fn handle_tunnel_session(
                                 jpeg_quality: lvl_q,
                                 max_width: Some(lvl_w),
                                 sharp_chroma_444: false,
+                                allow_dirty_rect: false,
                             },
                             Duration::from_millis(50),
                             if need_heartbeat { None } else { last_hash },
@@ -892,7 +896,8 @@ pub async fn connect_via_https_tunnel(
                         if let Ok(bytes) = resp.bytes().await
                             && !bytes.is_empty()
                         {
-                            let mut payload = Vec::with_capacity(4 + bytes.len());
+                            let mut payload = Vec::with_capacity(5 + bytes.len());
+                            payload.push(desk_core::FRAME_CODEC_JPEG);
                             payload.extend_from_slice(&w.to_le_bytes());
                             payload.extend_from_slice(&h.to_le_bytes());
                             payload.extend_from_slice(&bytes);

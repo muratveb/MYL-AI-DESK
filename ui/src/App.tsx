@@ -77,7 +77,7 @@ export default function App() {
   const canvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const sessionToTabRef = useRef<Map<string, string>>(new Map());
   const decodingRef = useRef<Map<string, boolean>>(new Map());
-  const pendingFrameRef = useRef<Map<string, ArrayBuffer>>(new Map());
+  const frameQueueRef = useRef<Map<string, ArrayBuffer[]>>(new Map());
 
   const registerCanvas = useCallback((tabId: string, canvas: HTMLCanvasElement | null) => {
     if (canvas) {
@@ -336,50 +336,84 @@ export default function App() {
       );
       setActiveTabId(tabId);
 
-      // Binary frame channel -> HTML5 <canvas> via createImageBitmap (never drops the latest frame!)
-      const decodeFrame = (buf: ArrayBuffer) => {
-        const canvas = canvasesRef.current.get(tabId);
-        if (!canvas || buf.byteLength < 6) return;
+      // Unified binary frame decoder:
+      //   codec 1 (full frame): [1][w LE][h LE][jpeg...]
+      //   codec 2 (dirty rect): [2][fullW LE][fullH LE][rx LE][ry LE][rw LE][rh LE][jpeg...]
+      const decodeNext = (tabKey: string) => {
+        const q = frameQueueRef.current.get(tabKey);
+        if (!q || q.length === 0) {
+          decodingRef.current.set(tabKey, false);
+          return;
+        }
+        const buf = q.shift()!;
+        const canvas = canvasesRef.current.get(tabKey);
+        if (!canvas || buf.byteLength < 7) {
+          decodeNext(tabKey);
+          return;
+        }
         const view = new DataView(buf);
-        const w = view.getUint16(0, true);
-        const h = view.getUint16(2, true);
-        const jpegSlice = new Uint8Array(buf, 4);
+        const codec = view.getUint8(0);
+        const fullW = view.getUint16(1, true);
+        const fullH = view.getUint16(3, true);
+        let dx = 0;
+        let dy = 0;
+        let dw = fullW;
+        let dh = fullH;
+        let jpegOffset = 5;
+        if (codec === 2) {
+          if (buf.byteLength < 15) {
+            decodeNext(tabKey);
+            return;
+          }
+          dx = view.getUint16(5, true);
+          dy = view.getUint16(7, true);
+          dw = view.getUint16(9, true);
+          dh = view.getUint16(11, true);
+          jpegOffset = 13;
+        }
+        const jpegSlice = new Uint8Array(buf, jpegOffset);
         const blob = new Blob([jpegSlice], { type: "image/jpeg" });
-        decodingRef.current.set(tabId, true);
+        decodingRef.current.set(tabKey, true);
         createImageBitmap(blob)
           .then((bitmap) => {
-            if (canvas.width !== w || canvas.height !== h) {
-              canvas.width = w;
-              canvas.height = h;
+            if (canvas.width !== fullW || canvas.height !== fullH) {
+              canvas.width = fullW;
+              canvas.height = fullH;
             }
             const ctx = canvas.getContext("2d");
             if (ctx) {
               ctx.imageSmoothingEnabled = true;
               ctx.imageSmoothingQuality = "high";
-              ctx.drawImage(bitmap, 0, 0, w, h);
+              ctx.drawImage(bitmap, dx, dy, dw, dh);
             }
             bitmap.close();
           })
           .catch(() => {})
-          .finally(() => {
-            const next = pendingFrameRef.current.get(tabId);
-            if (next) {
-              pendingFrameRef.current.delete(tabId);
-              decodeFrame(next);
-            } else {
-              decodingRef.current.set(tabId, false);
-            }
-          });
+          .finally(() => decodeNext(tabKey));
       };
 
       const channel = new Channel<ArrayBuffer>();
       channel.onmessage = (buf) => {
-        if (!(buf instanceof ArrayBuffer) || buf.byteLength < 6) return;
-        if (decodingRef.current.get(tabId)) {
-          pendingFrameRef.current.set(tabId, buf);
-          return;
+        if (!(buf instanceof ArrayBuffer) || buf.byteLength < 7) return;
+        const codec = new DataView(buf).getUint8(0);
+        let q = frameQueueRef.current.get(tabId);
+        if (!q) {
+          q = [];
+          frameQueueRef.current.set(tabId, q);
         }
-        decodeFrame(buf);
+        if (codec === 1) {
+          // A fresh full frame supersedes all older pending frames/rects.
+          q.length = 0;
+          q.push(buf);
+        } else {
+          if (q.length >= 24) {
+            q.shift();
+          }
+          q.push(buf);
+        }
+        if (!decodingRef.current.get(tabId)) {
+          decodeNext(tabId);
+        }
       };
 
       try {

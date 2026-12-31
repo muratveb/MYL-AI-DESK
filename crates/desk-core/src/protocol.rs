@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 pub const ALPN: &[u8] = b"myl-ai-desk/v1";
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const FRAME_CODEC_JPEG: u8 = 1;
+pub const FRAME_CODEC_JPEG_RECT: u8 = 2;
 pub const REASON_PASSWORD_REQUIRED: &str = "PASSWORD_REQUIRED";
 pub const REASON_INVALID_PASSWORD_PREFIX: &str = "INVALID_PASSWORD:";
 
@@ -146,6 +147,9 @@ pub enum ControlMessage {
     },
     Pong {
         ts_ms: u64,
+    },
+    FrameAck {
+        seq: u64,
     },
     Disconnect {
         reason: String,

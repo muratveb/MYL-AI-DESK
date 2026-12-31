@@ -33,7 +33,7 @@ export const RemoteView: React.FC<Props> = ({
     return () => registerCanvas(tab.tabId, null);
   }, [tab.tabId, registerCanvas]);
 
-  const toNormalized = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const toNormalized = (e: React.PointerEvent<HTMLCanvasElement> | React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
@@ -56,7 +56,7 @@ export const RemoteView: React.FC<Props> = ({
     void api.sendInput(tab.sessionId, ev);
   };
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const now = performance.now();
     if (now - lastMoveRef.current < 16) return;
     lastMoveRef.current = now;
@@ -64,17 +64,31 @@ export const RemoteView: React.FC<Props> = ({
     if (pos) sendInput({ kind: "mouse_move", x: pos.x, y: pos.y });
   };
 
-  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     canvasRef.current?.focus();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture unavailable
+    }
     const pos = toNormalized(e);
     if (pos) sendInput({ kind: "mouse_move", x: pos.x, y: pos.y });
     const button = mapButton(e.button);
     if (button) sendInput({ kind: "mouse_button", button, down: true });
   };
 
-  const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const pos = toNormalized(e);
+    if (pos) sendInput({ kind: "mouse_move", x: pos.x, y: pos.y });
     const button = mapButton(e.button);
     if (button) sendInput({ kind: "mouse_button", button, down: false });
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
@@ -224,15 +238,16 @@ export const RemoteView: React.FC<Props> = ({
         <canvas
           ref={canvasRef}
           tabIndex={0}
-          onMouseMove={handleMouseMove}
-          onMouseDown={handleMouseDown}
-          onMouseUp={handleMouseUp}
+          onPointerMove={handlePointerMove}
+          onPointerDown={handlePointerDown}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
           onWheel={handleWheel}
           onKeyDown={handleKeyDown}
           onKeyUp={handleKeyUp}
           onBlur={handleBlur}
           onContextMenu={(e) => e.preventDefault()}
-          className={`max-w-full max-h-full object-contain outline-none cursor-default ${
+          className={`max-w-full max-h-full object-contain outline-none cursor-default touch-none ${
             tab.status === "connected" ? "block" : "hidden"
           }`}
         />

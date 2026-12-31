@@ -423,6 +423,33 @@ pub async fn read_control_message(recv: &mut RecvStream) -> Result<ControlMessag
     serde_json::from_slice(&buf).map_err(|e| NetError::Protocol(e.to_string()))
 }
 
+pub async fn write_frame_codec(
+    send: &mut SendStream,
+    codec: u8,
+    width: u16,
+    height: u16,
+    ts_ms: u64,
+    payload: &[u8],
+) -> Result<(), NetError> {
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(NetError::Protocol("Video karesi çok büyük".into()));
+    }
+    let header = FrameHeader {
+        codec,
+        width,
+        height,
+        ts_ms,
+        payload_len: payload.len() as u32,
+    };
+    send.write_all(&header.encode())
+        .await
+        .map_err(|e| NetError::Stream(e.to_string()))?;
+    send.write_all(payload)
+        .await
+        .map_err(|e| NetError::Stream(e.to_string()))?;
+    Ok(())
+}
+
 pub async fn write_frame(
     send: &mut SendStream,
     width: u16,
@@ -430,23 +457,7 @@ pub async fn write_frame(
     ts_ms: u64,
     jpeg_bytes: &[u8],
 ) -> Result<(), NetError> {
-    if jpeg_bytes.len() > MAX_FRAME_BYTES {
-        return Err(NetError::Protocol("Video karesi çok büyük".into()));
-    }
-    let header = FrameHeader {
-        codec: FRAME_CODEC_JPEG,
-        width,
-        height,
-        ts_ms,
-        payload_len: jpeg_bytes.len() as u32,
-    };
-    send.write_all(&header.encode())
-        .await
-        .map_err(|e| NetError::Stream(e.to_string()))?;
-    send.write_all(jpeg_bytes)
-        .await
-        .map_err(|e| NetError::Stream(e.to_string()))?;
-    Ok(())
+    write_frame_codec(send, FRAME_CODEC_JPEG, width, height, ts_ms, jpeg_bytes).await
 }
 
 pub async fn read_frame(recv: &mut RecvStream) -> Result<(FrameHeader, Vec<u8>), NetError> {

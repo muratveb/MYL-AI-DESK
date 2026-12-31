@@ -3,13 +3,13 @@ use std::time::{Duration, Instant};
 
 use desk_capture::create_capturer;
 use desk_core::{
-    AuthPayload, ControlMessage, MonitorRect, PROTOCOL_VERSION, QualityPreset,
-    REASON_INVALID_PASSWORD_PREFIX, REASON_PASSWORD_REQUIRED, SessionPermissions,
-    safety_fingerprint_from_pubkey,
+    AuthPayload, ControlMessage, FRAME_CODEC_JPEG, FRAME_CODEC_JPEG_RECT, MonitorRect,
+    PROTOCOL_VERSION, QualityPreset, REASON_INVALID_PASSWORD_PREFIX, REASON_PASSWORD_REQUIRED,
+    SessionPermissions, safety_fingerprint_from_pubkey,
 };
 use desk_crypto::verify_unattended_password;
 use desk_input::create_injector;
-use desk_net::{DeskEndpoint, read_control_message, write_control_message, write_frame};
+use desk_net::{DeskEndpoint, read_control_message, write_control_message, write_frame_codec};
 use iroh::endpoint::Connection;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -275,9 +275,12 @@ async fn handle_incoming_connection(
     let quality_notify = Arc::new(tokio::sync::Notify::new());
     let send_lock = Arc::new(tokio::sync::Mutex::new(ctrl_send));
 
-    // Pipelined capture + concurrent QUIC send (latest frame wins, zero lag buildup!)
-    let (frame_tx, mut frame_rx) =
-        tokio::sync::watch::channel::<Option<Arc<desk_capture::CapturedFrame>>>(None);
+    // Credit-based QUIC flow control: at most 2 in-flight frames (zero bufferbloat, instant input!)
+    let sent_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let acked_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let ack_notify = Arc::new(tokio::sync::Notify::new());
+
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<desk_capture::CapturedFrame>(2);
     let mut video_send = conn
         .open_uni()
         .await
@@ -287,6 +290,9 @@ async fn handle_incoming_connection(
     let vid_quality = Arc::clone(&active_quality);
     let vid_bounds = Arc::clone(&active_bounds);
     let cap_notify = Arc::clone(&quality_notify);
+    let cap_sent = Arc::clone(&sent_seq);
+    let cap_acked = Arc::clone(&acked_seq);
+    let cap_ack_notify = Arc::clone(&ack_notify);
 
     let capture_task = tokio::spawn(async move {
         let mut cap = capturer;
@@ -300,14 +306,26 @@ async fn handle_incoming_connection(
             if *cap_stop.borrow() {
                 break;
             }
+            // Wait until fewer than 2 frames are in flight (1.0s safety fallback for older clients without FrameAck).
+            let s = cap_sent.load(std::sync::atomic::Ordering::Relaxed);
+            let a = cap_acked.load(std::sync::atomic::Ordering::Relaxed);
+            if s.saturating_sub(a) >= 2 {
+                tokio::select! {
+                    _ = cap_ack_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+                    _ = cap_stop.changed() => { break; }
+                }
+                continue;
+            }
+
             let mon_idx = *vid_monitor.read().await;
             let quality = *vid_quality.read().await;
-            let frame_interval = Duration::from_millis((1000 / quality.target_fps()).max(25));
-            let need_heartbeat = last_sent.elapsed() > Duration::from_millis(1800);
+            let frame_interval = Duration::from_millis((1000 / quality.target_fps()).max(20));
+            let need_heartbeat = last_sent.elapsed() > Duration::from_millis(2500);
             let need_refine = matches!(quality, QualityPreset::Auto | QualityPreset::Balanced)
                 && !refined_sent
                 && last_hash.is_some()
-                && last_change_at.elapsed() >= Duration::from_millis(220);
+                && last_change_at.elapsed() >= Duration::from_millis(180);
 
             let (opts, hash_arg) = match quality {
                 QualityPreset::High => (
@@ -315,14 +333,16 @@ async fn handle_incoming_connection(
                         jpeg_quality: 90,
                         max_width: None,
                         sharp_chroma_444: true,
+                        allow_dirty_rect: !need_heartbeat,
                     },
                     if need_heartbeat { None } else { last_hash },
                 ),
                 QualityPreset::LowBandwidth => (
                     desk_capture::CaptureOptions {
-                        jpeg_quality: 55,
+                        jpeg_quality: 52,
                         max_width: Some(1280),
                         sharp_chroma_444: false,
+                        allow_dirty_rect: false,
                     },
                     if need_heartbeat { None } else { last_hash },
                 ),
@@ -333,15 +353,17 @@ async fn handle_incoming_connection(
                                 jpeg_quality: 90,
                                 max_width: None,
                                 sharp_chroma_444: true,
+                                allow_dirty_rect: false,
                             },
                             None,
                         )
                     } else {
                         (
                             desk_capture::CaptureOptions {
-                                jpeg_quality: 74,
+                                jpeg_quality: 64,
                                 max_width: None,
                                 sharp_chroma_444: false,
+                                allow_dirty_rect: !need_heartbeat,
                             },
                             if need_heartbeat { None } else { last_hash },
                         )
@@ -388,7 +410,9 @@ async fn handle_incoming_connection(
                         last_hash = Some(frame.hash);
                     }
                     last_sent = Instant::now();
-                    let _ = frame_tx.send(Some(Arc::new(frame)));
+                    if frame_tx.send(frame).await.is_err() {
+                        break;
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -412,33 +436,53 @@ async fn handle_incoming_connection(
     });
 
     let mut send_stop = stop_rx.clone();
+    let send_seq_ref = Arc::clone(&sent_seq);
     let video_send_task = tokio::spawn(async move {
+        let mut seq = 0u64;
         loop {
-            tokio::select! {
-                res = frame_rx.changed() => {
-                    if res.is_err() {
-                        break;
+            let frame = tokio::select! {
+                res = frame_rx.recv() => {
+                    match res {
+                        Some(f) => f,
+                        None => break,
                     }
                 }
                 _ = send_stop.changed() => {
                     break;
                 }
-            }
-            let Some(frame) = frame_rx.borrow_and_update().clone() else {
-                continue;
             };
-            if write_frame(
-                &mut video_send,
-                frame.width,
-                frame.height,
-                now_ms(),
-                &frame.jpeg_bytes,
-            )
-            .await
-            .is_err()
-            {
+            seq += 1;
+            let write_res = if let Some(r) = frame.dirty_rect {
+                let mut payload = Vec::with_capacity(8 + frame.jpeg_bytes.len());
+                payload.extend_from_slice(&r.x.to_le_bytes());
+                payload.extend_from_slice(&r.y.to_le_bytes());
+                payload.extend_from_slice(&r.width.to_le_bytes());
+                payload.extend_from_slice(&r.height.to_le_bytes());
+                payload.extend_from_slice(&frame.jpeg_bytes);
+                write_frame_codec(
+                    &mut video_send,
+                    FRAME_CODEC_JPEG_RECT,
+                    frame.width,
+                    frame.height,
+                    seq,
+                    &payload,
+                )
+                .await
+            } else {
+                write_frame_codec(
+                    &mut video_send,
+                    FRAME_CODEC_JPEG,
+                    frame.width,
+                    frame.height,
+                    seq,
+                    &frame.jpeg_bytes,
+                )
+                .await
+            };
+            if write_res.is_err() {
                 break;
             }
+            send_seq_ref.store(seq, std::sync::atomic::Ordering::Relaxed);
         }
     });
 
@@ -488,6 +532,10 @@ async fn handle_incoming_connection(
             ControlMessage::Ping { ts_ms } => {
                 let mut s = send_lock.lock().await;
                 let _ = write_control_message(&mut s, &ControlMessage::Pong { ts_ms }).await;
+            }
+            ControlMessage::FrameAck { seq } => {
+                acked_seq.fetch_max(seq, std::sync::atomic::Ordering::Relaxed);
+                ack_notify.notify_one();
             }
             ControlMessage::Disconnect { .. } => break,
             _ => {}

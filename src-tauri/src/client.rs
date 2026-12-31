@@ -2,9 +2,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use desk_core::{
-    AuthPayload, ConnectTarget, ControlMessage, InputEvent, MonitorInfo, PROTOCOL_VERSION,
-    QualityPreset, REASON_INVALID_PASSWORD_PREFIX, REASON_PASSWORD_REQUIRED, SessionPermissions,
-    TransportKind, TrustedPeer, safety_fingerprint_from_pubkey,
+    AuthPayload, ConnectTarget, ControlMessage, FRAME_CODEC_JPEG, FRAME_CODEC_JPEG_RECT,
+    InputEvent, MonitorInfo, PROTOCOL_VERSION, QualityPreset, REASON_INVALID_PASSWORD_PREFIX,
+    REASON_PASSWORD_REQUIRED, SessionPermissions, TransportKind, TrustedPeer,
+    safety_fingerprint_from_pubkey,
 };
 use desk_net::{DeskEndpoint, read_control_message, read_frame, write_control_message};
 use serde::Serialize;
@@ -495,6 +496,7 @@ pub async fn connect_to_peer(
     let host_id_end = host_id.clone();
     let host_alias_end = host_alias.clone();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(128);
+    let ctrl_tx_ack = ctrl_tx.clone();
     let rtt_shared = Arc::new(Mutex::new(0u64));
     let fps_shared = Arc::new(Mutex::new(0f32));
 
@@ -506,14 +508,38 @@ pub async fn connect_to_peer(
     let fps_counter_ref = Arc::clone(&fps_shared);
 
     let join = tokio::spawn(async move {
-        // Task 1: control writer
+        // Task 1: control writer with order-preserving MouseMove coalescing
         let send_task = tokio::spawn(async move {
             let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
             loop {
                 tokio::select! {
-                    Some(msg) = ctrl_rx.recv() => {
-                        let is_disc = matches!(msg, ControlMessage::Disconnect { .. });
-                        if write_control_message(&mut ctrl_send, &msg).await.is_err() || is_disc {
+                    Some(first) = ctrl_rx.recv() => {
+                        let mut batch = vec![first];
+                        while let Ok(next) = ctrl_rx.try_recv() {
+                            batch.push(next);
+                        }
+                        let mut compact: Vec<ControlMessage> = Vec::with_capacity(batch.len());
+                        for msg in batch {
+                            let is_move = matches!(msg, ControlMessage::Input(InputEvent::MouseMove { .. }));
+                            if is_move
+                                && matches!(
+                                    compact.last(),
+                                    Some(ControlMessage::Input(InputEvent::MouseMove { .. }))
+                                )
+                            {
+                                compact.pop();
+                            }
+                            compact.push(msg);
+                        }
+                        let mut quit = false;
+                        for msg in compact {
+                            let is_disc = matches!(msg, ControlMessage::Disconnect { .. });
+                            if write_control_message(&mut ctrl_send, &msg).await.is_err() || is_disc {
+                                quit = true;
+                                break;
+                            }
+                        }
+                        if quit {
                             break;
                         }
                     }
@@ -544,7 +570,7 @@ pub async fn connect_to_peer(
             }
         });
 
-        // Task 3: video receiver -> Tauri binary Channel
+        // Task 3: video receiver -> FrameAck credit + unified [codec:u8][...] Tauri binary Channel
         let mut vid_task = tokio::spawn(async move {
             let Ok(mut vid_recv) = conn.accept_uni().await else {
                 return;
@@ -552,15 +578,27 @@ pub async fn connect_to_peer(
             let mut frames_in_window = 0u32;
             let mut window_start = Instant::now();
             loop {
-                let Ok((header, jpeg)) = read_frame(&mut vid_recv).await else {
+                let Ok((header, data)) = read_frame(&mut vid_recv).await else {
                     break;
                 };
-                // Raw binary payload: [width u16 LE][height u16 LE][jpeg bytes...]
-                let mut payload = Vec::with_capacity(4 + jpeg.len());
-                payload.extend_from_slice(&header.width.to_le_bytes());
-                payload.extend_from_slice(&header.height.to_le_bytes());
-                payload.extend_from_slice(&jpeg);
-                let _ = frame_channel.send(InvokeResponseBody::Raw(payload));
+                // Acknowledge receipt immediately so the host never stalls or builds QUIC bufferbloat.
+                let _ = ctrl_tx_ack.try_send(ControlMessage::FrameAck { seq: header.ts_ms });
+
+                if header.codec == FRAME_CODEC_JPEG_RECT && data.len() > 8 {
+                    let mut payload = Vec::with_capacity(5 + data.len());
+                    payload.push(FRAME_CODEC_JPEG_RECT);
+                    payload.extend_from_slice(&header.width.to_le_bytes());
+                    payload.extend_from_slice(&header.height.to_le_bytes());
+                    payload.extend_from_slice(&data);
+                    let _ = frame_channel.send(InvokeResponseBody::Raw(payload));
+                } else {
+                    let mut payload = Vec::with_capacity(5 + data.len());
+                    payload.push(FRAME_CODEC_JPEG);
+                    payload.extend_from_slice(&header.width.to_le_bytes());
+                    payload.extend_from_slice(&header.height.to_le_bytes());
+                    payload.extend_from_slice(&data);
+                    let _ = frame_channel.send(InvokeResponseBody::Raw(payload));
+                }
 
                 frames_in_window += 1;
                 let elapsed = window_start.elapsed().as_secs_f32();

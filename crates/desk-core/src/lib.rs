@@ -12,7 +12,7 @@ pub use identity::{
     normalize_recovery_key, safety_fingerprint_from_pubkey, validate_email,
 };
 pub use protocol::{
-    ALPN, AuthPayload, ControlMessage, FRAME_CODEC_JPEG, FrameHeader, InputEvent, MonitorInfo,
-    MonitorRect, MouseBtn, PROTOCOL_VERSION, QualityPreset, REASON_INVALID_PASSWORD_PREFIX,
-    REASON_PASSWORD_REQUIRED, SessionPermissions, TransportKind,
+    ALPN, AuthPayload, ControlMessage, FRAME_CODEC_JPEG, FRAME_CODEC_JPEG_RECT, FrameHeader,
+    InputEvent, MonitorInfo, MonitorRect, MouseBtn, PROTOCOL_VERSION, QualityPreset,
+    REASON_INVALID_PASSWORD_PREFIX, REASON_PASSWORD_REQUIRED, SessionPermissions, TransportKind,
 };

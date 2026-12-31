@@ -24,12 +24,22 @@ pub struct MonitorDescriptor {
     pub rect: MonitorRect,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
     pub width: u16,
     pub height: u16,
     pub jpeg_bytes: Vec<u8>,
     pub hash: [u8; 32],
+    /// `None` = full frame of `width × height`. `Some(r)` = `jpeg_bytes` encodes only sub-rect `r`.
+    pub dirty_rect: Option<DirtyRect>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +47,7 @@ pub struct CaptureOptions {
     pub jpeg_quality: u8,
     pub max_width: Option<usize>,
     pub sharp_chroma_444: bool,
+    pub allow_dirty_rect: bool,
 }
 
 /// Platform-agnostic screen capturer trait.
