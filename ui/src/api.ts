@@ -1,0 +1,74 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+import type {
+  AppSettings,
+  BootstrapState,
+  Folder,
+  IdentityView,
+  InputEvent,
+  LanPeer,
+  QualityPreset,
+  SavedDevice,
+  SessionStarted,
+  TrustedPeer,
+} from "./types";
+
+export const api = {
+  getBootstrapState: () => invoke<BootstrapState>("get_bootstrap_state"),
+  unlockVault: (masterPassword: string) =>
+    invoke<BootstrapState>("unlock_vault", { masterPassword }),
+  lockVault: () => invoke<void>("lock_vault"),
+  setMasterPassword: (newPassword: string) =>
+    invoke<void>("set_master_password", { newPassword }),
+  setAlias: (alias: string) => invoke<IdentityView>("set_alias", { alias }),
+  dismissAliasPrompt: () => invoke<void>("dismiss_alias_prompt"),
+  updateSettings: (settings: AppSettings) =>
+    invoke<AppSettings>("update_settings", { settings }),
+  setUnattendedPassword: (password: string, enabled: boolean) =>
+    invoke<AppSettings>("set_unattended_password", { password, enabled }),
+  saveFolder: (folder: Folder) => invoke<Folder[]>("save_folder", { folder }),
+  deleteFolder: (folderId: string) =>
+    invoke<[Folder[], SavedDevice[]]>("delete_folder", { folderId }),
+  saveDevice: (device: SavedDevice) =>
+    invoke<SavedDevice[]>("save_device", { device }),
+  deleteDevice: (deviceId: string) =>
+    invoke<SavedDevice[]>("delete_device", { deviceId }),
+  removeTrustedPeer: (key: string) =>
+    invoke<Record<string, TrustedPeer>>("remove_trusted_peer", { key }),
+  listLanPeers: () => invoke<LanPeer[]>("list_lan_peers"),
+  connectRemote: (
+    target: string,
+    password: string | null,
+    trustOverride: boolean,
+    frameChannel: Channel<ArrayBuffer>,
+  ) =>
+    invoke<SessionStarted>("connect_remote", {
+      target,
+      password,
+      trustOverride,
+      frameChannel,
+    }),
+  disconnectRemote: (sessionId: string) =>
+    invoke<void>("disconnect_remote", { sessionId }),
+  sendInput: (sessionId: string, event: InputEvent) =>
+    invoke<void>("send_input", { sessionId, event }),
+  selectMonitor: (sessionId: string, index: number) =>
+    invoke<void>("select_monitor", { sessionId, index }),
+  setSessionQuality: (sessionId: string, preset: QualityPreset) =>
+    invoke<void>("set_session_quality", { sessionId, preset }),
+  syncClipboard: (sessionId: string, text: string) =>
+    invoke<void>("sync_clipboard", { sessionId, text }),
+  respondIncoming: (
+    requestId: string,
+    accept: boolean,
+    allowInput: boolean,
+    allowClipboard: boolean,
+  ) =>
+    invoke<void>("respond_incoming", {
+      requestId,
+      accept,
+      allowInput,
+      allowClipboard,
+    }),
+  disconnectHostSession: (sessionId: string) =>
+    invoke<void>("disconnect_host_session", { sessionId }),
+};

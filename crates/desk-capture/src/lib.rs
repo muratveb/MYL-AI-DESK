@@ -1,0 +1,55 @@
+use desk_core::{MonitorInfo, MonitorRect, QualityPreset};
+use thiserror::Error;
+
+#[cfg(windows)]
+mod windows_impl;
+#[cfg(not(windows))]
+mod stub;
+
+#[derive(Debug, Error)]
+pub enum CaptureError {
+    #[error("Ekran yakalanamadı: {0}")]
+    Failed(String),
+    #[error("Belirtilen monitör bulunamadı: {0}")]
+    InvalidMonitor(usize),
+    #[error("JPEG sıkıştırma hatası: {0}")]
+    Encode(String),
+    #[error("Bu platformda ekran yakalama henüz etkin değil (Faz 2).")]
+    UnsupportedPlatform,
+}
+
+#[derive(Debug, Clone)]
+pub struct MonitorDescriptor {
+    pub info: MonitorInfo,
+    pub rect: MonitorRect,
+}
+
+#[derive(Debug, Clone)]
+pub struct CapturedFrame {
+    pub width: u16,
+    pub height: u16,
+    pub jpeg_bytes: Vec<u8>,
+    pub hash: [u8; 32],
+}
+
+/// Platform-agnostic screen capturer trait.
+/// Windows uses GDI BitBlt (Phase 1); macOS ScreenCaptureKit & Linux PipeWire/X11 plug in cleanly.
+pub trait ScreenCapturer: Send {
+    fn monitors(&self) -> Result<Vec<MonitorDescriptor>, CaptureError>;
+    fn capture_frame(
+        &mut self,
+        monitor_index: usize,
+        quality: QualityPreset,
+    ) -> Result<CapturedFrame, CaptureError>;
+}
+
+pub fn create_capturer() -> Box<dyn ScreenCapturer> {
+    #[cfg(windows)]
+    {
+        Box::new(windows_impl::WindowsCapturer::new())
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(stub::StubCapturer)
+    }
+}

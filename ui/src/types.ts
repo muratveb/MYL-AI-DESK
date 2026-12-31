@@ -1,0 +1,181 @@
+export type ThemeMode = "dark" | "light";
+export type LookMode = "classic" | "neon" | "cabin";
+export type QualityPreset = "auto" | "high" | "balanced" | "low_bandwidth";
+export type TransportKind = "p2p" | "relay" | "lan";
+
+export interface IdentityView {
+  device_id: string;
+  device_id_formatted: string;
+  alias: string | null;
+  endpoint_id: string;
+  fingerprint: string;
+  hostname: string;
+}
+
+export interface NetworkStatus {
+  online: boolean;
+  dht_ready: boolean;
+  lan_ready: boolean;
+  endpoint_id: string;
+  status_text: string;
+}
+
+export interface Folder {
+  id: string;
+  name: string;
+  color: string;
+  expanded: boolean;
+}
+
+export interface SavedDevice {
+  id: string;
+  folder_id: string | null;
+  name: string;
+  target: string;
+  tags: string[];
+  notes: string;
+  saved_password: string | null;
+  preferred_quality: QualityPreset;
+  last_connected_ms: number | null;
+}
+
+export interface TrustedPeer {
+  target_key: string;
+  endpoint_id: string;
+  fingerprint: string;
+  device_id: string;
+  alias: string | null;
+  first_seen_ms: number;
+  last_seen_ms: number;
+}
+
+export interface RecentSession {
+  target: string;
+  display_name: string;
+  device_id: string | null;
+  alias: string | null;
+  connected_at_ms: number;
+  duration_secs: number;
+}
+
+export interface AppSettings {
+  language: string;
+  theme: ThemeMode;
+  look: LookMode;
+  default_quality: QualityPreset;
+  require_consent: boolean;
+  allow_unattended: boolean;
+  unattended_password_hash: string | null;
+  alias_prompt_done: boolean;
+  lan_discovery_enabled: boolean;
+}
+
+export interface LanPeer {
+  device_id: string;
+  alias: string | null;
+  endpoint_id: string;
+  hostname: string;
+  last_seen_ms: number;
+}
+
+export interface BootstrapState {
+  identity: IdentityView;
+  network: NetworkStatus;
+  vault_locked: boolean;
+  vault_has_master_password: boolean;
+  folders: Folder[];
+  devices: SavedDevice[];
+  trusted_peers: Record<string, TrustedPeer>;
+  recent: RecentSession[];
+  settings: AppSettings;
+  lan_peers: LanPeer[];
+}
+
+export interface MonitorInfo {
+  index: number;
+  name: string;
+  width: number;
+  height: number;
+  is_primary: boolean;
+}
+
+export interface SessionPermissions {
+  allow_input: boolean;
+  allow_clipboard: boolean;
+}
+
+export interface SessionStarted {
+  session_id: string;
+  target: string;
+  host_id: string;
+  host_alias: string | null;
+  host_hostname: string;
+  fingerprint: string;
+  monitors: MonitorInfo[];
+  permissions: SessionPermissions;
+  transport: TransportKind;
+}
+
+export interface SessionStatsEvent {
+  session_id: string;
+  rtt_ms: number;
+  fps: number;
+  transport: TransportKind;
+}
+
+export interface SessionClosedEvent {
+  session_id: string;
+  reason: string;
+}
+
+export interface IncomingRequestPayload {
+  request_id: string;
+  caller_id: string;
+  caller_alias: string | null;
+  caller_hostname: string;
+  fingerprint: string;
+}
+
+export interface HostSessionEvent {
+  session_id: string;
+  active: boolean;
+  caller_label: string;
+  caller_id: string;
+  allow_input: boolean;
+  allow_clipboard: boolean;
+}
+
+export interface ConnectErrorPayload {
+  code: string;
+  message: string;
+  old_fingerprint?: string;
+  new_fingerprint?: string;
+  new_endpoint_id?: string;
+}
+
+export type InputEvent =
+  | { kind: "mouse_move"; x: number; y: number }
+  | { kind: "mouse_button"; button: "left" | "right" | "middle"; down: boolean }
+  | { kind: "mouse_wheel"; dx: number; dy: number }
+  | { kind: "key"; code: string; down: boolean }
+  | { kind: "release_all_keys" };
+
+export interface RemoteTab {
+  tabId: string;
+  sessionId: string | null;
+  title: string;
+  target: string;
+  tone: string;
+  status: "connecting" | "connected" | "error" | "closed";
+  errorMessage?: string;
+  startedAt: number;
+  monitors: MonitorInfo[];
+  activeMonitor: number;
+  quality: QualityPreset;
+  permissions: SessionPermissions;
+  fingerprint: string;
+  rttMs: number;
+  fps: number;
+  transport: TransportKind;
+  hostId?: string;
+}

@@ -1,0 +1,32 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+Cargo.lock
+
+# Node / UI build artifacts
+/ui/node_modules
+/ui/dist
+/ui/*.tsbuildinfo
+/node_modules
+
+# Local encrypted vaults / test data dirs
+*.myldesk
+*.vault
+.data-test*
+/test-data*
+
+# Tauri generated / signing / temp
+/src-tauri/gen/schemas
+/src-tauri/target
+*.pem
+*.key
+.env
+.env.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.log

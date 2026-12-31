@@ -1,0 +1,433 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use desk_core::{
+    AuthPayload, ConnectTarget, ControlMessage, InputEvent, MonitorInfo, PROTOCOL_VERSION,
+    QualityPreset, SessionPermissions, TransportKind, TrustedPeer,
+    safety_fingerprint_from_pubkey,
+};
+use desk_net::{DeskEndpoint, read_control_message, read_frame, write_control_message};
+use serde::Serialize;
+use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{Mutex, mpsc};
+use uuid::Uuid;
+
+use crate::state::{AppState, now_ms};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionStarted {
+    pub session_id: String,
+    pub target: String,
+    pub host_id: String,
+    pub host_alias: Option<String>,
+    pub host_hostname: String,
+    pub fingerprint: String,
+    pub monitors: Vec<MonitorInfo>,
+    pub permissions: SessionPermissions,
+    pub transport: TransportKind,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionStatsEvent {
+    pub session_id: String,
+    pub rtt_ms: u64,
+    pub fps: f32,
+    pub transport: TransportKind,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionClosedEvent {
+    pub session_id: String,
+    pub reason: String,
+}
+
+pub struct ClientSession {
+    pub control_tx: mpsc::Sender<ControlMessage>,
+    pub abort_handle: tokio::task::AbortHandle,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConnectErrorPayload {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_endpoint_id: Option<String>,
+}
+
+pub async fn connect_to_peer(
+    state: Arc<AppState>,
+    app: AppHandle,
+    target_input: String,
+    password: Option<String>,
+    trust_override: bool,
+    frame_channel: Channel<InvokeResponseBody>,
+) -> Result<SessionStarted, ConnectErrorPayload> {
+    let target = ConnectTarget::parse(&target_input).map_err(|e| ConnectErrorPayload {
+        code: "invalid_target".into(),
+        message: e.to_string(),
+        old_fingerprint: None,
+        new_fingerprint: None,
+        new_endpoint_id: None,
+    })?;
+
+    let ep = state.endpoint.lock().await.clone().ok_or_else(|| ConnectErrorPayload {
+        code: "network_not_ready".into(),
+        message: "P2P ağ motoru henüz başlatılmadı. Lütfen birkaç saniye bekleyin.".into(),
+        old_fingerprint: None,
+        new_fingerprint: None,
+        new_endpoint_id: None,
+    })?;
+
+    let lan = state.lan.lock().await.clone().ok_or_else(|| ConnectErrorPayload {
+        code: "network_not_ready".into(),
+        message: "LAN keşif servisi hazır değil.".into(),
+        old_fingerprint: None,
+        new_fingerprint: None,
+        new_endpoint_id: None,
+    })?;
+
+    let dir = state.directory.lock().await.clone();
+
+    let (endpoint_id_hex, resolved_device_id, mut transport) =
+        DeskEndpoint::resolve_target(&target, &lan, dir.as_ref())
+            .await
+            .map_err(|e| ConnectErrorPayload {
+                code: "not_found".into(),
+                message: e.to_string(),
+                old_fingerprint: None,
+                new_fingerprint: None,
+                new_endpoint_id: None,
+            })?;
+
+    let new_fp = hex::decode(&endpoint_id_hex)
+        .map(|b| safety_fingerprint_from_pubkey(&b))
+        .unwrap_or_else(|_| "???-???".into());
+
+    // TOFU pinning check against encrypted local vault.
+    let canonical_key = target.canonical_key();
+    if !trust_override {
+        let mismatch = state.vault.read().ok().and_then(|v| {
+            v.data.trusted_peers.get(&canonical_key).and_then(|tp| {
+                if tp.endpoint_id != endpoint_id_hex {
+                    Some(tp.fingerprint.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(old_fp) = mismatch {
+            return Err(ConnectErrorPayload {
+                code: "identity_mismatch".into(),
+                message: "GÜVENLİK UYARISI: Bu hedefin kimlik anahtarı daha önce kaydedilenden farklı!".into(),
+                old_fingerprint: Some(old_fp),
+                new_fingerprint: Some(new_fp),
+                new_endpoint_id: Some(endpoint_id_hex),
+            });
+        }
+    }
+
+    let conn = ep
+        .connect_hex(&endpoint_id_hex)
+        .await
+        .map_err(|e| ConnectErrorPayload {
+            code: "connect_failed".into(),
+            message: e.to_string(),
+            old_fingerprint: None,
+            new_fingerprint: None,
+            new_endpoint_id: None,
+        })?;
+
+    // Check if connection uses direct IP vs relay (heuristic via iroh conn paths if available)
+    if transport != TransportKind::Lan {
+        transport = TransportKind::P2p;
+    }
+
+    let (mut ctrl_send, mut ctrl_recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| ConnectErrorPayload {
+            code: "stream_error".into(),
+            message: e.to_string(),
+            old_fingerprint: None,
+            new_fingerprint: None,
+            new_endpoint_id: None,
+        })?;
+
+    let (caller_id, caller_alias, caller_hostname) = {
+        let id = state.identity.read().unwrap();
+        (
+            id.device_id.as_str().to_string(),
+            id.alias.as_ref().map(|a| a.to_string()),
+            id.hostname.clone(),
+        )
+    };
+
+    let auth = match password.filter(|p| !p.is_empty()) {
+        Some(p) => AuthPayload::UnattendedPassword { password: p },
+        None => AuthPayload::Interactive,
+    };
+
+    write_control_message(
+        &mut ctrl_send,
+        &ControlMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            caller_id,
+            caller_alias,
+            caller_hostname,
+            auth,
+        },
+    )
+    .await
+    .map_err(|e| ConnectErrorPayload {
+        code: "stream_error".into(),
+        message: e.to_string(),
+        old_fingerprint: None,
+        new_fingerprint: None,
+        new_endpoint_id: None,
+    })?;
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(65),
+        read_control_message(&mut ctrl_recv),
+    )
+    .await
+    .map_err(|_| ConnectErrorPayload {
+        code: "timeout".into(),
+        message: "Karşı bilgisayardan onay yanıtı gelmedi (zaman aşımı).".into(),
+        old_fingerprint: None,
+        new_fingerprint: None,
+        new_endpoint_id: None,
+    })?
+    .map_err(|e| ConnectErrorPayload {
+        code: "stream_error".into(),
+        message: e.to_string(),
+        old_fingerprint: None,
+        new_fingerprint: None,
+        new_endpoint_id: None,
+    })?;
+
+    let (accepted, reason, host_id, host_alias, host_hostname, monitors, permissions) = match resp {
+        ControlMessage::HelloResponse {
+            accepted,
+            reason,
+            host_id,
+            host_alias,
+            host_hostname,
+            monitors,
+            permissions,
+        } => (
+            accepted,
+            reason,
+            host_id,
+            host_alias,
+            host_hostname,
+            monitors,
+            permissions,
+        ),
+        _ => {
+            return Err(ConnectErrorPayload {
+                code: "protocol_error".into(),
+                message: "Geçersiz el sıkışma yanıtı.".into(),
+                old_fingerprint: None,
+                new_fingerprint: None,
+                new_endpoint_id: None,
+            });
+        }
+    };
+
+    if !accepted {
+        return Err(ConnectErrorPayload {
+            code: "rejected".into(),
+            message: reason.unwrap_or_else(|| "Bağlantı reddedildi.".into()),
+            old_fingerprint: None,
+            new_fingerprint: None,
+            new_endpoint_id: None,
+        });
+    }
+
+    // Save/update TOFU pinned identity & recent session in encrypted vault.
+    {
+        if let Ok(mut v) = state.vault.write()
+            && !v.locked
+        {
+            let now = now_ms();
+            let first_seen = v
+                .data
+                .trusted_peers
+                .get(&canonical_key)
+                .map(|tp| tp.first_seen_ms)
+                .unwrap_or(now);
+            v.data.trusted_peers.insert(
+                canonical_key,
+                TrustedPeer {
+                    target_key: target.display_label(),
+                    endpoint_id: endpoint_id_hex,
+                    fingerprint: new_fp.clone(),
+                    device_id: resolved_device_id.unwrap_or_else(|| host_id.clone()),
+                    alias: host_alias.clone(),
+                    first_seen_ms: first_seen,
+                    last_seen_ms: now,
+                },
+            );
+        }
+        let _ = state.save_vault();
+    }
+
+    let display_name = host_alias
+        .clone()
+        .unwrap_or_else(|| format!("{}", host_hostname));
+    state.record_recent_session(
+        target.display_label(),
+        display_name,
+        Some(host_id.clone()),
+        host_alias.clone(),
+    );
+
+    let session_id = Uuid::new_v4().to_string();
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(128);
+    let rtt_shared = Arc::new(Mutex::new(0u64));
+    let fps_shared = Arc::new(Mutex::new(0f32));
+
+    let sid_task = session_id.clone();
+    let app_task = app.clone();
+    let state_task = Arc::clone(&state);
+    let rtt_writer = Arc::clone(&rtt_shared);
+    let fps_reader = Arc::clone(&fps_shared);
+    let fps_counter_ref = Arc::clone(&fps_shared);
+
+    let join = tokio::spawn(async move {
+        // Task 1: control writer
+        let send_task = tokio::spawn(async move {
+            let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    Some(msg) = ctrl_rx.recv() => {
+                        let is_disc = matches!(msg, ControlMessage::Disconnect { .. });
+                        if write_control_message(&mut ctrl_send, &msg).await.is_err() || is_disc {
+                            break;
+                        }
+                    }
+                    _ = ping_interval.tick() => {
+                        if write_control_message(&mut ctrl_send, &ControlMessage::Ping { ts_ms: now_ms() }).await.is_err() {
+                            break;
+                        }
+                    }
+                    else => break,
+                }
+            }
+        });
+
+        // Task 2: control reader (Pong + Disconnect)
+        let mut recv_task = tokio::spawn(async move {
+            loop {
+                match read_control_message(&mut ctrl_recv).await {
+                    Ok(ControlMessage::Pong { ts_ms }) => {
+                        let rtt = now_ms().saturating_sub(ts_ms);
+                        *rtt_writer.lock().await = rtt;
+                    }
+                    Ok(ControlMessage::Disconnect { reason }) => {
+                        return reason;
+                    }
+                    Ok(_) => {}
+                    Err(_) => return "Bağlantı kapandı.".to_string(),
+                }
+            }
+        });
+
+        // Task 3: video receiver -> Tauri binary Channel
+        let mut vid_task = tokio::spawn(async move {
+            let Ok(mut vid_recv) = conn.accept_uni().await else {
+                return;
+            };
+            let mut frames_in_window = 0u32;
+            let mut window_start = Instant::now();
+            loop {
+                let Ok((header, jpeg)) = read_frame(&mut vid_recv).await else {
+                    break;
+                };
+                // Raw binary payload: [width u16 LE][height u16 LE][jpeg bytes...]
+                let mut payload = Vec::with_capacity(4 + jpeg.len());
+                payload.extend_from_slice(&header.width.to_le_bytes());
+                payload.extend_from_slice(&header.height.to_le_bytes());
+                payload.extend_from_slice(&jpeg);
+                let _ = frame_channel.send(InvokeResponseBody::Raw(payload));
+
+                frames_in_window += 1;
+                let elapsed = window_start.elapsed().as_secs_f32();
+                if elapsed >= 1.0 {
+                    *fps_counter_ref.lock().await = frames_in_window as f32 / elapsed;
+                    frames_in_window = 0;
+                    window_start = Instant::now();
+                }
+            }
+        });
+
+        // Task 4: stats emitter
+        let sid_stats = sid_task.clone();
+        let app_stats = app_task.clone();
+        let stats_task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let rtt = *rtt_shared.lock().await;
+                let fps = *fps_reader.lock().await;
+                let _ = app_stats.emit(
+                    "session-stats",
+                    SessionStatsEvent {
+                        session_id: sid_stats.clone(),
+                        rtt_ms: rtt,
+                        fps,
+                        transport,
+                    },
+                );
+            }
+        });
+
+        let close_reason = tokio::select! {
+            r = &mut recv_task => r.unwrap_or_else(|_| "Oturum kapandı.".into()),
+            _ = &mut vid_task => "Görüntü akışı sonlandı.".into(),
+        };
+
+        send_task.abort();
+        recv_task.abort();
+        vid_task.abort();
+        stats_task.abort();
+
+        state_task.client_sessions.lock().await.remove(&sid_task);
+        let _ = app_task.emit(
+            "session-closed",
+            SessionClosedEvent {
+                session_id: sid_task,
+                reason: close_reason,
+            },
+        );
+    });
+
+    state.client_sessions.lock().await.insert(
+        session_id.clone(),
+        ClientSession {
+            control_tx: ctrl_tx,
+            abort_handle: join.abort_handle(),
+        },
+    );
+
+    Ok(SessionStarted {
+        session_id,
+        target: target.display_label(),
+        host_id,
+        host_alias,
+        host_hostname,
+        fingerprint: new_fp,
+        monitors,
+        permissions,
+        transport,
+    })
+}
+
+#[allow(dead_code)]
+fn _keep_types(_e: InputEvent, _q: QualityPreset) {}

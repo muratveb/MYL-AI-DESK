@@ -1,0 +1,285 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const ALIAS_DOMAIN: &str = "myldesk";
+pub const DEVICE_ID_LEN: usize = 16;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum IdentityError {
+    #[error("Geçersiz cihaz ID: 16 haneli rakam olmalıdır (ör. 4829 1037 5920 8412).")]
+    InvalidDeviceId,
+    #[error("Geçersiz takma ad: 3-32 karakter olmalı ve sadece a-z, 0-9, '.', '_', '-' içermelidir.")]
+    InvalidAlias,
+    #[error("Geçersiz bağlantı hedefi: '{0}'")]
+    InvalidTarget(String),
+    #[error("Rastgele sayı üretimi başarısız oldu: {0}")]
+    RandomFailure(String),
+}
+
+/// Cryptographically random 16-digit numeric device ID (first digit 1-9).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DeviceId(String);
+
+impl DeviceId {
+    pub fn generate_random() -> Result<Self, IdentityError> {
+        let mut bytes = [0u8; DEVICE_ID_LEN];
+        getrandom::fill(&mut bytes).map_err(|e| IdentityError::RandomFailure(e.to_string()))?;
+        let mut digits = String::with_capacity(DEVICE_ID_LEN);
+        for (i, b) in bytes.iter().enumerate() {
+            let d = if i == 0 { 1 + (b % 9) } else { b % 10 };
+            digits.push((b'0' + d) as char);
+        }
+        Ok(Self(digits))
+    }
+
+    pub fn parse(input: &str) -> Result<Self, IdentityError> {
+        let cleaned: String = input
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+            .collect();
+        if cleaned.len() != DEVICE_ID_LEN
+            || !cleaned.bytes().all(|b| b.is_ascii_digit())
+            || cleaned.starts_with('0')
+        {
+            return Err(IdentityError::InvalidDeviceId);
+        }
+        Ok(Self(cleaned))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Formats 16 digits as `XXXX XXXX XXXX XXXX`.
+    pub fn formatted(&self) -> String {
+        format!(
+            "{} {} {} {}",
+            &self.0[0..4],
+            &self.0[4..8],
+            &self.0[8..12],
+            &self.0[12..16]
+        )
+    }
+}
+
+impl std::fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.formatted())
+    }
+}
+
+/// Normalized user alias in the form `kullanici@myldesk`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DeviceAlias(String);
+
+impl DeviceAlias {
+    pub fn normalize(input: &str) -> Result<Self, IdentityError> {
+        let trimmed = input.trim().to_ascii_lowercase();
+        let local = if let Some((name, domain)) = trimmed.split_once('@') {
+            if domain != ALIAS_DOMAIN {
+                return Err(IdentityError::InvalidAlias);
+            }
+            name
+        } else {
+            trimmed.as_str()
+        };
+
+        if local.len() < 3 || local.len() > 32 {
+            return Err(IdentityError::InvalidAlias);
+        }
+        let valid_chars = local
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
+        let valid_edges = !local.starts_with('.')
+            && !local.ends_with('.')
+            && !local.starts_with('-')
+            && !local.ends_with('-');
+        if !valid_chars || !valid_edges {
+            return Err(IdentityError::InvalidAlias);
+        }
+
+        Ok(Self(format!("{local}@{ALIAS_DOMAIN}")))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn local_part(&self) -> &str {
+        self.0.split('@').next().unwrap_or(&self.0)
+    }
+}
+
+impl std::fmt::Display for DeviceAlias {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Parsed connection target entered in Quick Connect or loaded from address book.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ConnectTarget {
+    DeviceId(DeviceId),
+    Alias(DeviceAlias),
+    EndpointId(String),
+    DirectAddr(String),
+}
+
+impl ConnectTarget {
+    pub fn parse(input: &str) -> Result<Self, IdentityError> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(IdentityError::InvalidTarget(trimmed.to_string()));
+        }
+
+        // 1. Try 16-digit numeric DeviceId first (ignores spaces, hyphens, underscores).
+        let stripped: String = trimmed
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+            .collect();
+        if stripped.len() == DEVICE_ID_LEN && stripped.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(Self::DeviceId(DeviceId::parse(&stripped)?));
+        }
+
+        // 2. Direct IP:Port (for local debugging or direct links).
+        if trimmed.contains(':') && trimmed.parse::<std::net::SocketAddr>().is_ok() {
+            return Ok(Self::DirectAddr(trimmed.to_string()));
+        }
+
+        // 3. Raw 64-char hex iroh EndpointId.
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Self::EndpointId(trimmed.to_ascii_lowercase()));
+        }
+
+        // 4. Alias (`murat@myldesk` or bare `murat` auto-expanded to `murat@myldesk`).
+        if let Ok(alias) = DeviceAlias::normalize(trimmed) {
+            return Ok(Self::Alias(alias));
+        }
+
+        Err(IdentityError::InvalidTarget(trimmed.to_string()))
+    }
+
+    /// Canonical key used for TOFU trust pinning and recent session lookup.
+    pub fn canonical_key(&self) -> String {
+        match self {
+            Self::DeviceId(id) => format!("id:{}", id.as_str()),
+            Self::Alias(alias) => format!("alias:{}", alias.as_str()),
+            Self::EndpointId(eid) => format!("eid:{eid}"),
+            Self::DirectAddr(addr) => format!("addr:{addr}"),
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::DeviceId(id) => id.formatted(),
+            Self::Alias(alias) => alias.to_string(),
+            Self::EndpointId(eid) => format!("{}…{}", &eid[..8], &eid[eid.len() - 6..]),
+            Self::DirectAddr(addr) => addr.clone(),
+        }
+    }
+}
+
+/// Computes a human-friendly 6-char uppercase fingerprint (`XXX-XXX`) from a 32-byte public key.
+pub fn safety_fingerprint_from_pubkey(pubkey_bytes: &[u8]) -> String {
+    let hash = blake3::hash(pubkey_bytes);
+    let hex_str = hex::encode_upper(&hash.as_bytes()[..3]);
+    format!("{}-{}", &hex_str[0..3], &hex_str[3..6])
+}
+
+/// Persistent device identity stored locally in the data directory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceIdentity {
+    pub device_id: DeviceId,
+    pub alias: Option<DeviceAlias>,
+    pub secret_key_hex: String,
+    pub endpoint_id: String,
+    pub hostname: String,
+}
+
+impl DeviceIdentity {
+    pub fn safety_fingerprint(&self) -> String {
+        let bytes = hex::decode(&self.endpoint_id).unwrap_or_default();
+        safety_fingerprint_from_pubkey(&bytes)
+    }
+
+    pub fn secret_key_bytes(&self) -> Result<[u8; 32], IdentityError> {
+        let raw = hex::decode(&self.secret_key_hex)
+            .map_err(|_| IdentityError::InvalidTarget("secret_key_hex".into()))?;
+        let arr: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| IdentityError::InvalidTarget("secret_key_len".into()))?;
+        Ok(arr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_id_generation_and_formatting() {
+        let id = DeviceId::generate_random().unwrap();
+        assert_eq!(id.as_str().len(), 16);
+        assert!(!id.as_str().starts_with('0'));
+        let formatted = id.formatted();
+        assert_eq!(formatted.len(), 19);
+        assert_eq!(DeviceId::parse(&formatted).unwrap(), id);
+        assert_eq!(
+            DeviceId::parse(&formatted.replace(' ', "-")).unwrap(),
+            id
+        );
+        assert!(DeviceId::parse("0123456789012345").is_err());
+        assert!(DeviceId::parse("1234").is_err());
+    }
+
+    #[test]
+    fn alias_normalization() {
+        assert_eq!(
+            DeviceAlias::normalize("Murat").unwrap().as_str(),
+            "murat@myldesk"
+        );
+        assert_eq!(
+            DeviceAlias::normalize("  ofis_pc-1@MYLDESK ").unwrap().as_str(),
+            "ofis_pc-1@myldesk"
+        );
+        assert!(DeviceAlias::normalize("ab").is_err());
+        assert!(DeviceAlias::normalize("murat@other.com").is_err());
+        assert!(DeviceAlias::normalize(".murat").is_err());
+        assert!(DeviceAlias::normalize("murat!").is_err());
+    }
+
+    #[test]
+    fn connect_target_parsing() {
+        assert!(matches!(
+            ConnectTarget::parse("4829 1037 5920 8412").unwrap(),
+            ConnectTarget::DeviceId(_)
+        ));
+        assert!(matches!(
+            ConnectTarget::parse("murat@myldesk").unwrap(),
+            ConnectTarget::Alias(a) if a.as_str() == "murat@myldesk"
+        ));
+        assert!(matches!(
+            ConnectTarget::parse("murat").unwrap(),
+            ConnectTarget::Alias(a) if a.as_str() == "murat@myldesk"
+        ));
+        assert!(matches!(
+            ConnectTarget::parse("192.168.1.10:47822").unwrap(),
+            ConnectTarget::DirectAddr(_)
+        ));
+        let eid = "a".repeat(64);
+        assert!(matches!(
+            ConnectTarget::parse(&eid).unwrap(),
+            ConnectTarget::EndpointId(_)
+        ));
+    }
+
+    #[test]
+    fn fingerprint_format() {
+        let fp = safety_fingerprint_from_pubkey(&[1u8; 32]);
+        assert_eq!(fp.len(), 7);
+        assert_eq!(fp.as_bytes()[3], b'-');
+    }
+}

@@ -1,0 +1,435 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use desk_core::{
+    AppSettings, DeviceAlias, DeviceId, DeviceIdentity, SessionPermissions, VaultData,
+};
+use desk_crypto::{VaultMode, decrypt_vault, encrypt_vault, inspect_vault_mode};
+use desk_net::{DeskEndpoint, DirectoryService, LanDiscovery, LanPeer};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{Mutex, oneshot, watch};
+use tracing::{error, info, warn};
+
+use crate::client::ClientSession;
+use crate::host;
+
+pub const IDENTITY_FILE: &str = "identity.json";
+pub const VAULT_FILE: &str = "vault.myldesk";
+pub const DEVICE_KEY_FILE: &str = "device.key";
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn detect_hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "MYL-PC".to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IncomingDecision {
+    pub accepted: bool,
+    pub allow_input: bool,
+    pub allow_clipboard: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkStatus {
+    pub online: bool,
+    pub dht_ready: bool,
+    pub lan_ready: bool,
+    pub endpoint_id: String,
+    pub status_text: String,
+}
+
+pub struct AuthRateLimiter {
+    pub failures: u32,
+    pub locked_until: Option<Instant>,
+}
+
+impl AuthRateLimiter {
+    pub fn new() -> Self {
+        Self {
+            failures: 0,
+            locked_until: None,
+        }
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked_until
+            .map(|t| Instant::now() < t)
+            .unwrap_or(false)
+    }
+
+    pub fn record_failure(&mut self) {
+        self.failures += 1;
+        if self.failures >= 5 {
+            self.locked_until = Some(Instant::now() + Duration::from_secs(30));
+            self.failures = 0;
+        }
+    }
+
+    pub fn record_success(&mut self) {
+        self.failures = 0;
+        self.locked_until = None;
+    }
+}
+
+pub struct VaultState {
+    pub mode: VaultMode,
+    pub locked: bool,
+    pub secret: Option<Vec<u8>>,
+    pub data: VaultData,
+}
+
+pub struct AppState {
+    pub data_dir: PathBuf,
+    pub identity: RwLock<DeviceIdentity>,
+    pub vault: RwLock<VaultState>,
+    pub endpoint: Mutex<Option<DeskEndpoint>>,
+    pub directory: Mutex<Option<DirectoryService>>,
+    pub lan: Mutex<Option<LanDiscovery>>,
+    pub network_status: RwLock<NetworkStatus>,
+    pub client_sessions: Mutex<HashMap<String, ClientSession>>,
+    pub pending_incoming: Mutex<HashMap<String, oneshot::Sender<IncomingDecision>>>,
+    pub host_sessions: Mutex<HashMap<String, watch::Sender<bool>>>,
+    pub auth_limiter: Mutex<AuthRateLimiter>,
+}
+
+impl AppState {
+    pub fn init(data_dir: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(&data_dir).map_err(|e| format!("Veri klasörü oluşturulamadı: {e}"))?;
+
+        let identity = load_or_create_identity(&data_dir)?;
+        let device_key = load_or_create_device_key(&data_dir)?;
+        let vault_path = data_dir.join(VAULT_FILE);
+
+        let vault_state = if vault_path.exists() {
+            let bytes = fs::read(&vault_path)
+                .map_err(|e| format!("Kasa dosyası okunamadı: {e}"))?;
+            match inspect_vault_mode(&bytes) {
+                Ok(VaultMode::MasterPassword) => VaultState {
+                    mode: VaultMode::MasterPassword,
+                    locked: true,
+                    secret: None,
+                    data: VaultData::default(),
+                },
+                Ok(VaultMode::DeviceKey) => match decrypt_vault(&bytes, &device_key) {
+                    Ok((mode, data)) => VaultState {
+                        mode,
+                        locked: false,
+                        secret: Some(device_key),
+                        data,
+                    },
+                    Err(e) => {
+                        warn!("Vault decrypt failed, initializing fresh vault: {e}");
+                        let data = VaultData::default();
+                        let blob = encrypt_vault(&data, &device_key, VaultMode::DeviceKey)
+                            .map_err(|er| er.to_string())?;
+                        let _ = fs::write(&vault_path, blob);
+                        VaultState {
+                            mode: VaultMode::DeviceKey,
+                            locked: false,
+                            secret: Some(device_key),
+                            data,
+                        }
+                    }
+                },
+                Err(e) => {
+                    warn!("Invalid vault format, recreating: {e}");
+                    let data = VaultData::default();
+                    let blob = encrypt_vault(&data, &device_key, VaultMode::DeviceKey)
+                        .map_err(|er| er.to_string())?;
+                    let _ = fs::write(&vault_path, blob);
+                    VaultState {
+                        mode: VaultMode::DeviceKey,
+                        locked: false,
+                        secret: Some(device_key),
+                        data,
+                    }
+                }
+            }
+        } else {
+            let data = VaultData::default();
+            let blob = encrypt_vault(&data, &device_key, VaultMode::DeviceKey)
+                .map_err(|e| e.to_string())?;
+            fs::write(&vault_path, blob)
+                .map_err(|e| format!("Kasa dosyası yazılamadı: {e}"))?;
+            VaultState {
+                mode: VaultMode::DeviceKey,
+                locked: false,
+                secret: Some(device_key),
+                data,
+            }
+        };
+
+        let endpoint_id = identity.endpoint_id.clone();
+
+        Ok(Self {
+            data_dir,
+            identity: RwLock::new(identity),
+            vault: RwLock::new(vault_state),
+            endpoint: Mutex::new(None),
+            directory: Mutex::new(None),
+            lan: Mutex::new(None),
+            network_status: RwLock::new(NetworkStatus {
+                online: false,
+                dht_ready: false,
+                lan_ready: false,
+                endpoint_id,
+                status_text: "Ağ başlatılıyor...".to_string(),
+            }),
+            client_sessions: Mutex::new(HashMap::new()),
+            pending_incoming: Mutex::new(HashMap::new()),
+            host_sessions: Mutex::new(HashMap::new()),
+            auth_limiter: Mutex::new(AuthRateLimiter::new()),
+        })
+    }
+
+    pub fn save_identity(&self) -> Result<(), String> {
+        let id = self
+            .identity
+            .read()
+            .map_err(|_| "Identity lock error".to_string())?
+            .clone();
+        let json = serde_json::to_string_pretty(&id).map_err(|e| e.to_string())?;
+        fs::write(self.data_dir.join(IDENTITY_FILE), json)
+            .map_err(|e| format!("Kimlik kaydedilemedi: {e}"))
+    }
+
+    pub fn save_vault(&self) -> Result<(), String> {
+        let guard = self
+            .vault
+            .read()
+            .map_err(|_| "Vault lock error".to_string())?;
+        if guard.locked {
+            return Err("Kasa kilitli.".into());
+        }
+        let secret = guard
+            .secret
+            .as_deref()
+            .ok_or_else(|| "Kasa anahtarı eksik.".to_string())?;
+        let blob = encrypt_vault(&guard.data, secret, guard.mode).map_err(|e| e.to_string())?;
+        fs::write(self.data_dir.join(VAULT_FILE), blob)
+            .map_err(|e| format!("Kasa kaydedilemedi: {e}"))
+    }
+
+    pub fn device_key_bytes(&self) -> Result<Vec<u8>, String> {
+        load_or_create_device_key(&self.data_dir)
+    }
+
+    pub fn current_settings(&self) -> AppSettings {
+        self.vault
+            .read()
+            .map(|v| v.data.settings.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn emit_network_status(&self, app: &AppHandle) {
+        if let Ok(st) = self.network_status.read() {
+            let _ = app.emit("network-status", st.clone());
+        }
+    }
+
+    pub async fn publish_directory_now(&self) {
+        let dir_opt = self.directory.lock().await.clone();
+        let Some(dir) = dir_opt else { return };
+        let (sk, device_id, alias, eid) = {
+            let Ok(id) = self.identity.read() else {
+                return;
+            };
+            let Ok(sk) = id.secret_key_bytes() else {
+                return;
+            };
+            (sk, id.device_id.clone(), id.alias.clone(), id.endpoint_id.clone())
+        };
+        match dir
+            .publish_identity(sk, &device_id, alias.as_ref(), &eid)
+            .await
+        {
+            Ok(()) => info!("Published identity to global Pkarr DHT directory"),
+            Err(e) => warn!("Pkarr DHT publish warning: {e}"),
+        }
+    }
+
+    pub async fn start_networking(self: Arc<Self>, app: AppHandle) {
+        let (sk_bytes, device_id, alias, eid, hostname) = {
+            let id = self.identity.read().unwrap();
+            (
+                id.secret_key_bytes().unwrap(),
+                id.device_id.clone(),
+                id.alias.clone(),
+                id.endpoint_id.clone(),
+                id.hostname.clone(),
+            )
+        };
+
+        // 1. Start instant LAN discovery immediately.
+        let lan = LanDiscovery::new(LanPeer {
+            device_id: device_id.as_str().to_string(),
+            alias: alias.as_ref().map(|a| a.to_string()),
+            endpoint_id: eid.clone(),
+            hostname,
+            last_seen_ms: now_ms(),
+        });
+        lan.spawn();
+        *self.lan.lock().await = Some(lan);
+        {
+            let mut st = self.network_status.write().unwrap();
+            st.lan_ready = true;
+            st.status_text = "LAN hazır · P2P bağlanıyor...".to_string();
+        }
+        self.emit_network_status(&app);
+
+        // 2. Bind iroh QUIC endpoint (free n0 relays + UDP hole-punching + TLS 1.3 E2EE).
+        let desk_ep = match DeskEndpoint::bind(sk_bytes).await {
+            Ok(ep) => ep,
+            Err(e) => {
+                error!("Failed to bind iroh endpoint: {e}");
+                let mut st = self.network_status.write().unwrap();
+                st.status_text = format!("P2P hatası: {e}");
+                self.emit_network_status(&app);
+                return;
+            }
+        };
+
+        *self.endpoint.lock().await = Some(desk_ep.clone());
+
+        // Start incoming host loop right away.
+        let host_state = Arc::clone(&self);
+        let host_app = app.clone();
+        let host_ep = desk_ep.clone();
+        tokio::spawn(async move {
+            host::run_host_loop(host_ep, host_state, host_app).await;
+        });
+
+        // Wait briefly for relay / network online report.
+        desk_ep.wait_online(8).await;
+        {
+            let mut st = self.network_status.write().unwrap();
+            st.online = true;
+            st.status_text = "Çevrimiçi · P2P/Relay hazır".to_string();
+        }
+        self.emit_network_status(&app);
+
+        // 3. Initialize serverless global Pkarr DHT directory & republish periodically.
+        match DirectoryService::new() {
+            Ok(dir) => {
+                *self.directory.lock().await = Some(dir);
+                {
+                    let mut st = self.network_status.write().unwrap();
+                    st.dht_ready = true;
+                    st.status_text = "Çevrimiçi · P2P/DHT hazır".to_string();
+                }
+                self.emit_network_status(&app);
+
+                let pub_state = Arc::clone(&self);
+                tokio::spawn(async move {
+                    loop {
+                        pub_state.publish_directory_now().await;
+                        tokio::time::sleep(Duration::from_secs(25 * 60)).await;
+                    }
+                });
+            }
+            Err(e) => {
+                warn!("DirectoryService init failed (LAN/EndpointId still active): {e}");
+            }
+        }
+    }
+
+    pub fn update_alias_and_persist(&self, alias: Option<DeviceAlias>) -> Result<(), String> {
+        {
+            let mut id = self
+                .identity
+                .write()
+                .map_err(|_| "Identity lock error".to_string())?;
+            id.alias = alias;
+        }
+        self.save_identity()?;
+        if let Ok(mut v) = self.vault.write() {
+            v.data.settings.alias_prompt_done = true;
+        }
+        let _ = self.save_vault();
+        Ok(())
+    }
+
+    pub fn record_recent_session(
+        &self,
+        target: String,
+        display_name: String,
+        device_id: Option<String>,
+        alias: Option<String>,
+    ) {
+        if let Ok(mut v) = self.vault.write() {
+            if v.locked {
+                return;
+            }
+            v.data.recent.retain(|r| r.target != target);
+            v.data.recent.insert(
+                0,
+                desk_core::RecentSession {
+                    target,
+                    display_name,
+                    device_id,
+                    alias,
+                    connected_at_ms: now_ms(),
+                    duration_secs: 0,
+                },
+            );
+            v.data.recent.truncate(15);
+        }
+        let _ = self.save_vault();
+    }
+}
+
+fn load_or_create_identity(data_dir: &Path) -> Result<DeviceIdentity, String> {
+    let path = data_dir.join(IDENTITY_FILE);
+    if path.exists() {
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("Kimlik dosyası okunamadı: {e}"))?;
+        if let Ok(id) = serde_json::from_str::<DeviceIdentity>(&text) {
+            return Ok(id);
+        }
+    }
+
+    let device_id = DeviceId::generate_random().map_err(|e| e.to_string())?;
+    let mut sk_bytes = [0u8; 32];
+    getrandom::fill(&mut sk_bytes).map_err(|e| format!("Anahtar üretilemedi: {e}"))?;
+    let sk = iroh::SecretKey::from_bytes(&sk_bytes);
+    let endpoint_id = hex::encode(sk.public().as_bytes());
+    let id = DeviceIdentity {
+        device_id,
+        alias: None,
+        secret_key_hex: hex::encode(sk_bytes),
+        endpoint_id,
+        hostname: detect_hostname(),
+    };
+    let json = serde_json::to_string_pretty(&id).map_err(|e| e.to_string())?;
+    fs::write(&path, json).map_err(|e| format!("Kimlik dosyası yazılamadı: {e}"))?;
+    Ok(id)
+}
+
+fn load_or_create_device_key(data_dir: &Path) -> Result<Vec<u8>, String> {
+    let path = data_dir.join(DEVICE_KEY_FILE);
+    if path.exists() {
+        let data = fs::read(&path).map_err(|e| e.to_string())?;
+        if data.len() == 32 {
+            return Ok(data);
+        }
+    }
+    let mut key = vec![0u8; 32];
+    getrandom::fill(&mut key).map_err(|e| e.to_string())?;
+    fs::write(&path, &key).map_err(|e| e.to_string())?;
+    Ok(key)
+}
+
+#[allow(dead_code)]
+fn _unused_permissions_check(_p: SessionPermissions) {}

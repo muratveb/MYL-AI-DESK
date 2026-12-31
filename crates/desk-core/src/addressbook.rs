@@ -1,0 +1,161 @@
+use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::protocol::QualityPreset;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LookMode {
+    Classic,
+    #[default]
+    Neon,
+    Cabin,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Folder {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    #[serde(default)]
+    pub expanded: bool,
+}
+
+impl Folder {
+    pub fn new(name: impl Into<String>, color: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: name.into(),
+            color: color.into(),
+            expanded: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedDevice {
+    pub id: String,
+    pub folder_id: Option<String>,
+    pub name: String,
+    /// Target string: `kullanici@myldesk`, 16-digit ID, or direct endpoint ID.
+    pub target: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+    /// Optional saved unattended access password (stored inside the encrypted vault only!).
+    #[serde(default)]
+    pub saved_password: Option<String>,
+    #[serde(default)]
+    pub preferred_quality: QualityPreset,
+    #[serde(default)]
+    pub last_connected_ms: Option<u64>,
+}
+
+/// TOFU (Trust On First Use) pinned peer identity to prevent directory hijacking / MITM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustedPeer {
+    pub target_key: String,
+    pub endpoint_id: String,
+    pub fingerprint: String,
+    pub device_id: String,
+    pub alias: Option<String>,
+    pub first_seen_ms: u64,
+    pub last_seen_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentSession {
+    pub target: String,
+    pub display_name: String,
+    pub device_id: Option<String>,
+    pub alias: Option<String>,
+    pub connected_at_ms: u64,
+    pub duration_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    #[serde(default = "default_lang")]
+    pub language: String,
+    #[serde(default)]
+    pub theme: ThemeMode,
+    #[serde(default)]
+    pub look: LookMode,
+    #[serde(default)]
+    pub default_quality: QualityPreset,
+    /// If true, incoming connections always prompt unless valid unattended password is supplied.
+    #[serde(default = "default_true")]
+    pub require_consent: bool,
+    /// If true, allow unattended access using `unattended_password_hash`.
+    #[serde(default)]
+    pub allow_unattended: bool,
+    #[serde(default)]
+    pub unattended_password_hash: Option<String>,
+    /// Whether the user already dismissed or completed the first-run alias prompt.
+    #[serde(default)]
+    pub alias_prompt_done: bool,
+    #[serde(default = "default_true")]
+    pub lan_discovery_enabled: bool,
+}
+
+fn default_lang() -> String {
+    "tr".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            language: default_lang(),
+            theme: ThemeMode::Dark,
+            look: LookMode::Neon,
+            default_quality: QualityPreset::Auto,
+            require_consent: true,
+            allow_unattended: false,
+            unattended_password_hash: None,
+            alias_prompt_done: false,
+            lan_discovery_enabled: true,
+        }
+    }
+}
+
+/// Complete encrypted local vault contents (never leaves the user's disk).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultData {
+    pub version: u32,
+    pub folders: Vec<Folder>,
+    pub devices: Vec<SavedDevice>,
+    pub trusted_peers: HashMap<String, TrustedPeer>,
+    pub recent: Vec<RecentSession>,
+    pub settings: AppSettings,
+}
+
+impl Default for VaultData {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            folders: vec![
+                Folder::new("İş Yeri", "#38bdf8"),
+                Folder::new("Ev", "#34d399"),
+                Folder::new("Müşteriler", "#a78bfa"),
+            ],
+            devices: Vec::new(),
+            trusted_peers: HashMap::new(),
+            recent: Vec::new(),
+            settings: AppSettings::default(),
+        }
+    }
+}

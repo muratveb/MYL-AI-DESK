@@ -1,0 +1,455 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use desk_core::{
+    AppSettings, ControlMessage, DeviceAlias, Folder, InputEvent, QualityPreset, RecentSession,
+    SavedDevice, TrustedPeer,
+};
+use desk_crypto::{VaultMode, decrypt_vault, hash_unattended_password};
+use desk_net::LanPeer;
+use serde::Serialize;
+use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::{AppHandle, State};
+
+use crate::client::{ConnectErrorPayload, SessionStarted, connect_to_peer};
+use crate::state::{AppState, IncomingDecision, NetworkStatus};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IdentityView {
+    pub device_id: String,
+    pub device_id_formatted: String,
+    pub alias: Option<String>,
+    pub endpoint_id: String,
+    pub fingerprint: String,
+    pub hostname: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BootstrapState {
+    pub identity: IdentityView,
+    pub network: NetworkStatus,
+    pub vault_locked: bool,
+    pub vault_has_master_password: bool,
+    pub folders: Vec<Folder>,
+    pub devices: Vec<SavedDevice>,
+    pub trusted_peers: HashMap<String, TrustedPeer>,
+    pub recent: Vec<RecentSession>,
+    pub settings: AppSettings,
+    pub lan_peers: Vec<LanPeer>,
+}
+
+fn make_identity_view(state: &AppState) -> IdentityView {
+    let id = state.identity.read().unwrap();
+    IdentityView {
+        device_id: id.device_id.as_str().to_string(),
+        device_id_formatted: id.device_id.formatted(),
+        alias: id.alias.as_ref().map(|a| a.to_string()),
+        endpoint_id: id.endpoint_id.clone(),
+        fingerprint: id.safety_fingerprint(),
+        hostname: id.hostname.clone(),
+    }
+}
+
+#[tauri::command]
+pub async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<BootstrapState, String> {
+    let identity = make_identity_view(&state);
+    let network = state.network_status.read().unwrap().clone();
+    let lan_peers = match state.lan.lock().await.as_ref() {
+        Some(lan) => lan.list_peers(),
+        None => Vec::new(),
+    };
+    let v = state.vault.read().unwrap();
+    Ok(BootstrapState {
+        identity,
+        network,
+        vault_locked: v.locked,
+        vault_has_master_password: v.mode == VaultMode::MasterPassword,
+        folders: if v.locked { vec![] } else { v.data.folders.clone() },
+        devices: if v.locked { vec![] } else { v.data.devices.clone() },
+        trusted_peers: if v.locked {
+            HashMap::new()
+        } else {
+            v.data.trusted_peers.clone()
+        },
+        recent: if v.locked { vec![] } else { v.data.recent.clone() },
+        settings: v.data.settings.clone(),
+        lan_peers,
+    })
+}
+
+#[tauri::command]
+pub async fn unlock_vault(
+    master_password: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<BootstrapState, String> {
+    let path = state.data_dir.join(crate::state::VAULT_FILE);
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let (mode, data) =
+        decrypt_vault(&bytes, master_password.as_bytes()).map_err(|e| e.to_string())?;
+    {
+        let mut v = state.vault.write().unwrap();
+        v.mode = mode;
+        v.locked = false;
+        v.secret = Some(master_password.into_bytes());
+        v.data = data;
+    }
+    get_bootstrap_state(state).await
+}
+
+#[tauri::command]
+pub async fn lock_vault(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let mut v = state.vault.write().unwrap();
+    if v.mode == VaultMode::MasterPassword {
+        v.locked = true;
+        v.secret = None;
+        Ok(())
+    } else {
+        Err("Kasa kilidi için önce Ayarlar'dan bir Ana Şifre belirleyin.".into())
+    }
+}
+
+#[tauri::command]
+pub async fn set_master_password(
+    new_password: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let trimmed = new_password.trim();
+    if trimmed.is_empty() {
+        let dk = state.device_key_bytes()?;
+        let mut v = state.vault.write().unwrap();
+        v.mode = VaultMode::DeviceKey;
+        v.secret = Some(dk);
+        v.locked = false;
+    } else {
+        if trimmed.len() < 4 {
+            return Err("Ana şifre en az 4 karakter olmalıdır.".into());
+        }
+        let mut v = state.vault.write().unwrap();
+        v.mode = VaultMode::MasterPassword;
+        v.secret = Some(trimmed.as_bytes().to_vec());
+        v.locked = false;
+    }
+    state.save_vault()
+}
+
+#[tauri::command]
+pub async fn set_alias(
+    alias: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<IdentityView, String> {
+    let trimmed = alias.trim();
+    let parsed = if trimmed.is_empty() {
+        None
+    } else {
+        Some(DeviceAlias::normalize(trimmed).map_err(|e| e.to_string())?)
+    };
+    state.update_alias_and_persist(parsed.clone())?;
+
+    if let Some(lan) = state.lan.lock().await.as_ref() {
+        lan.update_alias(parsed.map(|a| a.to_string()));
+    }
+    let state_pub = Arc::clone(&state);
+    tokio::spawn(async move {
+        state_pub.publish_directory_now().await;
+    });
+
+    Ok(make_identity_view(&state))
+}
+
+#[tauri::command]
+pub async fn dismiss_alias_prompt(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    {
+        let mut v = state.vault.write().unwrap();
+        v.data.settings.alias_prompt_done = true;
+    }
+    let _ = state.save_vault();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn update_settings(
+    mut settings: AppSettings,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AppSettings, String> {
+    {
+        let mut v = state.vault.write().unwrap();
+        if v.locked {
+            return Err("Kasa kilitli.".into());
+        }
+        // Preserve unattended password hash (updated via dedicated command).
+        settings.unattended_password_hash = v.data.settings.unattended_password_hash.clone();
+        v.data.settings = settings.clone();
+    }
+    state.save_vault()?;
+    Ok(settings)
+}
+
+#[tauri::command]
+pub async fn set_unattended_password(
+    password: String,
+    enabled: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AppSettings, String> {
+    let new_hash = if password.trim().is_empty() {
+        None
+    } else {
+        if password.len() < 6 {
+            return Err("Gözetimsiz erişim şifresi en az 6 karakter olmalıdır.".into());
+        }
+        Some(hash_unattended_password(&password).map_err(|e| e.to_string())?)
+    };
+
+    let out = {
+        let mut v = state.vault.write().unwrap();
+        if v.locked {
+            return Err("Kasa kilitli.".into());
+        }
+        if new_hash.is_some() {
+            v.data.settings.unattended_password_hash = new_hash;
+        }
+        v.data.settings.allow_unattended =
+            enabled && v.data.settings.unattended_password_hash.is_some();
+        v.data.settings.clone()
+    };
+    state.save_vault()?;
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn save_folder(
+    folder: Folder,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<Folder>, String> {
+    let folders = {
+        let mut v = state.vault.write().unwrap();
+        if v.locked {
+            return Err("Kasa kilitli.".into());
+        }
+        if let Some(existing) = v.data.folders.iter_mut().find(|f| f.id == folder.id) {
+            *existing = folder;
+        } else {
+            v.data.folders.push(folder);
+        }
+        v.data.folders.clone()
+    };
+    state.save_vault()?;
+    Ok(folders)
+}
+
+#[tauri::command]
+pub async fn delete_folder(
+    folder_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(Vec<Folder>, Vec<SavedDevice>), String> {
+    let res = {
+        let mut v = state.vault.write().unwrap();
+        if v.locked {
+            return Err("Kasa kilitli.".into());
+        }
+        v.data.folders.retain(|f| f.id != folder_id);
+        for d in &mut v.data.devices {
+            if d.folder_id.as_deref() == Some(&folder_id) {
+                d.folder_id = None;
+            }
+        }
+        (v.data.folders.clone(), v.data.devices.clone())
+    };
+    state.save_vault()?;
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn save_device(
+    device: SavedDevice,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<SavedDevice>, String> {
+    let devices = {
+        let mut v = state.vault.write().unwrap();
+        if v.locked {
+            return Err("Kasa kilitli.".into());
+        }
+        if let Some(existing) = v.data.devices.iter_mut().find(|d| d.id == device.id) {
+            *existing = device;
+        } else {
+            v.data.devices.push(device);
+        }
+        v.data.devices.clone()
+    };
+    state.save_vault()?;
+    Ok(devices)
+}
+
+#[tauri::command]
+pub async fn delete_device(
+    device_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<SavedDevice>, String> {
+    let devices = {
+        let mut v = state.vault.write().unwrap();
+        if v.locked {
+            return Err("Kasa kilitli.".into());
+        }
+        v.data.devices.retain(|d| d.id != device_id);
+        v.data.devices.clone()
+    };
+    state.save_vault()?;
+    Ok(devices)
+}
+
+#[tauri::command]
+pub async fn remove_trusted_peer(
+    key: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<HashMap<String, TrustedPeer>, String> {
+    let peers = {
+        let mut v = state.vault.write().unwrap();
+        if v.locked {
+            return Err("Kasa kilitli.".into());
+        }
+        v.data.trusted_peers.remove(&key);
+        v.data.trusted_peers.clone()
+    };
+    state.save_vault()?;
+    Ok(peers)
+}
+
+#[tauri::command]
+pub async fn list_lan_peers(state: State<'_, Arc<AppState>>) -> Result<Vec<LanPeer>, String> {
+    Ok(match state.lan.lock().await.as_ref() {
+        Some(lan) => lan.list_peers(),
+        None => Vec::new(),
+    })
+}
+
+#[tauri::command]
+pub async fn connect_remote(
+    target: String,
+    password: Option<String>,
+    trust_override: bool,
+    frame_channel: Channel<InvokeResponseBody>,
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<SessionStarted, ConnectErrorPayload> {
+    connect_to_peer(
+        Arc::clone(&state),
+        app,
+        target,
+        password,
+        trust_override,
+        frame_channel,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn disconnect_remote(
+    session_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    if let Some(sess) = state.client_sessions.lock().await.remove(&session_id) {
+        let _ = sess
+            .control_tx
+            .try_send(ControlMessage::Disconnect {
+                reason: "Kullanıcı bağlantıyı kesti.".into(),
+            });
+        sess.abort_handle.abort();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn send_input(
+    session_id: String,
+    event: InputEvent,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let guard = state.client_sessions.lock().await;
+    if let Some(sess) = guard.get(&session_id) {
+        let _ = sess.control_tx.try_send(ControlMessage::Input(ev_normalize(event)));
+    }
+    Ok(())
+}
+
+fn ev_normalize(event: InputEvent) -> InputEvent {
+    match event {
+        InputEvent::MouseMove { x, y } => InputEvent::MouseMove {
+            x: x.clamp(0.0, 1.0),
+            y: y.clamp(0.0, 1.0),
+        },
+        other => other,
+    }
+}
+
+#[tauri::command]
+pub async fn select_monitor(
+    session_id: String,
+    index: usize,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let guard = state.client_sessions.lock().await;
+    if let Some(sess) = guard.get(&session_id) {
+        let _ = sess
+            .control_tx
+            .try_send(ControlMessage::SelectMonitor { index });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_session_quality(
+    session_id: String,
+    preset: QualityPreset,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let guard = state.client_sessions.lock().await;
+    if let Some(sess) = guard.get(&session_id) {
+        let _ = sess
+            .control_tx
+            .try_send(ControlMessage::SetQuality { preset });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sync_clipboard(
+    session_id: String,
+    text: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let guard = state.client_sessions.lock().await;
+    if let Some(sess) = guard.get(&session_id) {
+        let _ = sess
+            .control_tx
+            .try_send(ControlMessage::ClipboardSync { text });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn respond_incoming(
+    request_id: String,
+    accept: bool,
+    allow_input: bool,
+    allow_clipboard: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    if let Some(tx) = state.pending_incoming.lock().await.remove(&request_id) {
+        let _ = tx.send(IncomingDecision {
+            accepted: accept,
+            allow_input,
+            allow_clipboard,
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn disconnect_host_session(
+    session_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    if let Some(tx) = state.host_sessions.lock().await.remove(&session_id) {
+        let _ = tx.send(true);
+    }
+    Ok(())
+}

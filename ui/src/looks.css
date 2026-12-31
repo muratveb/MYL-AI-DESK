@@ -1,0 +1,142 @@
+/* Visual look system inspired by ahmtozdmr/rustremote (MIT OR Apache-2.0) */
+
+[data-fresh] .setting-check {
+  position: relative;
+  flex-shrink: 0;
+  width: 34px;
+  height: 20px;
+  appearance: none;
+  border-radius: 10px;
+  background: var(--color-slate-600);
+  transition: background 120ms;
+  cursor: pointer;
+}
+[data-fresh] .setting-check::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  transition: left 120ms;
+}
+[data-fresh] .setting-check:checked {
+  background: var(--color-sky-600);
+}
+[data-fresh] .setting-check:checked::after {
+  left: 17px;
+}
+[data-fresh] .setting-check:focus-visible {
+  outline: 2px solid var(--color-sky-400);
+  outline-offset: 2px;
+}
+
+/* Tab indicator line in the colour of its folder/session */
+.tab-line {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  background: color-mix(in oklab, var(--tone, var(--color-sky-400)) 45%, var(--color-slate-900));
+}
+.look-tab[data-on] > .tab-line {
+  height: 3px;
+  background: var(--tone, var(--color-sky-400));
+}
+.look-tab[data-status="connecting"] > .tab-line {
+  background: var(--color-amber-400);
+}
+.look-tab[data-status="error"] > .tab-line {
+  background: var(--color-red-500);
+}
+.look-tab[data-status="closed"] > .tab-line {
+  background: repeating-linear-gradient(90deg, var(--color-slate-600) 0 5px, transparent 5px 9px);
+}
+
+/* Status lamps */
+.lamp {
+  background: var(--color-slate-700);
+}
+.lamp[data-level="online"] {
+  background: var(--color-emerald-500);
+}
+.lamp[data-level="service"] {
+  background: var(--color-amber-500);
+}
+.lamp[data-level="down"] {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--color-red-500);
+}
+
+/* Neon logo tubes */
+.start-sign {
+  overflow: visible;
+  fill: none;
+  stroke-width: 14;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.start-sign .tube-accent {
+  stroke: var(--color-sky-400);
+}
+.start-sign .tube-ice {
+  stroke: var(--color-slate-300);
+}
+
+/* Neon look mode */
+[data-glow] .tab-line {
+  inset: auto 8px 3px;
+  border-radius: 2px;
+}
+[data-glow] .look-tab[data-on] {
+  background: linear-gradient(
+    to top,
+    color-mix(in oklab, var(--tone, var(--color-sky-400)) 18%, transparent),
+    transparent 85%
+  );
+}
+[data-glow][data-mode="dark"] .look-tab[data-on][data-status="connected"] > .tab-line {
+  background: color-mix(in oklab, var(--tone, var(--color-sky-400)) 35%, white);
+  box-shadow:
+    0 0 3px 0.5px var(--tone, var(--color-sky-400)),
+    0 0 10px 1px color-mix(in oklab, var(--tone, var(--color-sky-400)) 75%, transparent),
+    0 -3px 22px 3px color-mix(in oklab, var(--tone, var(--color-sky-400)) 35%, transparent);
+}
+[data-glow][data-mode="dark"] .lamp[data-level="online"] {
+  background: #86efc5;
+  box-shadow: 0 0 6px #10b981;
+}
+[data-glow][data-mode="dark"] .lamp[data-level="service"] {
+  background: #fde08a;
+  box-shadow: 0 0 7px #f59e0b;
+}
+[data-glow][data-mode="dark"] .start-sign .tube-accent {
+  stroke: #d5fff6;
+  filter: drop-shadow(0 0 5px #2dd4bf) drop-shadow(0 0 14px #38bdf8) drop-shadow(0 0 32px rgba(56, 189, 248, 0.55));
+}
+[data-glow][data-mode="dark"] .start-sign .tube-ice {
+  stroke: #ffffff;
+  filter: drop-shadow(0 0 4px #a5c8ff) drop-shadow(0 0 14px #6ea0f5);
+}
+[data-glow][data-mode="dark"] .start-page {
+  background: radial-gradient(620px 420px at 26% 18%, rgba(56, 189, 248, 0.11), transparent 72%),
+    radial-gradient(500px 380px at 80% 75%, rgba(45, 212, 191, 0.06), transparent 70%);
+}
+
+/* Cabin look mode: separated rounded panels */
+[data-cabin] .app-frame {
+  padding: 8px;
+  gap: 8px;
+  background: var(--color-slate-950);
+}
+[data-cabin] .app-frame > aside,
+[data-cabin] .app-frame > main {
+  overflow: hidden;
+  border-radius: 10px;
+  border: 1px solid var(--color-slate-800);
+}
+[data-cabin] .app-status {
+  border-top: 0;
+  background: var(--color-slate-950);
+}

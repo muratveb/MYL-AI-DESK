@@ -1,0 +1,14 @@
+[package]
+name = "desk-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+desk-core.workspace = true
+jpeg-encoder.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
