@@ -379,6 +379,7 @@ export default function App() {
             if (canvas.width !== fullW || canvas.height !== fullH) {
               canvas.width = fullW;
               canvas.height = fullH;
+              canvas.dispatchEvent(new Event("myl-resize"));
             }
             const ctx = canvas.getContext("2d");
             if (ctx) {

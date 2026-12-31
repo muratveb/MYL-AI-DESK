@@ -511,7 +511,9 @@ pub async fn connect_to_peer(
     let join = tokio::spawn(async move {
         // Task 1: control writer with order-preserving MouseMove coalescing
         let send_task = tokio::spawn(async move {
-            let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
+            let _ = write_control_message(&mut ctrl_send, &ControlMessage::Ping { ts_ms: now_ms() }).await;
+            let mut ping_interval = tokio::time::interval(Duration::from_secs(1));
+            ping_interval.tick().await;
             loop {
                 tokio::select! {
                     Some(first) = ctrl_rx.recv() => {

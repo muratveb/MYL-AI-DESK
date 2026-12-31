@@ -285,7 +285,8 @@ async fn handle_incoming_connection(
     let probe_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let probe_sent_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let last_write_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let adapt_level = Arc::new(std::sync::atomic::AtomicU8::new(1));
+    let min_rtt_ms = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let adapt_level = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let good_streak = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let ack_notify = Arc::new(tokio::sync::Notify::new());
     let input_wake = Arc::new(tokio::sync::Notify::new());
@@ -319,12 +320,14 @@ async fn handle_incoming_connection(
         let mut refined_sent = false;
         let mut last_sent = Instant::now() - Duration::from_secs(10);
         let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
+        // Keep native resolution across Levels 0-2 so exact dirty-rect deltas stay active!
+        // Only downscale on severe/extreme congestion (and never below 1280px).
         const AUTO_LEVELS: [(Option<usize>, u8); 5] = [
-            (None, 62),
-            (Some(1600), 54),
-            (Some(1280), 46),
-            (Some(1024), 38),
-            (Some(800), 32),
+            (None, 72),       // Level 0: Native res + dirty-rect, crisp
+            (None, 58),       // Level 1: Native res + dirty-rect, fast
+            (None, 46),       // Level 2: Native res + dirty-rect, compact
+            (Some(1600), 46), // Level 3: Severe congestion
+            (Some(1280), 40), // Level 4: Extreme congestion (never 800px)
         ];
 
         loop {
@@ -332,7 +335,7 @@ async fn handle_incoming_connection(
                 break;
             }
             let level = cap_adapt.load(Ordering::Relaxed).min(4);
-            let max_in_flight = if level <= 1 { 2u64 } else { 1u64 };
+            let max_in_flight = if level <= 2 { 3u64 } else { 2u64 };
 
             // Wait until fewer than max_in_flight frames are in flight.
             // 650 ms safety timeout prevents deadlocks with older clients or dropped FrameAcks.
@@ -361,8 +364,8 @@ async fn handle_incoming_connection(
                 && level <= 2
                 && !refined_sent
                 && last_hash.is_some()
-                && last_change_at.elapsed() >= Duration::from_millis(450)
-                && idle_since_input >= 600;
+                && last_change_at.elapsed() >= Duration::from_millis(500)
+                && idle_since_input >= 700;
 
             let (opts, hash_arg) = match quality {
                 QualityPreset::High => (
@@ -385,15 +388,10 @@ async fn handle_incoming_connection(
                 ),
                 QualityPreset::Auto | QualityPreset::Balanced => {
                     if need_refine {
-                        let (rq, rmw) = match level {
-                            0 => (82, None),
-                            1 => (76, Some(1600)),
-                            _ => (70, Some(1280)),
-                        };
                         (
                             desk_capture::CaptureOptions {
-                                jpeg_quality: rq,
-                                max_width: rmw,
+                                jpeg_quality: 84,
+                                max_width: None,
                                 sharp_chroma_444: false,
                                 allow_dirty_rect: false,
                             },
@@ -633,18 +631,22 @@ async fn handle_incoming_connection(
                         && p_ms > 0
                     {
                         let ack_delay_ms = now_ms().saturating_sub(p_ms);
+                        let baseline = min_rtt_ms.fetch_min(ack_delay_ms.max(10), Ordering::Relaxed);
+                        let min_rtt = baseline.min(ack_delay_ms.max(10));
+                        let excess_ms = ack_delay_ms.saturating_sub(min_rtt);
                         let w_ms = last_write_ms.load(Ordering::Relaxed);
-                        if ack_delay_ms > 500 || w_ms > 350 {
+                        // React only to real queueing bloat above the relay/P2P baseline RTT.
+                        if excess_ms > 650 || w_ms > 450 {
                             let cur = adapt_level.load(Ordering::Relaxed);
                             adapt_level.store(cur.saturating_add(2).min(4), Ordering::Relaxed);
                             good_streak.store(0, Ordering::Relaxed);
-                        } else if ack_delay_ms > 280 || w_ms > 180 {
+                        } else if excess_ms > 300 || w_ms > 200 {
                             let cur = adapt_level.load(Ordering::Relaxed);
                             adapt_level.store(cur.saturating_add(1).min(4), Ordering::Relaxed);
                             good_streak.store(0, Ordering::Relaxed);
-                        } else if ack_delay_ms < 90 && w_ms < 45 {
+                        } else if excess_ms < 120 && w_ms < 60 {
                             let streak = good_streak.fetch_add(1, Ordering::Relaxed) + 1;
-                            if streak >= 6 {
+                            if streak >= 5 {
                                 good_streak.store(0, Ordering::Relaxed);
                                 let cur = adapt_level.load(Ordering::Relaxed);
                                 adapt_level.store(cur.saturating_sub(1), Ordering::Relaxed);

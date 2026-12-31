@@ -9,6 +9,9 @@ use windows::Win32::Graphics::Gdi::{
     GetDIBits, GetMonitorInfoW, HBITMAP, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, ReleaseDC,
     SRCCOPY, SelectObject,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo, ICONINFO,
+};
 use windows::core::BOOL;
 
 use crate::{CaptureError, CaptureOptions, CapturedFrame, DirtyRect, MonitorDescriptor, ScreenCapturer};
@@ -336,6 +339,43 @@ fn bgra_to_rgb_scaled(
     }
 }
 
+unsafe fn draw_cursor_on_dc(
+    mem_dc: HDC,
+    monitor_left: i32,
+    monitor_top: i32,
+    w: i32,
+    h: i32,
+) {
+    let mut ci = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetCursorInfo(&mut ci) }.is_err()
+        || ci.flags != CURSOR_SHOWING
+        || ci.hCursor.is_invalid()
+    {
+        return;
+    }
+    let mut icon_info = ICONINFO::default();
+    let got_info = unsafe { GetIconInfo(ci.hCursor.into(), &mut icon_info) }.is_ok();
+    let (hx, hy) = if got_info {
+        if !icon_info.hbmMask.is_invalid() {
+            let _ = unsafe { DeleteObject(icon_info.hbmMask.into()) };
+        }
+        if !icon_info.hbmColor.is_invalid() {
+            let _ = unsafe { DeleteObject(icon_info.hbmColor.into()) };
+        }
+        (icon_info.xHotspot as i32, icon_info.yHotspot as i32)
+    } else {
+        (0, 0)
+    };
+    let cx = ci.ptScreenPos.x - monitor_left - hx;
+    let cy = ci.ptScreenPos.y - monitor_top - hy;
+    if cx > -64 && cy > -64 && cx < w + 64 && cy < h + 64 {
+        let _ = unsafe { DrawIconEx(mem_dc, cx, cy, ci.hCursor.into(), 0, 0, 0, None, DI_NORMAL) };
+    }
+}
+
 impl ScreenCapturer for WindowsCapturer {
     fn monitors(&self) -> Result<Vec<MonitorDescriptor>, CaptureError> {
         enumerate_monitors()
@@ -419,6 +459,9 @@ impl ScreenCapturer for WindowsCapturer {
                 self.release_gdi_cache();
                 return Err(CaptureError::Failed("BitBlt başarısız".into()));
             }
+
+            // BitBlt(SRCCOPY) omits the hardware cursor; draw it so mouse movement gives instant feedback.
+            draw_cursor_on_dc(mem_dc, left, top, w as i32, h as i32);
 
             self.bgra_buf.resize(w * h * 4, 0);
             let mut bi = BITMAPINFO {

@@ -25,13 +25,36 @@ export const RemoteView: React.FC<Props> = ({
 }) => {
   const t = dict(lang);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lastMoveRef = useRef<number>(0);
 
   useEffect(() => {
-    registerCanvas(tab.tabId, canvasRef.current);
-    return () => registerCanvas(tab.tabId, null);
-  }, [tab.tabId, registerCanvas]);
+    const canvas = canvasRef.current;
+    const stage = stageRef.current;
+    registerCanvas(tab.tabId, canvas);
+
+    const fitCanvas = () => {
+      if (!stage || !canvas || canvas.width <= 0 || canvas.height <= 0) return;
+      const sw = stage.clientWidth;
+      const sh = stage.clientHeight;
+      if (sw <= 0 || sh <= 0) return;
+      const scale = Math.min(sw / canvas.width, sh / canvas.height);
+      canvas.style.width = `${Math.max(1, Math.floor(canvas.width * scale))}px`;
+      canvas.style.height = `${Math.max(1, Math.floor(canvas.height * scale))}px`;
+    };
+
+    fitCanvas();
+    const ro = stage ? new ResizeObserver(fitCanvas) : null;
+    if (ro && stage) ro.observe(stage);
+    canvas?.addEventListener("myl-resize", fitCanvas);
+
+    return () => {
+      ro?.disconnect();
+      canvas?.removeEventListener("myl-resize", fitCanvas);
+      registerCanvas(tab.tabId, null);
+    };
+  }, [tab.tabId, tab.status, registerCanvas]);
 
   const toNormalized = (e: React.PointerEvent<HTMLCanvasElement> | React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -58,7 +81,7 @@ export const RemoteView: React.FC<Props> = ({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const now = performance.now();
-    if (now - lastMoveRef.current < 16) return;
+    if (now - lastMoveRef.current < 20) return;
     lastMoveRef.current = now;
     const pos = toNormalized(e);
     if (pos) sendInput({ kind: "mouse_move", x: pos.x, y: pos.y });
@@ -158,6 +181,23 @@ export const RemoteView: React.FC<Props> = ({
               {tab.fingerprint}
             </span>
           )}
+          {tab.status === "connected" && (
+            <span className="flex items-center gap-1.5 text-[10px] font-mono shrink-0">
+              <span
+                className={`px-1.5 py-0.5 rounded font-semibold uppercase ${
+                  tab.transport === "lan"
+                    ? "bg-emerald-900/60 text-emerald-300"
+                    : tab.transport === "p2p"
+                      ? "bg-sky-900/60 text-sky-300"
+                      : "bg-amber-900/60 text-amber-300"
+                }`}
+              >
+                {tab.transport.toUpperCase()}
+              </span>
+              <span className="text-emerald-400">{tab.rttMs} ms</span>
+              <span className="text-slate-300">{tab.fps.toFixed(0)} FPS</span>
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
@@ -234,7 +274,10 @@ export const RemoteView: React.FC<Props> = ({
       </div>
 
       {/* Canvas stage */}
-      <div className="flex-1 flex items-center justify-center overflow-hidden bg-slate-950 relative">
+      <div
+        ref={stageRef}
+        className="flex-1 flex items-center justify-center overflow-hidden bg-slate-950 relative"
+      >
         <canvas
           ref={canvasRef}
           tabIndex={0}
@@ -247,7 +290,7 @@ export const RemoteView: React.FC<Props> = ({
           onKeyUp={handleKeyUp}
           onBlur={handleBlur}
           onContextMenu={(e) => e.preventDefault()}
-          className={`max-w-full max-h-full object-contain outline-none cursor-default touch-none ${
+          className={`outline-none cursor-default touch-none select-none shrink-0 ${
             tab.status === "connected" ? "block" : "hidden"
           }`}
         />
