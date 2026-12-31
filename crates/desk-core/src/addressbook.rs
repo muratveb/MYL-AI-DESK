@@ -59,6 +59,19 @@ pub struct SavedDevice {
     pub preferred_quality: QualityPreset,
     #[serde(default)]
     pub last_connected_ms: Option<u64>,
+    #[serde(default)]
+    pub favorite: bool,
+}
+
+/// Previously discovered MYL AI DESK peer on the local network (persisted in vault).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredPeer {
+    pub device_id: String,
+    pub alias: Option<String>,
+    pub endpoint_id: String,
+    pub hostname: String,
+    pub first_seen_ms: u64,
+    pub last_seen_ms: u64,
 }
 
 /// TOFU (Trust On First Use) pinned peer identity to prevent directory hijacking / MITM.
@@ -136,10 +149,17 @@ impl Default for AppSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultData {
     pub version: u32,
+    #[serde(default)]
     pub folders: Vec<Folder>,
+    #[serde(default)]
     pub devices: Vec<SavedDevice>,
+    #[serde(default)]
+    pub discovered_peers: Vec<DiscoveredPeer>,
+    #[serde(default)]
     pub trusted_peers: HashMap<String, TrustedPeer>,
+    #[serde(default)]
     pub recent: Vec<RecentSession>,
+    #[serde(default)]
     pub settings: AppSettings,
 }
 
@@ -147,12 +167,9 @@ impl Default for VaultData {
     fn default() -> Self {
         Self {
             version: 1,
-            folders: vec![
-                Folder::new("İş Yeri", "#38bdf8"),
-                Folder::new("Ev", "#34d399"),
-                Folder::new("Müşteriler", "#a78bfa"),
-            ],
+            folders: Vec::new(),
             devices: Vec::new(),
+            discovered_peers: Vec::new(),
             trusted_peers: HashMap::new(),
             recent: Vec::new(),
             settings: AppSettings::default(),

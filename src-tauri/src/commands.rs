@@ -6,13 +6,13 @@ use desk_core::{
     SavedDevice, TrustedPeer,
 };
 use desk_crypto::{VaultMode, decrypt_vault, hash_unattended_password};
-use desk_net::LanPeer;
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, State};
+use uuid::Uuid;
 
 use crate::client::{ConnectErrorPayload, SessionStarted, connect_to_peer};
-use crate::state::{AppState, IncomingDecision, NetworkStatus};
+use crate::state::{AppState, IncomingDecision, NetworkPeerView, NetworkStatus};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct IdentityView {
@@ -35,7 +35,7 @@ pub struct BootstrapState {
     pub trusted_peers: HashMap<String, TrustedPeer>,
     pub recent: Vec<RecentSession>,
     pub settings: AppSettings,
-    pub lan_peers: Vec<LanPeer>,
+    pub network_peers: Vec<NetworkPeerView>,
 }
 
 fn make_identity_view(state: &AppState) -> IdentityView {
@@ -50,14 +50,23 @@ fn make_identity_view(state: &AppState) -> IdentityView {
     }
 }
 
+fn normalize_target_cmp(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
 #[tauri::command]
 pub async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<BootstrapState, String> {
     let identity = make_identity_view(&state);
     let network = state.network_status.read().unwrap().clone();
-    let lan_peers = match state.lan.lock().await.as_ref() {
+    let live = match state.lan.lock().await.as_ref() {
         Some(lan) => lan.list_peers(),
         None => Vec::new(),
     };
+    let network_peers = state.merge_and_list_network_peers(&live);
+
     let v = state.vault.read().unwrap();
     Ok(BootstrapState {
         identity,
@@ -73,7 +82,7 @@ pub async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Boot
         },
         recent: if v.locked { vec![] } else { v.data.recent.clone() },
         settings: v.data.settings.clone(),
-        lan_peers,
+        network_peers,
     })
 }
 
@@ -176,7 +185,6 @@ pub async fn update_settings(
         if v.locked {
             return Err("Kasa kilitli.".into());
         }
-        // Preserve unattended password hash (updated via dedicated command).
         settings.unattended_password_hash = v.data.settings.unattended_password_hash.clone();
         v.data.settings = settings.clone();
     }
@@ -297,6 +305,51 @@ pub async fn delete_device(
 }
 
 #[tauri::command]
+pub async fn toggle_favorite(
+    target: String,
+    name: String,
+    device_id: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<SavedDevice>, String> {
+    let norm_target = normalize_target_cmp(&target);
+    let norm_id = device_id.as_deref().map(normalize_target_cmp);
+
+    let devices = {
+        let mut v = state.vault.write().unwrap();
+        if v.locked {
+            return Err("Kasa kilitli.".into());
+        }
+        let found = v.data.devices.iter_mut().find(|d| {
+            let dt = normalize_target_cmp(&d.target);
+            dt == norm_target || norm_id.as_deref().is_some_and(|id| dt == id)
+        });
+        if let Some(dev) = found {
+            dev.favorite = !dev.favorite;
+        } else {
+            v.data.devices.push(SavedDevice {
+                id: Uuid::new_v4().to_string(),
+                folder_id: None,
+                name: if name.trim().is_empty() {
+                    target.clone()
+                } else {
+                    name
+                },
+                target,
+                tags: Vec::new(),
+                notes: String::new(),
+                saved_password: None,
+                preferred_quality: QualityPreset::Auto,
+                last_connected_ms: None,
+                favorite: true,
+            });
+        }
+        v.data.devices.clone()
+    };
+    state.save_vault()?;
+    Ok(devices)
+}
+
+#[tauri::command]
 pub async fn remove_trusted_peer(
     key: String,
     state: State<'_, Arc<AppState>>,
@@ -314,11 +367,14 @@ pub async fn remove_trusted_peer(
 }
 
 #[tauri::command]
-pub async fn list_lan_peers(state: State<'_, Arc<AppState>>) -> Result<Vec<LanPeer>, String> {
-    Ok(match state.lan.lock().await.as_ref() {
+pub async fn list_network_peers(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<NetworkPeerView>, String> {
+    let live = match state.lan.lock().await.as_ref() {
         Some(lan) => lan.list_peers(),
         None => Vec::new(),
-    })
+    };
+    Ok(state.merge_and_list_network_peers(&live))
 }
 
 #[tauri::command]

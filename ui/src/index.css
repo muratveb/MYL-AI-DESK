@@ -1,12 +1,30 @@
 @import "tailwindcss";
 @import "./looks.css";
 
+:root {
+  --surface-canvas: #070b13;
+  --surface-chrome: #090e18;
+  --surface-card: #0c1220;
+  --surface-card-hover: #10182b;
+  --surface-input: #060a11;
+  --hairline: rgba(255, 255, 255, 0.065);
+  --hairline-strong: rgba(255, 255, 255, 0.12);
+}
+
 html {
   color-scheme: dark;
+  background: var(--surface-canvas);
 }
 
 html[data-mode="light"] {
   color-scheme: light;
+  --surface-canvas: #f5f7fb;
+  --surface-chrome: #edf1f7;
+  --surface-card: #ffffff;
+  --surface-card-hover: #f8fafc;
+  --surface-input: #f1f5f9;
+  --hairline: rgba(15, 23, 42, 0.08);
+  --hairline-strong: rgba(15, 23, 42, 0.14);
   --color-slate-50: oklch(12.9% 0.042 264.695);
   --color-slate-100: oklch(20.8% 0.042 265.755);
   --color-slate-200: oklch(27.9% 0.041 260.031);
@@ -40,8 +58,10 @@ body,
   height: 100%;
   margin: 0;
   overflow: hidden;
-  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  background: var(--surface-canvas);
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
   user-select: none;
+  -webkit-font-smoothing: antialiased;
 }
 
 @layer base {
@@ -62,7 +82,6 @@ body,
   display: none;
 }
 
-/* Subtle custom scrollbars matching dark slate */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -71,9 +90,9 @@ body,
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: color-mix(in oklab, var(--color-slate-700) 70%, transparent);
+  background: rgba(148, 163, 184, 0.2);
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--color-slate-600);
+  background: rgba(148, 163, 184, 0.35);
 }

@@ -37,6 +37,7 @@ export interface SavedDevice {
   saved_password: string | null;
   preferred_quality: QualityPreset;
   last_connected_ms: number | null;
+  favorite: boolean;
 }
 
 export interface TrustedPeer {
@@ -70,11 +71,13 @@ export interface AppSettings {
   lan_discovery_enabled: boolean;
 }
 
-export interface LanPeer {
+export interface NetworkPeerView {
   device_id: string;
   alias: string | null;
   endpoint_id: string;
   hostname: string;
+  online: boolean;
+  first_seen_ms: number;
   last_seen_ms: number;
 }
 
@@ -88,7 +91,7 @@ export interface BootstrapState {
   trusted_peers: Record<string, TrustedPeer>;
   recent: RecentSession[];
   settings: AppSettings;
-  lan_peers: LanPeer[];
+  network_peers: NetworkPeerView[];
 }
 
 export interface MonitorInfo {

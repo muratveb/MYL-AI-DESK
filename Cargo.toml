@@ -60,12 +60,11 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_SystemInformation",
+    "Win32_System_Threading",
 ] }
 
-# Desktop shell
-tauri-plugin-dialog = "2"
-
 [profile.release]
+opt-level = "s"
 codegen-units = 1
 lto = "thin"
 strip = true

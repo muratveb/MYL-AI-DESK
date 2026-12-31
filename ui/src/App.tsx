@@ -8,6 +8,7 @@ import type {
   ConnectErrorPayload,
   HostSessionEvent,
   IncomingRequestPayload,
+  NetworkPeerView,
   NetworkStatus,
   QualityPreset,
   RemoteTab,
@@ -15,9 +16,8 @@ import type {
   SessionClosedEvent,
   SessionStatsEvent,
 } from "./types";
-import { Sidebar } from "./components/Sidebar";
-import { TabBar } from "./components/TabBar";
-import { StartPage } from "./components/StartPage";
+import { TitleTabBar } from "./components/TitleTabBar";
+import { HubView } from "./components/HubView";
 import { RemoteView } from "./components/RemoteView";
 import { StatusBar } from "./components/StatusBar";
 import {
@@ -30,14 +30,10 @@ import {
 } from "./components/Modals";
 import { dict } from "./i18n";
 
-const FOLDER_COLORS = ["#38bdf8", "#34d399", "#a78bfa", "#fbbf24", "#fb7185", "#2dd4bf"];
-
 export default function App() {
   const [boot, setBoot] = useState<BootstrapState | null>(null);
-  const [sidebarVisible, setSidebarVisible] = useState(true);
   const [tabs, setTabs] = useState<RemoteTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string>("home");
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
 
   const [incoming, setIncoming] = useState<IncomingRequestPayload | null>(null);
   const [hostSession, setHostSession] = useState<HostSessionEvent | null>(null);
@@ -71,25 +67,16 @@ export default function App() {
     return st;
   }, []);
 
-  // Initial load + LAN peer polling
+  // Initial load — NO periodic polling! Backend pushes `lan-peers-updated` only on real changes.
   useEffect(() => {
     void refreshBootstrap().then((st) => {
       if (!st.vault_locked && !st.identity.alias && !st.settings.alias_prompt_done) {
         setShowAliasModal(true);
       }
     });
-    const poll = setInterval(async () => {
-      try {
-        const lanPeers = await api.listLanPeers();
-        setBoot((prev) => (prev ? { ...prev, lan_peers: lanPeers } : prev));
-      } catch {
-        // ignore
-      }
-    }, 3000);
-    return () => clearInterval(poll);
   }, [refreshBootstrap]);
 
-  // Apply theme & look attributes on <html> matching rustremote
+  // Apply theme & look attributes on <html>
   useEffect(() => {
     if (!boot) return;
     const html = document.documentElement;
@@ -97,13 +84,8 @@ export default function App() {
     html.setAttribute("data-fresh", "1");
     if (boot.settings.look === "neon") {
       html.setAttribute("data-glow", "1");
-      html.removeAttribute("data-cabin");
-    } else if (boot.settings.look === "cabin") {
-      html.setAttribute("data-cabin", "1");
-      html.removeAttribute("data-glow");
     } else {
       html.removeAttribute("data-glow");
-      html.removeAttribute("data-cabin");
     }
   }, [boot?.settings.theme, boot?.settings.look]);
 
@@ -120,12 +102,16 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // Subscribe to Tauri backend events
+  // Event-driven listeners pushed from Rust backend
   useEffect(() => {
     const unsubs: Array<() => void> = [];
 
     void listen<NetworkStatus>("network-status", (ev) => {
       setBoot((prev) => (prev ? { ...prev, network: ev.payload } : prev));
+    }).then((u) => unsubs.push(u));
+
+    void listen<NetworkPeerView[]>("lan-peers-updated", (ev) => {
+      setBoot((prev) => (prev ? { ...prev, network_peers: ev.payload } : prev));
     }).then((u) => unsubs.push(u));
 
     void listen<IncomingRequestPayload>("incoming-request", (ev) => {
@@ -216,7 +202,7 @@ export default function App() {
       );
       setActiveTabId(tabId);
 
-      // Binary frame channel -> straight to HTML5 <canvas> via createImageBitmap
+      // Binary frame channel -> HTML5 <canvas> via createImageBitmap (zero React re-renders!)
       const channel = new Channel<ArrayBuffer>();
       channel.onmessage = (buf) => {
         if (decodingRef.current.get(tabId)) return;
@@ -290,19 +276,25 @@ export default function App() {
     [boot?.settings.default_quality, refreshBootstrap],
   );
 
-  const handleCloseTab = useCallback(async (tabId: string) => {
-    const tab = tabs.find((t) => t.tabId === tabId);
-    if (tab?.sessionId) {
-      sessionToTabRef.current.delete(tab.sessionId);
-      void api.disconnectRemote(tab.sessionId);
-    }
-    setTabs((prev) => prev.filter((t) => t.tabId !== tabId));
-    setActiveTabId((cur) => (cur === tabId ? "home" : cur));
-  }, [tabs]);
+  const handleCloseTab = useCallback(
+    async (tabId: string) => {
+      const tab = tabs.find((t) => t.tabId === tabId);
+      if (tab?.sessionId) {
+        sessionToTabRef.current.delete(tab.sessionId);
+        void api.disconnectRemote(tab.sessionId);
+      }
+      setTabs((prev) => prev.filter((t) => t.tabId !== tabId));
+      setActiveTabId((cur) => (cur === tabId ? "home" : cur));
+    },
+    [tabs],
+  );
 
   if (!boot) {
     return (
-      <div className="h-full bg-slate-950 text-slate-400 flex items-center justify-center text-sm">
+      <div
+        className="h-full text-slate-400 flex items-center justify-center text-sm"
+        style={{ background: "var(--surface-canvas)" }}
+      >
         MYL AI DESK başlatılıyor...
       </div>
     );
@@ -312,10 +304,27 @@ export default function App() {
   const activeTab = tabs.find((tab) => tab.tabId === activeTabId) ?? null;
 
   return (
-    <div className="h-full flex flex-col bg-slate-950 text-slate-100">
+    <div
+      className="h-full flex flex-col text-slate-100 overflow-hidden"
+      style={{
+        background: "var(--surface-canvas)",
+        border: "1px solid var(--hairline)",
+      }}
+    >
+      {/* Unified Frameless Top Bar + Session Tabs */}
+      <TitleTabBar
+        lang={boot.settings.language}
+        tabs={tabs}
+        activeTabId={activeTabId}
+        onSelectTab={setActiveTabId}
+        onCloseTab={(id) => void handleCloseTab(id)}
+        onAddDevice={() => setEditingDevice(null)}
+        onOpenSettings={() => setShowSettings(true)}
+      />
+
       {/* Active host session warning banner */}
       {hostSession && (
-        <div className="h-9 px-4 bg-amber-950 border-b border-amber-700/70 flex items-center justify-between text-xs text-amber-200 shrink-0">
+        <div className="h-9 px-4 bg-amber-950/90 border-b border-amber-700/60 flex items-center justify-between text-xs text-amber-200 shrink-0">
           <span>
             <strong>{t.hostBanner}:</strong> {hostSession.caller_label} ({hostSession.caller_id})
           </span>
@@ -331,120 +340,75 @@ export default function App() {
         </div>
       )}
 
-      {/* Main split frame matching rustremote */}
-      <div className="app-frame flex-1 flex min-h-0">
-        {sidebarVisible && (
-          <Sidebar
-            lang={boot.settings.language}
-            folders={boot.folders}
+      {/* Seamless Monolithic Content Area */}
+      <main className="flex-1 flex flex-col min-h-0 overflow-hidden">
+        {activeTabId === "home" && (
+          <HubView
+            identity={boot.identity}
+            network={boot.network}
+            settings={boot.settings}
             devices={boot.devices}
-            lanPeers={boot.lan_peers}
-            selectedDeviceId={selectedDeviceId}
-            onSelectDevice={(d) => setSelectedDeviceId(d.id)}
+            recent={boot.recent}
+            networkPeers={boot.network_peers}
+            quickInputRef={quickInputRef}
             onConnect={(target, label, tone, pw) => void handleConnect(target, label, tone, pw)}
+            onEditAlias={() => setShowAliasModal(true)}
+            onOpenSettings={() => setShowSettings(true)}
             onAddDevice={() => setEditingDevice(null)}
             onEditDevice={(d) => setEditingDevice(d)}
             onDeleteDevice={async (id) => {
               const devices = await api.deleteDevice(id);
               setBoot((prev) => (prev ? { ...prev, devices } : prev));
-              if (selectedDeviceId === id) setSelectedDeviceId(null);
             }}
-            onAddFolder={async () => {
-              const name = window.prompt("Yeni klasör adı:");
-              if (!name?.trim()) return;
-              const color = FOLDER_COLORS[boot.folders.length % FOLDER_COLORS.length];
-              const folders = await api.saveFolder({
-                id: crypto.randomUUID(),
-                name: name.trim(),
-                color,
-                expanded: true,
-              });
-              setBoot((prev) => (prev ? { ...prev, folders } : prev));
+            onToggleFavorite={async (target, name, deviceId) => {
+              const devices = await api.toggleFavorite(target, name, deviceId);
+              setBoot((prev) => (prev ? { ...prev, devices } : prev));
             }}
-            onToggleFolder={async (id) => {
-              const target = boot.folders.find((f) => f.id === id);
-              if (!target) return;
-              const folders = await api.saveFolder({ ...target, expanded: !target.expanded });
-              setBoot((prev) => (prev ? { ...prev, folders } : prev));
+            onRefreshNetwork={async () => {
+              const network_peers = await api.listNetworkPeers();
+              setBoot((prev) => (prev ? { ...prev, network_peers } : prev));
             }}
-            onOpenSettings={() => setShowSettings(true)}
-            onFocusQuickConnect={() => {
-              setActiveTabId("home");
-              setTimeout(() => quickInputRef.current?.focus(), 20);
-            }}
-            onRefreshLan={async () => {
-              const lanPeers = await api.listLanPeers();
-              setBoot((prev) => (prev ? { ...prev, lan_peers: lanPeers } : prev));
-            }}
-            onCollapse={() => setSidebarVisible(false)}
           />
         )}
 
-        <main className="flex-1 flex flex-col min-w-0 min-h-0 bg-slate-950">
-          <TabBar
-            tabs={tabs}
-            activeTabId={activeTabId}
-            sidebarVisible={sidebarVisible}
-            onShowSidebar={() => setSidebarVisible(true)}
-            onSelectTab={setActiveTabId}
-            onCloseTab={(id) => void handleCloseTab(id)}
-          />
-
-          {activeTabId === "home" ? (
-            <StartPage
-              identity={boot.identity}
-              network={boot.network}
-              settings={boot.settings}
-              folders={boot.folders}
-              devices={boot.devices}
-              lanPeers={boot.lan_peers}
-              recent={boot.recent}
-              quickInputRef={quickInputRef}
-              onConnect={(target, label, tone, pw) => void handleConnect(target, label, tone, pw)}
-              onEditAlias={() => setShowAliasModal(true)}
-              onOpenSettings={() => setShowSettings(true)}
+        {tabs.map((tab) => (
+          <div
+            key={tab.tabId}
+            className={tab.tabId === activeTabId ? "flex-1 flex flex-col min-h-0" : "hidden"}
+          >
+            <RemoteView
+              tab={tab}
+              lang={boot.settings.language}
+              registerCanvas={registerCanvas}
+              onChangeMonitor={(tabId, idx) => {
+                const found = tabs.find((x) => x.tabId === tabId);
+                if (found?.sessionId) void api.selectMonitor(found.sessionId, idx);
+                setTabs((prev) =>
+                  prev.map((x) => (x.tabId === tabId ? { ...x, activeMonitor: idx } : x)),
+                );
+              }}
+              onChangeQuality={(tabId, preset: QualityPreset) => {
+                const found = tabs.find((x) => x.tabId === tabId);
+                if (found?.sessionId) void api.setSessionQuality(found.sessionId, preset);
+                setTabs((prev) =>
+                  prev.map((x) => (x.tabId === tabId ? { ...x, quality: preset } : x)),
+                );
+              }}
+              onReconnect={(tabObj) =>
+                void handleConnect(
+                  tabObj.target,
+                  tabObj.title,
+                  tabObj.tone,
+                  null,
+                  false,
+                  tabObj.tabId,
+                )
+              }
+              onDisconnect={(tabId) => void handleCloseTab(tabId)}
             />
-          ) : null}
-
-          {tabs.map((tab) => (
-            <div
-              key={tab.tabId}
-              className={tab.tabId === activeTabId ? "flex-1 flex flex-col min-h-0" : "hidden"}
-            >
-              <RemoteView
-                tab={tab}
-                lang={boot.settings.language}
-                registerCanvas={registerCanvas}
-                onChangeMonitor={(tabId, idx) => {
-                  const found = tabs.find((x) => x.tabId === tabId);
-                  if (found?.sessionId) void api.selectMonitor(found.sessionId, idx);
-                  setTabs((prev) =>
-                    prev.map((x) => (x.tabId === tabId ? { ...x, activeMonitor: idx } : x)),
-                  );
-                }}
-                onChangeQuality={(tabId, preset: QualityPreset) => {
-                  const found = tabs.find((x) => x.tabId === tabId);
-                  if (found?.sessionId) void api.setSessionQuality(found.sessionId, preset);
-                  setTabs((prev) =>
-                    prev.map((x) => (x.tabId === tabId ? { ...x, quality: preset } : x)),
-                  );
-                }}
-                onReconnect={(tabObj) =>
-                  void handleConnect(
-                    tabObj.target,
-                    tabObj.title,
-                    tabObj.tone,
-                    null,
-                    false,
-                    tabObj.tabId,
-                  )
-                }
-                onDisconnect={(tabId) => void handleCloseTab(tabId)}
-              />
-            </div>
-          ))}
-        </main>
-      </div>
+          </div>
+        ))}
+      </main>
 
       <StatusBar
         lang={boot.settings.language}
@@ -521,7 +485,6 @@ export default function App() {
 
       {editingDevice !== undefined && (
         <DeviceModal
-          folders={boot.folders}
           initial={editingDevice}
           onSave={async (dev) => {
             const devices = await api.saveDevice(dev);

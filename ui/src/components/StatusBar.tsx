@@ -43,18 +43,24 @@ export const StatusBar: React.FC<Props> = ({
   }, [activeTab?.tabId, activeTab?.status, activeTab?.startedAt]);
 
   return (
-    <footer className="app-status h-7 px-3 bg-slate-900 border-t border-slate-800 flex items-center justify-between text-[11px] text-slate-400 shrink-0 font-mono">
+    <footer
+      className="h-6 px-3.5 flex items-center justify-between text-[10px] text-slate-400 shrink-0 font-mono"
+      style={{
+        background: "var(--surface-chrome)",
+        borderTop: "1px solid var(--hairline)",
+      }}
+    >
       <div className="flex items-center gap-3 min-w-0">
         {activeTab ? (
           <>
             <span className="text-slate-200 truncate">{activeTab.target}</span>
             <span
-              className={`px-1.5 py-0.2 rounded text-[10px] font-semibold uppercase ${
+              className={`px-1.5 rounded text-[9px] font-semibold uppercase ${
                 activeTab.transport === "lan"
-                  ? "bg-emerald-900/70 text-emerald-300"
+                  ? "bg-emerald-900/60 text-emerald-300"
                   : activeTab.transport === "p2p"
-                    ? "bg-sky-900/70 text-sky-300"
-                    : "bg-amber-900/70 text-amber-300"
+                    ? "bg-sky-900/60 text-sky-300"
+                    : "bg-amber-900/60 text-amber-300"
               }`}
             >
               {activeTab.transport}
@@ -63,14 +69,14 @@ export const StatusBar: React.FC<Props> = ({
               <>
                 <span className="text-emerald-400">{activeTab.rttMs} ms</span>
                 <span className="text-slate-300">{activeTab.fps.toFixed(0)} FPS</span>
-                <span className="text-slate-400">{elapsed}</span>
+                <span className="text-slate-500">{elapsed}</span>
               </>
             )}
           </>
         ) : (
           <span className="flex items-center gap-1.5">
             <span
-              className="w-2 h-2 rounded-full lamp"
+              className="w-1.5 h-1.5 rounded-full lamp"
               data-level={network.online ? "online" : network.lan_ready ? "service" : "down"}
             />
             <span>{network.status_text}</span>
@@ -79,27 +85,29 @@ export const StatusBar: React.FC<Props> = ({
       </div>
 
       <div className="flex items-center gap-3 shrink-0">
-        <span className="hidden sm:flex items-center gap-1 text-emerald-400">
-          <IconShield className="w-3.5 h-3.5" />
+        <span className="hidden sm:flex items-center gap-1 text-emerald-400/90">
+          <IconShield className="w-3 h-3" />
           E2EE TLS 1.3
         </span>
-        <span className="text-slate-400">
-          {t.tabs}: {tabCount}
-        </span>
+        {tabCount > 0 && (
+          <span className="text-slate-500">
+            {t.tabs}: {tabCount}
+          </span>
+        )}
         <button
           onClick={onToggleVaultLock}
           disabled={!hasMasterPassword && !vaultLocked}
-          className="flex items-center gap-1 text-slate-300 hover:text-sky-300 disabled:opacity-70 cursor-pointer"
+          className="flex items-center gap-1 text-slate-400 hover:text-sky-300 disabled:opacity-75 cursor-pointer"
           title={hasMasterPassword ? "Kasayı kilitle/aç" : "Ayarlar'dan Ana Şifre belirleyebilirsiniz"}
         >
           {vaultLocked ? (
             <>
-              <IconLock className="w-3 h-3 text-amber-400" />
+              <IconLock className="w-2.5 h-2.5 text-amber-400" />
               <span className="text-amber-300">{t.vaultLocked}</span>
             </>
           ) : (
             <>
-              <IconUnlock className="w-3 h-3 text-emerald-400" />
+              <IconUnlock className="w-2.5 h-2.5 text-emerald-400" />
               <span>{t.vaultUnlocked}</span>
             </>
           )}

@@ -126,6 +126,7 @@ mod tests {
             saved_password: Some("gizli-parola".into()),
             preferred_quality: desk_core::QualityPreset::Balanced,
             last_connected_ms: None,
+            favorite: true,
         });
 
         let blob = encrypt_vault(&data, b"master-pass-123", VaultMode::MasterPassword).unwrap();

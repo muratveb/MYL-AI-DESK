@@ -13,13 +13,16 @@
     "windows": [
       {
         "title": "MYL AI DESK",
-        "width": 1240,
-        "height": 780,
-        "minWidth": 900,
-        "minHeight": 580,
+        "width": 1220,
+        "height": 760,
+        "minWidth": 880,
+        "minHeight": 560,
         "resizable": true,
         "fullscreen": false,
-        "center": true
+        "center": true,
+        "decorations": false,
+        "backgroundColor": "#070b13",
+        "additionalBrowserArgs": "--disable-features=msSmartScreenProtection,Translate,OptimizationHints,AutofillServerCommunication,MediaRouter --disable-background-networking --disable-component-update --disable-extensions --disable-sync --renderer-process-limit=1"
       }
     ],
     "security": {

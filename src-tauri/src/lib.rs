@@ -54,6 +54,14 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from(".myl-ai-desk-data")
 }
 
+#[cfg(windows)]
+fn trim_working_set_hint() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 pub fn run() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -67,7 +75,6 @@ pub fn run() {
     let app_state = Arc::new(AppState::init(data_dir).expect("Failed to initialize AppState"));
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
         .manage(Arc::clone(&app_state))
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -75,6 +82,13 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 state.start_networking(handle).await;
             });
+
+            #[cfg(windows)]
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                trim_working_set_hint();
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -90,8 +104,9 @@ pub fn run() {
             commands::delete_folder,
             commands::save_device,
             commands::delete_device,
+            commands::toggle_favorite,
             commands::remove_trusted_peer,
-            commands::list_lan_peers,
+            commands::list_network_peers,
             commands::connect_remote,
             commands::disconnect_remote,
             commands::send_input,

@@ -2,7 +2,6 @@ import React, { useState } from "react";
 import type {
   AppSettings,
   ConnectErrorPayload,
-  Folder,
   IdentityView,
   IncomingRequestPayload,
   LookMode,
@@ -192,24 +191,23 @@ export const IncomingModal: React.FC<{
 
 /* Device Create/Edit Modal */
 export const DeviceModal: React.FC<{
-  folders: Folder[];
   initial: SavedDevice | null;
   onSave: (dev: SavedDevice) => Promise<void>;
   onClose: () => void;
-}> = ({ folders, initial, onSave, onClose }) => {
+}> = ({ initial, onSave, onClose }) => {
   const [name, setName] = useState(initial?.name ?? "");
   const [target, setTarget] = useState(initial?.target ?? "");
-  const [folderId, setFolderId] = useState<string>(initial?.folder_id ?? folders[0]?.id ?? "");
   const [tags, setTags] = useState(initial?.tags.join(", ") ?? "");
   const [savedPassword, setSavedPassword] = useState(initial?.saved_password ?? "");
   const [notes, setNotes] = useState(initial?.notes ?? "");
+  const [favorite, setFavorite] = useState(initial?.favorite ?? true);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !target.trim()) return;
     await onSave({
       id: initial?.id ?? crypto.randomUUID(),
-      folder_id: folderId || null,
+      folder_id: initial?.folder_id ?? null,
       name: name.trim(),
       target: target.trim(),
       tags: tags
@@ -220,6 +218,7 @@ export const DeviceModal: React.FC<{
       saved_password: savedPassword ? savedPassword : null,
       preferred_quality: initial?.preferred_quality ?? "auto",
       last_connected_ms: initial?.last_connected_ms ?? null,
+      favorite,
     });
     onClose();
   };
@@ -242,7 +241,7 @@ export const DeviceModal: React.FC<{
         <input
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder="Cihaz adı (ör. İş Yeri Bilgisayarı)"
+          placeholder="Cihaz adı (ör. Ofis Bilgisayarım)"
           required
           className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-sky-400"
         />
@@ -253,18 +252,6 @@ export const DeviceModal: React.FC<{
           required
           className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-400"
         />
-        <select
-          value={folderId}
-          onChange={(e) => setFolderId(e.target.value)}
-          className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-sky-400"
-        >
-          <option value="">Klasör yok</option>
-          {folders.map((f) => (
-            <option key={f.id} value={f.id}>
-              {f.name}
-            </option>
-          ))}
-        </select>
         <input
           value={tags}
           onChange={(e) => setTags(e.target.value)}
@@ -285,6 +272,15 @@ export const DeviceModal: React.FC<{
           rows={2}
           className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-sky-400"
         />
+        <label className="flex items-center justify-between gap-3 text-xs text-slate-300 cursor-pointer pt-1">
+          <span>Favorilere sabitle</span>
+          <input
+            type="checkbox"
+            checked={favorite}
+            onChange={(e) => setFavorite(e.target.checked)}
+            className="setting-check"
+          />
+        </label>
 
         <div className="flex justify-end gap-2 pt-1">
           <button type="button" onClick={onClose} className="px-3 py-1.5 rounded text-xs text-slate-300 hover:bg-slate-800 cursor-pointer">
@@ -361,9 +357,8 @@ export const SettingsModal: React.FC<{
                 onChange={(e) => patch({ look: e.target.value as LookMode })}
                 className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-slate-100"
               >
-                <option value="neon">Neon (Önerilen)</option>
-                <option value="classic">Klasik</option>
-                <option value="cabin">Kabin</option>
+                <option value="neon">Modern (Işıltılı)</option>
+                <option value="classic">Sade</option>
               </select>
             </label>
             <label className="space-y-1">

@@ -2,10 +2,9 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
   BootstrapState,
-  Folder,
   IdentityView,
   InputEvent,
-  LanPeer,
+  NetworkPeerView,
   QualityPreset,
   SavedDevice,
   SessionStarted,
@@ -25,16 +24,19 @@ export const api = {
     invoke<AppSettings>("update_settings", { settings }),
   setUnattendedPassword: (password: string, enabled: boolean) =>
     invoke<AppSettings>("set_unattended_password", { password, enabled }),
-  saveFolder: (folder: Folder) => invoke<Folder[]>("save_folder", { folder }),
-  deleteFolder: (folderId: string) =>
-    invoke<[Folder[], SavedDevice[]]>("delete_folder", { folderId }),
   saveDevice: (device: SavedDevice) =>
     invoke<SavedDevice[]>("save_device", { device }),
   deleteDevice: (deviceId: string) =>
     invoke<SavedDevice[]>("delete_device", { deviceId }),
+  toggleFavorite: (target: string, name: string, deviceId?: string | null) =>
+    invoke<SavedDevice[]>("toggle_favorite", {
+      target,
+      name,
+      deviceId: deviceId ?? null,
+    }),
   removeTrustedPeer: (key: string) =>
     invoke<Record<string, TrustedPeer>>("remove_trusted_peer", { key }),
-  listLanPeers: () => invoke<LanPeer[]>("list_lan_peers"),
+  listNetworkPeers: () => invoke<NetworkPeerView[]>("list_network_peers"),
   connectRemote: (
     target: string,
     password: string | null,

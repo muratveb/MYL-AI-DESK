@@ -1,11 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_core::{
-    AppSettings, DeviceAlias, DeviceId, DeviceIdentity, SessionPermissions, VaultData,
+    AppSettings, DeviceAlias, DeviceId, DeviceIdentity, DiscoveredPeer, SessionPermissions,
+    VaultData,
 };
 use desk_crypto::{VaultMode, decrypt_vault, encrypt_vault, inspect_vault_mode};
 use desk_net::{DeskEndpoint, DirectoryService, LanDiscovery, LanPeer};
@@ -48,6 +49,18 @@ pub struct NetworkStatus {
     pub lan_ready: bool,
     pub endpoint_id: String,
     pub status_text: String,
+}
+
+/// Merged online + previously discovered MYL AI DESK peer on the local network.
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkPeerView {
+    pub device_id: String,
+    pub alias: Option<String>,
+    pub endpoint_id: String,
+    pub hostname: String,
+    pub online: bool,
+    pub first_seen_ms: u64,
+    pub last_seen_ms: u64,
 }
 
 pub struct AuthRateLimiter {
@@ -104,6 +117,20 @@ pub struct AppState {
     pub auth_limiter: Mutex<AuthRateLimiter>,
 }
 
+fn cleanup_legacy_empty_folders(data: &mut VaultData) -> bool {
+    let is_legacy_only = data.devices.is_empty()
+        && !data.folders.is_empty()
+        && data
+            .folders
+            .iter()
+            .all(|f| matches!(f.name.as_str(), "İş Yeri" | "Ev" | "Müşteriler"));
+    if is_legacy_only {
+        data.folders.clear();
+        return true;
+    }
+    false
+}
+
 impl AppState {
     pub fn init(data_dir: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&data_dir).map_err(|e| format!("Veri klasörü oluşturulamadı: {e}"))?;
@@ -111,6 +138,7 @@ impl AppState {
         let identity = load_or_create_identity(&data_dir)?;
         let device_key = load_or_create_device_key(&data_dir)?;
         let vault_path = data_dir.join(VAULT_FILE);
+        let mut need_save = false;
 
         let vault_state = if vault_path.exists() {
             let bytes = fs::read(&vault_path)
@@ -123,12 +151,15 @@ impl AppState {
                     data: VaultData::default(),
                 },
                 Ok(VaultMode::DeviceKey) => match decrypt_vault(&bytes, &device_key) {
-                    Ok((mode, data)) => VaultState {
-                        mode,
-                        locked: false,
-                        secret: Some(device_key),
-                        data,
-                    },
+                    Ok((mode, mut data)) => {
+                        need_save = cleanup_legacy_empty_folders(&mut data);
+                        VaultState {
+                            mode,
+                            locked: false,
+                            secret: Some(device_key),
+                            data,
+                        }
+                    }
                     Err(e) => {
                         warn!("Vault decrypt failed, initializing fresh vault: {e}");
                         let data = VaultData::default();
@@ -173,7 +204,7 @@ impl AppState {
 
         let endpoint_id = identity.endpoint_id.clone();
 
-        Ok(Self {
+        let state = Self {
             data_dir,
             identity: RwLock::new(identity),
             vault: RwLock::new(vault_state),
@@ -191,7 +222,12 @@ impl AppState {
             pending_incoming: Mutex::new(HashMap::new()),
             host_sessions: Mutex::new(HashMap::new()),
             auth_limiter: Mutex::new(AuthRateLimiter::new()),
-        })
+        };
+
+        if need_save {
+            let _ = state.save_vault();
+        }
+        Ok(state)
     }
 
     pub fn save_identity(&self) -> Result<(), String> {
@@ -239,6 +275,95 @@ impl AppState {
         }
     }
 
+    /// Merges live LAN peers with persisted `discovered_peers` in vault.
+    /// Persists vault only when a peer is newly added or its metadata actually changes.
+    pub fn merge_and_list_network_peers(&self, live: &[LanPeer]) -> Vec<NetworkPeerView> {
+        let online_ids: HashSet<&str> = live.iter().map(|p| p.endpoint_id.as_str()).collect();
+        let mut persist_needed = false;
+        let mut views = Vec::new();
+
+        if let Ok(mut v) = self.vault.write() {
+            if !v.locked {
+                for p in live {
+                    match v
+                        .data
+                        .discovered_peers
+                        .iter_mut()
+                        .find(|d| d.endpoint_id == p.endpoint_id)
+                    {
+                        Some(existing) => {
+                            let meta_changed = existing.alias != p.alias
+                                || existing.hostname != p.hostname
+                                || existing.device_id != p.device_id;
+                            existing.alias = p.alias.clone();
+                            existing.hostname = p.hostname.clone();
+                            existing.device_id = p.device_id.clone();
+                            existing.last_seen_ms = p.last_seen_ms;
+                            if meta_changed {
+                                persist_needed = true;
+                            }
+                        }
+                        None => {
+                            v.data.discovered_peers.push(DiscoveredPeer {
+                                device_id: p.device_id.clone(),
+                                alias: p.alias.clone(),
+                                endpoint_id: p.endpoint_id.clone(),
+                                hostname: p.hostname.clone(),
+                                first_seen_ms: p.last_seen_ms,
+                                last_seen_ms: p.last_seen_ms,
+                            });
+                            persist_needed = true;
+                        }
+                    }
+                }
+                // Keep at most 64 discovered network peers (most recent first).
+                v.data
+                    .discovered_peers
+                    .sort_by(|a, b| b.last_seen_ms.cmp(&a.last_seen_ms));
+                if v.data.discovered_peers.len() > 64 {
+                    v.data.discovered_peers.truncate(64);
+                    persist_needed = true;
+                }
+
+                for d in &v.data.discovered_peers {
+                    views.push(NetworkPeerView {
+                        device_id: d.device_id.clone(),
+                        alias: d.alias.clone(),
+                        endpoint_id: d.endpoint_id.clone(),
+                        hostname: d.hostname.clone(),
+                        online: online_ids.contains(d.endpoint_id.as_str()),
+                        first_seen_ms: d.first_seen_ms,
+                        last_seen_ms: d.last_seen_ms,
+                    });
+                }
+            } else {
+                for p in live {
+                    views.push(NetworkPeerView {
+                        device_id: p.device_id.clone(),
+                        alias: p.alias.clone(),
+                        endpoint_id: p.endpoint_id.clone(),
+                        hostname: p.hostname.clone(),
+                        online: true,
+                        first_seen_ms: p.last_seen_ms,
+                        last_seen_ms: p.last_seen_ms,
+                    });
+                }
+            }
+        }
+
+        if persist_needed {
+            let _ = self.save_vault();
+        }
+
+        // Online peers first, then most recently seen.
+        views.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
+        });
+        views
+    }
+
     pub async fn publish_directory_now(&self) {
         let dir_opt = self.directory.lock().await.clone();
         let Some(dir) = dir_opt else { return };
@@ -272,7 +397,7 @@ impl AppState {
             )
         };
 
-        // 1. Start instant LAN discovery immediately.
+        // 1. Start low-overhead event-driven LAN discovery immediately.
         let lan = LanDiscovery::new(LanPeer {
             device_id: device_id.as_str().to_string(),
             alias: alias.as_ref().map(|a| a.to_string()),
@@ -280,8 +405,21 @@ impl AppState {
             hostname,
             last_seen_ms: now_ms(),
         });
+        let mut lan_rx = lan.subscribe_changes();
         lan.spawn();
-        *self.lan.lock().await = Some(lan);
+        *self.lan.lock().await = Some(lan.clone());
+
+        // Event-driven push to UI whenever LAN peer list actually changes (zero polling!).
+        let lan_state = Arc::clone(&self);
+        let lan_app = app.clone();
+        tokio::spawn(async move {
+            while lan_rx.changed().await.is_ok() {
+                let live = lan.list_peers();
+                let merged = lan_state.merge_and_list_network_peers(&live);
+                let _ = lan_app.emit("lan-peers-updated", merged);
+            }
+        });
+
         {
             let mut st = self.network_status.write().unwrap();
             st.lan_ready = true;
