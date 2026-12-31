@@ -283,10 +283,14 @@ async fn handle_incoming_connection(
     let peer_acks_frames = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let last_ack_rtt_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let last_frame_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // Rolling measured link throughput in bytes/sec (0 = unknown yet).
+    // Free public relays (e.g. n0) cap around ~45 KB/s; LAN/direct P2P is >1 MB/s.
+    let throughput_bps = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let last_sent_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let last_input_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let probe_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let probe_sent_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let probe_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let last_write_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let min_rtt_ms = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
     let adapt_level = Arc::new(std::sync::atomic::AtomicU8::new(0));
@@ -313,6 +317,7 @@ async fn handle_incoming_connection(
     let cap_peer_acks = Arc::clone(&peer_acks_frames);
     let cap_last_rtt = Arc::clone(&last_ack_rtt_ms);
     let cap_last_bytes = Arc::clone(&last_frame_bytes);
+    let cap_throughput = Arc::clone(&throughput_bps);
     let cap_last_sent_ms = Arc::clone(&last_sent_at_ms);
     let cap_last_input_ms = Arc::clone(&last_input_at_ms);
     let cap_adapt = Arc::clone(&adapt_level);
@@ -324,16 +329,15 @@ async fn handle_incoming_connection(
         let mut last_hash: Option<[u8; 32]> = None;
         let mut last_change_at = Instant::now();
         let mut refined_sent = false;
-        let mut last_sent = Instant::now() - Duration::from_secs(10);
+        let mut last_sent_was_native = false;
         let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
-        // Keep native resolution across Levels 0-2 so exact dirty-rect deltas stay active!
-        // Only gently downscale on severe congestion (never below 1440px).
+        // Fast P2P / LAN levels (when throughput >= 150 KB/s): native res + dirty-rect.
         const AUTO_LEVELS: [(Option<usize>, u8); 5] = [
             (None, 72),       // Level 0: Native res + dirty-rect, crisp
             (None, 58),       // Level 1: Native res + dirty-rect, fast
             (None, 46),       // Level 2: Native res + dirty-rect, compact
-            (Some(1600), 48), // Level 3: Severe congestion
-            (Some(1440), 44), // Level 4: Extreme congestion (stays sharp!)
+            (Some(1440), 46), // Level 3: Moderate congestion
+            (Some(1280), 40), // Level 4: Heavy congestion
         ];
 
         loop {
@@ -343,9 +347,13 @@ async fn handle_incoming_connection(
             let level = cap_adapt.load(Ordering::Relaxed).min(4);
             let rtt_now = cap_last_rtt.load(Ordering::Relaxed);
             let bytes_now = cap_last_bytes.load(Ordering::Relaxed);
+            let bps = cap_throughput.load(Ordering::Relaxed);
+            // Slow relay detected when measured throughput is below 150 KB/s (e.g. n0 relay ~45 KB/s).
+            let slow_relay = bps > 0 && bps < 150_000;
+
             // Allow 2 in-flight frames ONLY on fast links with small dirty rects;
             // otherwise strict stop-and-wait (max 1 in-flight) makes multi-second relay bufferbloat impossible!
-            let max_in_flight = if rtt_now > 0 && rtt_now <= 120 && bytes_now <= 40_000 {
+            let max_in_flight = if !slow_relay && rtt_now > 0 && rtt_now <= 120 && bytes_now <= 40_000 {
                 2u64
             } else {
                 1u64
@@ -356,7 +364,6 @@ async fn handle_incoming_connection(
             let last_ms = cap_last_sent_ms.load(Ordering::Relaxed);
             let ack_supported = cap_peer_acks.load(Ordering::Relaxed);
             // Once peer sends even 1 FrameAck, NEVER bypass flow control on a short timer (10s dead-link watchdog only).
-            // For legacy v0.2.0 clients that never send FrameAck, fall back after 2.5s so we never flood.
             let watchdog_ms = if ack_supported { 10_000 } else { 2_500 };
             if s.saturating_sub(a) >= max_in_flight
                 && last_ms > 0
@@ -364,7 +371,7 @@ async fn handle_incoming_connection(
             {
                 tokio::select! {
                     _ = cap_ack_notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(35)) => {}
                     _ = cap_stop.changed() => { break; }
                 }
                 continue;
@@ -373,56 +380,88 @@ async fn handle_incoming_connection(
             let mon_idx = *vid_monitor.read().await;
             let quality = *vid_quality.read().await;
             let frame_interval = Duration::from_millis((1000 / quality.target_fps()).max(20));
-            let need_heartbeat = last_sent.elapsed() > Duration::from_millis(2500);
+            // NO periodic full-screen heartbeat! Control Ping (1s) keeps QUIC alive;
+            // sending pointless 150 KB full frames on idle screens saturates 45 KB/s relays for 4+ seconds!
             let idle_since_input =
                 now_ms().saturating_sub(cap_last_input_ms.load(Ordering::Relaxed));
+            let active_motion = idle_since_input < 550;
             let need_refine = matches!(quality, QualityPreset::Auto | QualityPreset::Balanced)
-                && level <= 2
                 && !refined_sent
                 && last_hash.is_some()
-                && last_change_at.elapsed() >= Duration::from_millis(450)
-                && idle_since_input >= 650;
+                && last_change_at.elapsed() >= Duration::from_millis(500)
+                && idle_since_input >= 700;
 
             let (opts, hash_arg) = match quality {
                 QualityPreset::High => (
                     desk_capture::CaptureOptions {
-                        jpeg_quality: 84,
-                        max_width: if level >= 3 { Some(1600) } else { None },
-                        sharp_chroma_444: level == 0,
-                        allow_dirty_rect: !need_heartbeat,
+                        jpeg_quality: if slow_relay { 72 } else { 84 },
+                        max_width: if slow_relay && active_motion { Some(1280) } else { None },
+                        sharp_chroma_444: !slow_relay && level == 0,
+                        allow_dirty_rect: last_sent_was_native,
                     },
-                    if need_heartbeat { None } else { last_hash },
+                    last_hash,
                 ),
                 QualityPreset::LowBandwidth => (
                     desk_capture::CaptureOptions {
-                        jpeg_quality: 42,
-                        max_width: Some(1024),
+                        jpeg_quality: 38,
+                        max_width: Some(960),
                         sharp_chroma_444: false,
                         allow_dirty_rect: false,
                     },
-                    if need_heartbeat { None } else { last_hash },
+                    last_hash,
                 ),
                 QualityPreset::Auto | QualityPreset::Balanced => {
                     if need_refine {
+                        // Single crisp native-res frame once motion stops, so subsequent clicks/typing
+                        // can use tiny 2-15 KB native dirty-rects!
                         (
                             desk_capture::CaptureOptions {
-                                jpeg_quality: 84,
+                                jpeg_quality: if slow_relay { 74 } else { 84 },
                                 max_width: None,
                                 sharp_chroma_444: false,
                                 allow_dirty_rect: false,
                             },
                             None,
                         )
+                    } else if slow_relay && !last_sent_was_native {
+                        // On a 45 KB/s relay: during active drag/scroll use compact ~20 KB frame (~400 ms);
+                        // once calm, restore native canvas so dirty-rects stay tiny and sharp.
+                        (
+                            desk_capture::CaptureOptions {
+                                jpeg_quality: 36,
+                                max_width: Some(960),
+                                sharp_chroma_444: false,
+                                allow_dirty_rect: false,
+                            },
+                            last_hash,
+                        )
+                    } else if slow_relay && active_motion && bytes_now > 35_000 {
+                        // Large full-screen change (e.g. window drag) on slow relay: switch to compact
+                        // ~20 KB motion frame so input stays responsive (< 400 ms) instead of 4+ sec!
+                        (
+                            desk_capture::CaptureOptions {
+                                jpeg_quality: 36,
+                                max_width: Some(960),
+                                sharp_chroma_444: false,
+                                allow_dirty_rect: false,
+                            },
+                            last_hash,
+                        )
                     } else {
-                        let (mw, jq) = AUTO_LEVELS[level as usize];
+                        let (mw, jq) = if slow_relay {
+                            // Keep native res so small clicks/cursor/text changes send tiny 2-15 KB dirty-rects!
+                            (None, 50)
+                        } else {
+                            AUTO_LEVELS[level as usize]
+                        };
                         (
                             desk_capture::CaptureOptions {
                                 jpeg_quality: jq,
                                 max_width: mw,
                                 sharp_chroma_444: false,
-                                allow_dirty_rect: !need_heartbeat,
+                                allow_dirty_rect: last_sent_was_native,
                             },
-                            if need_heartbeat { None } else { last_hash },
+                            last_hash,
                         )
                     }
                 }
@@ -457,6 +496,7 @@ async fn handle_incoming_connection(
 
             match res {
                 Ok(Some(frame)) => {
+                    last_sent_was_native = opts.max_width.is_none();
                     if need_refine {
                         refined_sent = true;
                     } else {
@@ -466,7 +506,6 @@ async fn handle_incoming_connection(
                         }
                         last_hash = Some(frame.hash);
                     }
-                    last_sent = Instant::now();
                     if frame_tx.send(Some(Arc::new(frame))).is_err() {
                         break;
                     }
@@ -486,6 +525,7 @@ async fn handle_incoming_connection(
                     _ = cap_notify.notified() => {
                         last_hash = None;
                         refined_sent = false;
+                        last_sent_was_native = false;
                     }
                     _ = cap_stop.changed() => { break; }
                 }
@@ -498,6 +538,7 @@ async fn handle_incoming_connection(
     let send_last_ms_ref = Arc::clone(&last_sent_at_ms);
     let send_probe_seq = Arc::clone(&probe_seq);
     let send_probe_ms = Arc::clone(&probe_sent_ms);
+    let send_probe_bytes = Arc::clone(&probe_bytes);
     let send_write_ms = Arc::clone(&last_write_ms);
     let send_last_bytes = Arc::clone(&last_frame_bytes);
     let send_last_rtt = Arc::clone(&last_ack_rtt_ms);
@@ -577,6 +618,7 @@ async fn handle_incoming_connection(
             let prev_probe = send_probe_seq.load(Ordering::Relaxed);
             if prev_probe == 0 || send_acked_ref.load(Ordering::Relaxed) >= prev_probe {
                 send_probe_ms.store(sent_ts, Ordering::Relaxed);
+                send_probe_bytes.store(payload_bytes, Ordering::Relaxed);
                 send_probe_seq.store(seq, Ordering::Relaxed);
             }
 
@@ -665,6 +707,17 @@ async fn handle_incoming_connection(
                     {
                         let ack_delay_ms = now_ms().saturating_sub(p_ms);
                         last_ack_rtt_ms.store(ack_delay_ms, Ordering::Relaxed);
+                        let p_bytes = probe_bytes.load(Ordering::Relaxed);
+                        if p_bytes >= 16_000 && ack_delay_ms > 0 {
+                            let sample_bps = p_bytes.saturating_mul(1000) / ack_delay_ms;
+                            let prev_bps = throughput_bps.load(Ordering::Relaxed);
+                            let smoothed = if prev_bps == 0 {
+                                sample_bps
+                            } else {
+                                (prev_bps * 3 + sample_bps) / 4
+                            };
+                            throughput_bps.store(smoothed, Ordering::Relaxed);
+                        }
                         let baseline = min_rtt_ms.fetch_min(ack_delay_ms.max(10), Ordering::Relaxed);
                         let min_rtt = baseline.min(ack_delay_ms.max(10));
                         let excess_ms = ack_delay_ms.saturating_sub(min_rtt);
