@@ -30,11 +30,6 @@ export const api = {
   uninstallApp: () => invoke<string>("uninstall_app"),
   republishDirectory: () => invoke<boolean>("republish_directory"),
   diagnoseNetwork: () => invoke<NetworkDiagnosticsReport>("diagnose_network"),
-  unlockVault: (masterPassword: string) =>
-    invoke<BootstrapState>("unlock_vault", { masterPassword }),
-  lockVault: () => invoke<void>("lock_vault"),
-  setMasterPassword: (newPassword: string) =>
-    invoke<void>("set_master_password", { newPassword }),
   setAlias: (alias: string) => invoke<IdentityView>("set_alias", { alias }),
   checkAliasAvailability: (name: string) =>
     invoke<AliasCheckResult>("check_alias_availability", { name }),

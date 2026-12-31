@@ -5,7 +5,7 @@ use desk_core::{
     AppSettings, ControlMessage, DeviceAlias, DeviceId, Folder, InputEvent, QualityPreset,
     RecentSession, SavedDevice, TrustedPeer,
 };
-use desk_crypto::{VaultMode, decrypt_vault, hash_unattended_password};
+use desk_crypto::hash_unattended_password;
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, State};
@@ -29,8 +29,6 @@ pub struct BootstrapState {
     pub identity: IdentityView,
     pub network: NetworkStatus,
     pub install_status: crate::installer::InstallStatus,
-    pub vault_locked: bool,
-    pub vault_has_master_password: bool,
     pub folders: Vec<Folder>,
     pub devices: Vec<SavedDevice>,
     pub trusted_peers: HashMap<String, TrustedPeer>,
@@ -74,16 +72,10 @@ pub async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Boot
         identity,
         network,
         install_status,
-        vault_locked: v.locked,
-        vault_has_master_password: v.mode == VaultMode::MasterPassword,
-        folders: if v.locked { vec![] } else { v.data.folders.clone() },
-        devices: if v.locked { vec![] } else { v.data.devices.clone() },
-        trusted_peers: if v.locked {
-            HashMap::new()
-        } else {
-            v.data.trusted_peers.clone()
-        },
-        recent: if v.locked { vec![] } else { v.data.recent.clone() },
+        folders: v.data.folders.clone(),
+        devices: v.data.devices.clone(),
+        trusted_peers: v.data.trusted_peers.clone(),
+        recent: v.data.recent.clone(),
         settings: v.data.settings.clone(),
         network_peers,
     })
@@ -374,72 +366,6 @@ pub async fn diagnose_network(
         checks,
         summary_tr,
     })
-}
-
-#[tauri::command]
-pub async fn unlock_vault(
-    master_password: String,
-    state: State<'_, Arc<AppState>>,
-) -> Result<BootstrapState, String> {
-    let path = state.data_dir.join(crate::state::VAULT_FILE);
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    let (mode, mut data) =
-        decrypt_vault(&bytes, master_password.as_bytes()).map_err(|e| e.to_string())?;
-    let cur = data.settings.registry_url.trim().trim_end_matches('/');
-    let mut migrated = cur.is_empty() || cur == "http://127.0.0.1:8787" || cur == "http://localhost:8787";
-    if migrated {
-        data.settings.registry_url = "https://muratyalcin.com.tr/mylaidesk".to_string();
-    }
-    if crate::state::deduplicate_recent(&mut data.recent) {
-        migrated = true;
-    }
-    {
-        let mut v = state.vault.write().unwrap();
-        v.mode = mode;
-        v.locked = false;
-        v.secret = Some(master_password.into_bytes());
-        v.data = data;
-    }
-    if migrated {
-        let _ = state.save_vault();
-    }
-    get_bootstrap_state(state).await
-}
-
-#[tauri::command]
-pub async fn lock_vault(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let mut v = state.vault.write().unwrap();
-    if v.mode == VaultMode::MasterPassword {
-        v.locked = true;
-        v.secret = None;
-        Ok(())
-    } else {
-        Err("Kasa kilidi için önce Ayarlar'dan bir Ana Şifre belirleyin.".into())
-    }
-}
-
-#[tauri::command]
-pub async fn set_master_password(
-    new_password: String,
-    state: State<'_, Arc<AppState>>,
-) -> Result<(), String> {
-    let trimmed = new_password.trim();
-    if trimmed.is_empty() {
-        let dk = state.device_key_bytes()?;
-        let mut v = state.vault.write().unwrap();
-        v.mode = VaultMode::DeviceKey;
-        v.secret = Some(dk);
-        v.locked = false;
-    } else {
-        if trimmed.len() < 4 {
-            return Err("Ana şifre en az 4 karakter olmalıdır.".into());
-        }
-        let mut v = state.vault.write().unwrap();
-        v.mode = VaultMode::MasterPassword;
-        v.secret = Some(trimmed.as_bytes().to_vec());
-        v.locked = false;
-    }
-    state.save_vault()
 }
 
 #[tauri::command]

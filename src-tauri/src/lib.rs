@@ -84,11 +84,136 @@ fn trim_working_set_hint() {
     }
 }
 
+#[cfg(windows)]
+mod single_instance {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use tauri::AppHandle;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
+        WaitForSingleObject,
+    };
+    use windows::core::PCWSTR;
+
+    const SINGLE_INSTANCE_MUTEX: &str = "Local\\MYL-AI-DESK-SingleInstance-v1";
+    const SHOW_WINDOW_EVENT: &str = "Local\\MYL-AI-DESK-ShowWindow-v1";
+
+    static MUTEX_HANDLE: AtomicIsize = AtomicIsize::new(0);
+    static EVENT_HANDLE: AtomicIsize = AtomicIsize::new(0);
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn acquire(start_minimized: bool) -> bool {
+        // Allow isolated automated runs using an explicit --data-dir to coexist.
+        if std::env::args()
+            .skip(1)
+            .any(|a| a == "--data-dir" || a.starts_with("--data-dir="))
+        {
+            return true;
+        }
+        unsafe {
+            let mutex_name = to_wide_null(SINGLE_INSTANCE_MUTEX);
+            let event_name = to_wide_null(SHOW_WINDOW_EVENT);
+            let h_mutex = match CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())) {
+                Ok(h) => h,
+                Err(_) => return true,
+            };
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(h_mutex);
+                if !start_minimized
+                    && let Ok(h_ev) =
+                        OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_name.as_ptr()))
+                {
+                    let _ = SetEvent(h_ev);
+                    let _ = CloseHandle(h_ev);
+                }
+                return false;
+            }
+            MUTEX_HANDLE.store(h_mutex.0 as isize, Ordering::SeqCst);
+            if let Ok(h_ev) = CreateEventW(None, false, false, PCWSTR(event_name.as_ptr())) {
+                EVENT_HANDLE.store(h_ev.0 as isize, Ordering::SeqCst);
+            }
+            true
+        }
+    }
+
+    pub fn release() {
+        let ev = EVENT_HANDLE.swap(0, Ordering::SeqCst);
+        if ev != 0 {
+            unsafe {
+                let h = HANDLE(ev as *mut _);
+                let _ = SetEvent(h);
+                let _ = CloseHandle(h);
+            }
+        }
+        let mtx = MUTEX_HANDLE.swap(0, Ordering::SeqCst);
+        if mtx != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(mtx as *mut _));
+            }
+        }
+    }
+
+    pub fn start_wake_listener(app: AppHandle) {
+        if EVENT_HANDLE.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        std::thread::spawn(move || {
+            loop {
+                let raw = EVENT_HANDLE.load(Ordering::SeqCst);
+                if raw == 0 {
+                    break;
+                }
+                unsafe {
+                    let _ = WaitForSingleObject(HANDLE(raw as *mut _), INFINITE);
+                }
+                if EVENT_HANDLE.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                super::show_main_window(&app);
+            }
+        });
+    }
+}
+
+#[cfg(windows)]
+pub fn release_single_instance_lock() {
+    single_instance::release();
+}
+
+#[cfg(not(windows))]
+pub fn release_single_instance_lock() {}
+
+#[cfg(windows)]
+fn acquire_single_instance(start_minimized: bool) -> bool {
+    single_instance::acquire(start_minimized)
+}
+
+#[cfg(not(windows))]
+fn acquire_single_instance(_start_minimized: bool) -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn start_single_instance_wake_listener(app: tauri::AppHandle) {
+    single_instance::start_wake_listener(app);
+}
+
+#[cfg(not(windows))]
+fn start_single_instance_wake_listener(_app: tauri::AppHandle) {}
+
 pub fn run() {
     webview2_shim::ensure_linked();
 
     if let Some(code) = installer::handle_cli_flags_if_any() {
         std::process::exit(code);
+    }
+
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+    if !acquire_single_instance(start_minimized) {
+        std::process::exit(0);
     }
 
     let _ = tracing_subscriber::fmt()
@@ -97,7 +222,6 @@ pub fn run() {
         )
         .try_init();
 
-    let start_minimized = std::env::args().any(|a| a == "--minimized");
     let data_dir = parse_data_dir_arg().unwrap_or_else(default_data_dir);
     info!("MYL AI DESK data directory: {}", data_dir.display());
 
@@ -128,6 +252,7 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            start_single_instance_wake_listener(app.handle().clone());
             if start_minimized && let Some(win) = app.get_webview_window("main") {
                 let _ = win.hide();
             }
@@ -238,6 +363,8 @@ pub fn run() {
                                 )
                                 .await;
                             });
+                            let _ = app.remove_tray_by_id("main-tray");
+                            release_single_instance_lock();
                             app.exit(0);
                         }
                         _ => {}
@@ -307,9 +434,6 @@ pub fn run() {
             commands::uninstall_app,
             commands::republish_directory,
             commands::diagnose_network,
-            commands::unlock_vault,
-            commands::lock_vault,
-            commands::set_master_password,
             commands::set_alias,
             commands::check_alias_availability,
             commands::claim_alias,
@@ -342,4 +466,19 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running MYL AI DESK");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn embedded_index_html_decompresses_cleanly() {
+        let ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let asset = ctx
+            .assets()
+            .get(&"index.html".into())
+            .expect("index.html must exist and decompress cleanly from embedded Tauri assets");
+        let html = String::from_utf8(asset.into_owned()).expect("index.html must be valid UTF-8");
+        assert!(html.contains("<div id=\"root\">"), "index.html missing root div");
+        assert!(html.contains("MYL AI DESK"), "index.html missing title");
+    }
 }

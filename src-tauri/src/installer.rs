@@ -462,10 +462,24 @@ mod win {
 
         if opts.autostart {
             let run_val = format!("\"{}\" --minimized", target.to_string_lossy());
-            reg_add_sz(run_key, REG_RUN_NAME, &run_val);
             autostart_enabled = true;
             if system_scope {
+                // Remove stale per-user Run entry so Windows never launches two copies at logon.
+                reg_delete_value(
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    REG_RUN_NAME,
+                );
                 service_installed = register_scheduled_task(&target);
+                if service_installed {
+                    reg_delete_value(
+                        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
+                        REG_RUN_NAME,
+                    );
+                } else {
+                    reg_add_sz(run_key, REG_RUN_NAME, &run_val);
+                }
+            } else {
+                reg_add_sz(run_key, REG_RUN_NAME, &run_val);
             }
         } else {
             reg_delete_value(run_key, REG_RUN_NAME);
@@ -489,6 +503,7 @@ mod win {
 
         let relaunching = do_relaunch && opts.relaunch && normalize_path_cmp(&current) != normalize_path_cmp(&target);
         if relaunching {
+            crate::release_single_instance_lock();
             spawn_detached(&target);
             schedule_exit_soon(400);
         }
@@ -550,6 +565,7 @@ mod win {
             let service_installed = task_exists(TASK_NAME);
             let relaunching = opts.relaunch && normalize_path_cmp(&current) != normalize_path_cmp(&target);
             if relaunching {
+                crate::release_single_instance_lock();
                 spawn_user_desktop(&target);
                 schedule_exit_soon(400);
             }
@@ -580,6 +596,7 @@ mod win {
         if !target.exists() {
             return Err("Kurulu dosya bulunamadı.".to_string());
         }
+        crate::release_single_instance_lock();
         spawn_detached(&target);
         schedule_exit_soon(350);
         Ok(())

@@ -284,6 +284,8 @@ Remove-Item -Force -Path '{ps_self}' -ErrorAction SilentlyContinue
 
         let _ = tokio::time::timeout(Duration::from_secs(2), state.disconnect_all_sessions()).await;
         quit_flag.store(true, Ordering::SeqCst);
+        let _ = app.remove_tray_by_id("main-tray");
+        crate::release_single_instance_lock();
 
         std::process::Command::new("powershell.exe")
             .args([

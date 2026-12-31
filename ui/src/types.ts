@@ -194,8 +194,6 @@ export interface BootstrapState {
   identity: IdentityView;
   network: NetworkStatus;
   install_status: InstallStatus;
-  vault_locked: boolean;
-  vault_has_master_password: boolean;
   folders: Folder[];
   devices: SavedDevice[];
   trusted_peers: Record<string, TrustedPeer>;

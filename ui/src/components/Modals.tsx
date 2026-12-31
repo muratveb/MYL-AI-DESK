@@ -764,14 +764,12 @@ export const SettingsModal: React.FC<{
   identity: IdentityView;
   installStatus: InstallStatus;
   settings: AppSettings;
-  hasMasterPassword: boolean;
   trustedPeers: Record<string, TrustedPeer>;
   updateInfo: UpdateInfo | null;
   onCheckUpdate: () => Promise<UpdateInfo>;
   onInstallUpdate: (info: UpdateInfo) => Promise<void>;
   onUpdateSettings: (s: AppSettings) => Promise<void>;
   onSetUnattended: (password: string, enabled: boolean) => Promise<string | null>;
-  onSetMasterPassword: (pw: string) => Promise<string | null>;
   onRemoveTrusted: (key: string) => Promise<void>;
   onOpenInstall: () => void;
   onUninstall: () => Promise<string | null>;
@@ -780,14 +778,12 @@ export const SettingsModal: React.FC<{
   identity,
   installStatus,
   settings,
-  hasMasterPassword,
   trustedPeers,
   updateInfo,
   onCheckUpdate,
   onInstallUpdate,
   onUpdateSettings,
   onSetUnattended,
-  onSetMasterPassword,
   onRemoveTrusted,
   onOpenInstall,
   onUninstall,
@@ -795,7 +791,6 @@ export const SettingsModal: React.FC<{
 }) => {
   const [unattPw, setUnattPw] = useState("");
   const [unattEnabled, setUnattEnabled] = useState(settings.allow_unattended);
-  const [masterPw, setMasterPw] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
   const [copiedEid, setCopiedEid] = useState(false);
   const [checkingUpd, setCheckingUpd] = useState(false);
@@ -1064,32 +1059,6 @@ export const SettingsModal: React.FC<{
                 className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium cursor-pointer"
               >
                 Kaydet
-              </button>
-            </div>
-          </div>
-
-          {/* Vault Master Password */}
-          <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-2">
-            <div className="text-slate-200 font-medium">
-              Yerel Kasa Ana Şifresi ({hasMasterPassword ? "Etkin" : "Cihaz Anahtarı"})
-            </div>
-            <div className="flex gap-2">
-              <input
-                type="password"
-                value={masterPw}
-                onChange={(e) => setMasterPw(e.target.value)}
-                placeholder="Boş bırakırsan şifre kalkar"
-                className="flex-1 px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-slate-100"
-              />
-              <button
-                onClick={async () => {
-                  const err = await onSetMasterPassword(masterPw);
-                  setFeedback(err ?? "Kasa şifresi güncellendi.");
-                  if (!err) setMasterPw("");
-                }}
-                className="px-3 py-1.5 rounded bg-slate-700 hover:bg-slate-600 text-white font-medium cursor-pointer"
-              >
-                Uygula
               </button>
             </div>
           </div>
@@ -1502,44 +1471,6 @@ export const DiagnosticsModal: React.FC<{
           </button>
         </div>
       </div>
-    </div>
-  );
-};
-
-/* Vault Unlock Screen */
-export const VaultUnlockModal: React.FC<{
-  onUnlock: (pw: string) => Promise<string | null>;
-}> = ({ onUnlock }) => {
-  const [pw, setPw] = useState("");
-  const [err, setErr] = useState<string | null>(null);
-  return (
-    <div className="fixed inset-0 z-50 bg-slate-950/95 flex items-center justify-center p-4">
-      <form
-        onSubmit={async (e) => {
-          e.preventDefault();
-          const res = await onUnlock(pw);
-          if (res) setErr(res);
-        }}
-        className="w-full max-w-sm bg-slate-900 border border-slate-700 rounded-xl p-6 space-y-4 shadow-2xl"
-      >
-        <div className="text-center space-y-1">
-          <IconLogo className="w-12 h-10 mx-auto" />
-          <h2 className="text-sm font-semibold text-slate-100">MYL AI DESK Kasası Kilitli</h2>
-          <p className="text-xs text-slate-400">Devam etmek için ana şifrenizi girin.</p>
-        </div>
-        <input
-          type="password"
-          value={pw}
-          onChange={(e) => setPw(e.target.value)}
-          placeholder="Ana Şifre"
-          autoFocus
-          className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-slate-100 focus:outline-none focus:border-sky-400"
-        />
-        {err && <div className="text-xs text-red-400">{err}</div>}
-        <button type="submit" className="w-full py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer">
-          Kasayı Aç
-        </button>
-      </form>
     </div>
   );
 };

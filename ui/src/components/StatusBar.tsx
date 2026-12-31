@@ -1,16 +1,13 @@
 import React, { useEffect, useState } from "react";
 import type { NetworkStatus, RemoteTab } from "../types";
 import { dict } from "../i18n";
-import { IconLock, IconShield, IconUnlock } from "./Icons";
+import { IconShield } from "./Icons";
 
 interface Props {
   lang: string;
   network: NetworkStatus;
   activeTab: RemoteTab | null;
   tabCount: number;
-  vaultLocked: boolean;
-  hasMasterPassword: boolean;
-  onToggleVaultLock: () => void;
 }
 
 export const StatusBar: React.FC<Props> = ({
@@ -18,9 +15,6 @@ export const StatusBar: React.FC<Props> = ({
   network,
   activeTab,
   tabCount,
-  vaultLocked,
-  hasMasterPassword,
-  onToggleVaultLock,
 }) => {
   const t = dict(lang);
   const [elapsed, setElapsed] = useState("00:00:00");
@@ -94,24 +88,6 @@ export const StatusBar: React.FC<Props> = ({
             {t.tabs}: {tabCount}
           </span>
         )}
-        <button
-          onClick={onToggleVaultLock}
-          disabled={!hasMasterPassword && !vaultLocked}
-          className="flex items-center gap-1 text-slate-400 hover:text-sky-300 disabled:opacity-75 cursor-pointer"
-          title={hasMasterPassword ? "Kasayı kilitle/aç" : "Ayarlar'dan Ana Şifre belirleyebilirsiniz"}
-        >
-          {vaultLocked ? (
-            <>
-              <IconLock className="w-2.5 h-2.5 text-amber-400" />
-              <span className="text-amber-300">{t.vaultLocked}</span>
-            </>
-          ) : (
-            <>
-              <IconUnlock className="w-2.5 h-2.5 text-emerald-400" />
-              <span>{t.vaultUnlocked}</span>
-            </>
-          )}
-        </button>
       </div>
     </footer>
   );

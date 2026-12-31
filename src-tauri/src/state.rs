@@ -233,12 +233,20 @@ impl AppState {
             let bytes = fs::read(&vault_path)
                 .map_err(|e| format!("Kasa dosyası okunamadı: {e}"))?;
             match inspect_vault_mode(&bytes) {
-                Ok(VaultMode::MasterPassword) => VaultState {
-                    mode: VaultMode::MasterPassword,
-                    locked: true,
-                    secret: None,
-                    data: VaultData::default(),
-                },
+                Ok(VaultMode::MasterPassword) => {
+                    // Local vault password lock feature has been removed; reset to unlocked device-key vault.
+                    warn!("Legacy MasterPassword vault found; resetting to unlocked DeviceKey vault");
+                    let data = VaultData::default();
+                    let blob = encrypt_vault(&data, &device_key, VaultMode::DeviceKey)
+                        .map_err(|er| er.to_string())?;
+                    let _ = fs::write(&vault_path, blob);
+                    VaultState {
+                        mode: VaultMode::DeviceKey,
+                        locked: false,
+                        secret: Some(device_key),
+                        data,
+                    }
+                }
                 Ok(VaultMode::DeviceKey) => match decrypt_vault(&bytes, &device_key) {
                     Ok((mode, mut data)) => {
                         need_save = cleanup_legacy_empty_folders(&mut data)

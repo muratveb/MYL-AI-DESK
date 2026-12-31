@@ -34,7 +34,6 @@ import {
   InstallModal,
   PasswordPromptModal,
   SettingsModal,
-  VaultUnlockModal,
 } from "./components/Modals";
 import { dict } from "./i18n";
 
@@ -96,7 +95,7 @@ export default function App() {
   // Initial load — NO periodic LAN polling! Backend pushes `lan-peers-updated` only on real changes.
   useEffect(() => {
     void refreshBootstrap().then((st) => {
-      if (!st.vault_locked && !st.identity.alias && !st.settings.alias_prompt_done) {
+      if (!st.identity.alias && !st.settings.alias_prompt_done) {
         setShowAliasModal(true);
       }
     });
@@ -664,32 +663,10 @@ export default function App() {
         network={boot.network}
         activeTab={activeTab}
         tabCount={tabs.length}
-        vaultLocked={boot.vault_locked}
-        hasMasterPassword={boot.vault_has_master_password}
-        onToggleVaultLock={async () => {
-          if (boot.vault_has_master_password && !boot.vault_locked) {
-            await api.lockVault();
-            await refreshBootstrap();
-          }
-        }}
       />
 
       {/* Modals */}
-      {boot.vault_locked && (
-        <VaultUnlockModal
-          onUnlock={async (pw) => {
-            try {
-              const st = await api.unlockVault(pw);
-              setBoot(st);
-              return null;
-            } catch (e) {
-              return String(e);
-            }
-          }}
-        />
-      )}
-
-      {!boot.vault_locked && showAliasModal && (
+      {showAliasModal && (
         <AliasModal
           identity={boot.identity}
           isFirstRun={!boot.settings.alias_prompt_done && !boot.identity.alias}
@@ -754,7 +731,6 @@ export default function App() {
           identity={boot.identity}
           installStatus={boot.install_status}
           settings={boot.settings}
-          hasMasterPassword={boot.vault_has_master_password}
           trustedPeers={boot.trusted_peers}
           updateInfo={updateInfo}
           onCheckUpdate={async () => {
@@ -774,15 +750,6 @@ export default function App() {
             try {
               const saved = await api.setUnattendedPassword(pw, enabled);
               setBoot((prev) => (prev ? { ...prev, settings: saved } : prev));
-              return null;
-            } catch (e) {
-              return String(e);
-            }
-          }}
-          onSetMasterPassword={async (pw) => {
-            try {
-              await api.setMasterPassword(pw);
-              await refreshBootstrap();
               return null;
             } catch (e) {
               return String(e);
