@@ -119,6 +119,9 @@ pub struct AppSettings {
     pub alias_prompt_done: bool,
     #[serde(default = "default_true")]
     pub lan_discovery_enabled: bool,
+    /// Registry server URL (local dev default; set to `https://mylaidesk.muratyalcin.com.tr` in production).
+    #[serde(default = "default_registry_url")]
+    pub registry_url: String,
 }
 
 fn default_lang() -> String {
@@ -127,6 +130,10 @@ fn default_lang() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_registry_url() -> String {
+    "http://127.0.0.1:8787".to_string()
 }
 
 impl Default for AppSettings {
@@ -141,6 +148,7 @@ impl Default for AppSettings {
             unattended_password_hash: None,
             alias_prompt_done: false,
             lan_discovery_enabled: true,
+            registry_url: default_registry_url(),
         }
     }
 }

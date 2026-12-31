@@ -55,3 +55,14 @@ Doğrudan `.exe` dosyasını çalıştırmak isterseniz:
 ```
 
 İki pencere de açıldığında birbirlerini LAN keşif listesinde otomatik görür; `murat@myldesk` veya 16 haneli ID ile anında bağlantı testi yapabilirsiniz.
+
+## Takma Ad Sunucusu, 64 Haneli Kurtarma ve Geliştirici Admin Paneli
+
+- **Yerel Veritabanı (SQLite):** `myl-desk-server.exe` yerel testte sıfır kurulumla `data/mylaidesk.db` kullanır.
+- **Canlı Ortam (Supabase + `mylaidesk.muratyalcin.com.tr`):** `supabase/migrations/001_init.sql` şemasını ücretsiz Supabase projenizde çalıştırıp `SUPABASE_URL` ve `SUPABASE_SERVICE_ROLE_KEY` ortam değişkenlerini verdiğinizde sunucu otomatik olarak Supabase PostgreSQL'e geçer.
+- **Admin Paneli:** `http://127.0.0.1:8787` (varsayılan yerel şifre: `myladmin2026`, canlıda `ADMIN_PASSWORD` ile değiştirin).
+
+```powershell
+# Sunucu + Admin Paneli + Masaüstü Uygulamasını birlikte başlat
+.\scripts\run.ps1 -WithServer
+```

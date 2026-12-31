@@ -1,0 +1,62 @@
+import type {
+  AliasRecord,
+  AuditLogRecord,
+  DeviceRecord,
+  OverviewStats,
+  SessionRecord,
+} from "./types";
+
+const TOKEN_KEY = "myl_admin_token";
+
+export function getToken() {
+  return localStorage.getItem(TOKEN_KEY);
+}
+export function setToken(t: string | null) {
+  if (t) localStorage.setItem(TOKEN_KEY, t);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = getToken();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(init.headers as Record<string, string> | undefined),
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(path, { ...init, headers });
+  if (res.status === 401) {
+    throw new Error("UNAUTHORIZED");
+  }
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { error?: string }).error || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const adminApi = {
+  login: (password: string) =>
+    req<{ token: string; db_mode: string }>("/api/admin/login", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+  overview: () => req<OverviewStats>("/api/admin/overview"),
+  devices: () => req<DeviceRecord[]>("/api/admin/devices"),
+  banDevice: (id: string, reason: string) =>
+    req(`/api/admin/devices/${encodeURIComponent(id)}/ban`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+  unbanDevice: (id: string) =>
+    req(`/api/admin/devices/${encodeURIComponent(id)}/unban`, { method: "POST" }),
+  aliases: () => req<AliasRecord[]>("/api/admin/aliases"),
+  deleteAlias: (alias: string) =>
+    req(`/api/admin/aliases/${encodeURIComponent(alias)}`, { method: "DELETE" }),
+  sessions: () => req<SessionRecord[]>("/api/admin/sessions"),
+  terminateSession: (sessionId: string) =>
+    req(`/api/admin/sessions/${encodeURIComponent(sessionId)}/terminate`, {
+      method: "POST",
+    }),
+  logs: () => req<AuditLogRecord[]>("/api/admin/logs"),
+  schema: () => req<{ sql: string; subdomain: string }>("/api/admin/schema"),
+};

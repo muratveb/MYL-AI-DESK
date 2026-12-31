@@ -1,0 +1,28 @@
+[package]
+name = "desk-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "myl-desk-server"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+desk-core.workspace = true
+desk-crypto.workspace = true
+getrandom.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

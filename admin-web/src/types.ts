@@ -1,0 +1,61 @@
+export interface DeviceRecord {
+  device_id: string;
+  endpoint_id: string;
+  hostname: string;
+  alias: string | null;
+  os: string;
+  app_version: string;
+  banned: boolean;
+  ban_reason: string | null;
+  active_in: number;
+  active_out: number;
+  first_seen_ms: number;
+  last_seen_ms: number;
+  online: boolean;
+}
+
+export interface AliasRecord {
+  alias: string;
+  device_id: string;
+  endpoint_id: string;
+  recovery_count: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface SessionRecord {
+  session_id: string;
+  caller_device_id: string;
+  caller_alias: string | null;
+  host_device_id: string;
+  host_alias: string | null;
+  transport: string;
+  status: string;
+  started_at_ms: number;
+  ended_at_ms: number | null;
+  duration_secs: number;
+}
+
+export interface AuditLogRecord {
+  id: number;
+  event_type: string;
+  actor: string;
+  target: string;
+  details: string;
+  created_at_ms: number;
+}
+
+export interface OverviewStats {
+  db_mode: string;
+  online_devices: number;
+  total_devices: number;
+  banned_devices: number;
+  active_sessions: number;
+  total_sessions: number;
+  total_aliases: number;
+  avg_session_secs: number;
+  hourly_sessions: Array<{ hour_label: string; count: number }>;
+  os_breakdown: Array<{ label: string; count: number }>;
+  transport_breakdown: Array<{ label: string; count: number }>;
+  recent_logs: AuditLogRecord[];
+}

@@ -92,17 +92,43 @@ pub async fn connect_to_peer(
     })?;
 
     let dir = state.directory.lock().await.clone();
+    let registry_url = state.current_settings().registry_url;
 
+    // Resolution order: 1) LAN cache (<10ms) -> 2) Registry DB -> 3) Pkarr DHT
     let (endpoint_id_hex, resolved_device_id, mut transport) =
-        DeskEndpoint::resolve_target(&target, &lan, dir.as_ref())
-            .await
-            .map_err(|e| ConnectErrorPayload {
-                code: "not_found".into(),
-                message: e.to_string(),
-                old_fingerprint: None,
-                new_fingerprint: None,
-                new_endpoint_id: None,
-            })?;
+        match DeskEndpoint::resolve_target(&target, &lan, None).await {
+            Ok(found) => found,
+            Err(_) => {
+                if let Some(reg_peer) =
+                    crate::registry::resolve_target(&registry_url, &target_input).await
+                {
+                    if reg_peer.banned {
+                        return Err(ConnectErrorPayload {
+                            code: "banned".into(),
+                            message: "Bu cihaz yönetici tarafından engellenmiş.".into(),
+                            old_fingerprint: None,
+                            new_fingerprint: None,
+                            new_endpoint_id: None,
+                        });
+                    }
+                    (
+                        reg_peer.endpoint_id,
+                        Some(reg_peer.device_id),
+                        TransportKind::P2p,
+                    )
+                } else {
+                    DeskEndpoint::resolve_target(&target, &lan, dir.as_ref())
+                        .await
+                        .map_err(|e| ConnectErrorPayload {
+                            code: "not_found".into(),
+                            message: e.to_string(),
+                            old_fingerprint: None,
+                            new_fingerprint: None,
+                            new_endpoint_id: None,
+                        })?
+                }
+            }
+        };
 
     let new_fp = hex::decode(&endpoint_id_hex)
         .map(|b| safety_fingerprint_from_pubkey(&b))
@@ -289,6 +315,48 @@ pub async fn connect_to_peer(
     );
 
     let session_id = Uuid::new_v4().to_string();
+    let session_started_at = Instant::now();
+    let (caller_id_tel, caller_alias_tel) = {
+        let id = state.identity.read().unwrap();
+        (
+            id.device_id.as_str().to_string(),
+            id.alias.as_ref().map(|a| a.to_string()),
+        )
+    };
+    let transport_label = match transport {
+        TransportKind::Lan => "lan",
+        TransportKind::Relay => "relay",
+        TransportKind::P2p => "p2p",
+    }
+    .to_string();
+    {
+        let reg_url = registry_url.clone();
+        let sid = session_id.clone();
+        let h_id = host_id.clone();
+        let h_al = host_alias.clone();
+        let tr = transport_label.clone();
+        let c_id = caller_id_tel.clone();
+        let c_al = caller_alias_tel.clone();
+        tokio::spawn(async move {
+            crate::registry::report_session_event(
+                reg_url,
+                crate::registry::SessionEventPayload {
+                    session_id: sid,
+                    event: "started".into(),
+                    caller_device_id: c_id,
+                    caller_alias: c_al,
+                    host_device_id: h_id,
+                    host_alias: h_al,
+                    transport: tr,
+                    duration_secs: 0,
+                },
+            )
+            .await;
+        });
+    }
+    let reg_url_end = registry_url.clone();
+    let host_id_end = host_id.clone();
+    let host_alias_end = host_alias.clone();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(128);
     let rtt_shared = Arc::new(Mutex::new(0u64));
     let fps_shared = Arc::new(Mutex::new(0f32));
@@ -399,6 +467,20 @@ pub async fn connect_to_peer(
         stats_task.abort();
 
         state_task.client_sessions.lock().await.remove(&sid_task);
+        let dur_secs = session_started_at.elapsed().as_secs();
+        tokio::spawn(crate::registry::report_session_event(
+            reg_url_end,
+            crate::registry::SessionEventPayload {
+                session_id: sid_task.clone(),
+                event: "ended".into(),
+                caller_device_id: caller_id_tel,
+                caller_alias: caller_alias_tel,
+                host_device_id: host_id_end,
+                host_alias: host_alias_end,
+                transport: transport_label,
+                duration_secs: dur_secs,
+            },
+        ));
         let _ = app_task.emit(
             "session-closed",
             SessionClosedEvent {

@@ -1,5 +1,7 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
+import { api } from "../api";
 import type {
+  AliasCheckResult,
   AppSettings,
   ConnectErrorPayload,
   IdentityView,
@@ -11,96 +13,408 @@ import type {
   TrustedPeer,
 } from "../types";
 import { dict } from "../i18n";
-import { IconLogo, IconShield, IconTrash, IconX } from "./Icons";
+import { IconCopy, IconLogo, IconShield, IconTrash, IconX } from "./Icons";
 
-/* First-run / edit Alias Modal */
+function formatKey64(raw: string): string[] {
+  const clean = raw.replace(/[\s_-]/g, "");
+  return [
+    clean.slice(0, 16),
+    clean.slice(16, 32),
+    clean.slice(32, 48),
+    clean.slice(48, 64),
+  ].filter(Boolean);
+}
+
+/* First-run / edit Alias Modal with Live Availability Check & 64-char Recovery Key */
 export const AliasModal: React.FC<{
   identity: IdentityView;
   isFirstRun: boolean;
-  onSave: (alias: string) => Promise<string | null>;
+  onClaimed: (identity: IdentityView) => void;
+  onRecovered: (identity: IdentityView) => void;
   onSkip: () => void;
-}> = ({ identity, isFirstRun, onSave, onSkip }) => {
+}> = ({ identity, isFirstRun, onClaimed, onRecovered, onSkip }) => {
+  const [mode, setMode] = useState<"claim" | "recover">("claim");
+
+  // Claim state
   const [name, setName] = useState(
     identity.alias ? identity.alias.split("@")[0] : "",
   );
+  const [check, setCheck] = useState<AliasCheckResult | null>(null);
+  const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [claimedKey, setClaimedKey] = useState<{
+    alias: string;
+    key: string;
+    identity: IdentityView;
+  } | null>(null);
+  const [copiedKey, setCopiedKey] = useState(false);
 
-  const submit = async (e: React.FormEvent) => {
+  // Recovery state
+  const [recAlias, setRecAlias] = useState("");
+  const [recKey, setRecKey] = useState("");
+  const [restoreId, setRestoreId] = useState(true);
+  const [recError, setRecError] = useState<string | null>(null);
+  const [recBusy, setRecBusy] = useState(false);
+
+  // Live debounced availability check (AnyDesk-style)
+  useEffect(() => {
+    if (mode !== "claim" || claimedKey) return;
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setCheck(null);
+      setChecking(false);
+      return;
+    }
+    setChecking(true);
+    const timer = setTimeout(async () => {
+      try {
+        const res = await api.checkAliasAvailability(trimmed);
+        setCheck(res);
+      } catch {
+        setCheck({
+          normalized: null,
+          valid: false,
+          available: false,
+          reason: "Kontrol edilemedi.",
+          server_reachable: false,
+        });
+      } finally {
+        setChecking(false);
+      }
+    }, 280);
+    return () => clearTimeout(timer);
+  }, [name, mode, claimedKey]);
+
+  const handleClaim = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!check?.available) return;
     setBusy(true);
     setError(null);
-    const err = await onSave(name);
-    setBusy(false);
-    if (err) setError(err);
+    try {
+      const res = await api.claimAlias(name.trim());
+      setClaimedKey({
+        alias: res.identity.alias || name.trim(),
+        key: res.recovery_key,
+        identity: res.identity,
+      });
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
+  const handleDownloadTxt = () => {
+    if (!claimedKey) return;
+    const grouped = formatKey64(claimedKey.key).join("-");
+    const content = [
+      "MYL AI DESK — 64 HANELİ KURTARMA ANAHTARI",
+      "==========================================",
+      `Takma Ad     : ${claimedKey.alias}`,
+      `16 Haneli ID : ${claimedKey.identity.device_id_formatted}`,
+      `Kurtarma Kodu: ${grouped}`,
+      "",
+      "ÖNEMLİ: Bilgisayarınıza format attığınızda veya başka bir cihaza",
+      "geçtiğinizde bu 64 haneli kodu 'Format Sonrası Kurtar' sekmesine",
+      "girerek aynı @myldesk isminizi geri alabilirsiniz.",
+      "Bu dosyayı güvenli bir yerde saklayın ve kimseyle paylaşmayın.",
+    ].join("\r\n");
+    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `myl-ai-desk-kurtarma-${claimedKey.alias.split("@")[0]}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleRecover = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRecBusy(true);
+    setRecError(null);
+    try {
+      const restored = await api.recoverAlias(recAlias.trim(), recKey.trim(), restoreId);
+      onRecovered(restored);
+    } catch (err) {
+      setRecError(String(err));
+    } finally {
+      setRecBusy(false);
+    }
+  };
+
+  // Post-claim screen showing the 64-character recovery key
+  if (claimedKey) {
+    const groups = formatKey64(claimedKey.key);
+    const groupedText = groups.join("-");
+    return (
+      <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+        <div className="w-full max-w-lg bg-slate-900 border border-emerald-500/40 rounded-2xl p-6 shadow-2xl space-y-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center text-emerald-300">
+              <IconShield className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-semibold text-slate-100">
+                {claimedKey.alias} Adına Kaydedildi!
+              </h2>
+              <p className="text-xs text-slate-400">
+                Format sonrası geri almak için 64 haneli kurtarma anahtarınızı saklayın.
+              </p>
+            </div>
+          </div>
+
+          <div className="bg-amber-950/50 border border-amber-600/40 rounded-xl p-3 text-xs text-amber-200 leading-relaxed">
+            <strong>ÖNEMLİ:</strong> Bu anahtar güvenlik nedeniyle sunucuda düz metin olarak
+            saklanmaz ve <strong>yalnızca bir kez</strong> gösterilir. Bilgisayarınıza format
+            attığınızda aynı <code>@myldesk</code> ismini bu kodla geri alabilirsiniz.
+          </div>
+
+          <div className="bg-slate-950 border border-white/10 rounded-xl p-4 space-y-2">
+            <div className="text-[10px] uppercase tracking-wider text-slate-500">
+              64 Haneli Kurtarma Anahtarınız
+            </div>
+            <div className="grid grid-cols-2 gap-2 font-mono text-sm font-bold text-emerald-300 selectable tracking-wider">
+              {groups.map((g, i) => (
+                <div
+                  key={i}
+                  className="bg-white/[0.03] border border-white/[0.06] rounded-lg px-3 py-2 text-center"
+                >
+                  {g}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(groupedText);
+                  setCopiedKey(true);
+                  setTimeout(() => setCopiedKey(false), 1800);
+                }}
+                className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+              >
+                <IconCopy className="w-3.5 h-3.5" />
+                {copiedKey ? "Kopyalandı!" : "Kopyala"}
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadTxt}
+                className="px-3.5 py-2 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/30 text-sky-300 text-xs font-medium cursor-pointer"
+              >
+                .txt İndir
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => onClaimed(claimedKey.identity)}
+              className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+            >
+              Güvenli Yere Kaydettim, Kapat
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const cleanRecLen = recKey.replace(/[\s_-]/g, "").length;
+
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-      <form
-        onSubmit={submit}
-        className="w-full max-w-md bg-slate-900 border border-slate-700 rounded-xl p-6 shadow-2xl space-y-4"
-      >
+    <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+      <div className="w-full max-w-md bg-slate-900 border border-slate-700/80 rounded-2xl p-6 shadow-2xl space-y-4">
         <div className="flex items-center gap-3">
           <IconLogo className="w-10 h-9" />
           <div>
             <h2 className="text-base font-semibold text-slate-100">
-              {isFirstRun ? "MYL AI DESK'e Hoş Geldiniz" : "Takma Adınızı Düzenleyin"}
+              {isFirstRun ? "MYL AI DESK'e Hoş Geldiniz" : "Takma Ad Yönetimi"}
             </h2>
             <p className="text-xs text-slate-400">
-              16 haneli numaranız hazır. İsterseniz kolay bir isim de seçin.
+              Anlık isim kontrolü ve 64 haneli format kurtarma sistemi.
             </p>
           </div>
         </div>
 
-        <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 text-center">
-          <div className="text-[10px] uppercase tracking-wider text-slate-500">
-            Benzersiz Bağlantı Numaranız
-          </div>
-          <div className="font-mono text-lg font-bold tracking-widest text-sky-300 mt-0.5 selectable">
-            {identity.device_id_formatted}
-          </div>
-        </div>
-
-        <div>
-          <label className="block text-xs font-medium text-slate-300 mb-1.5">
-            Kolay Bağlantı İsmi (İsteğe Bağlı)
-          </label>
-          <div className="flex items-center bg-slate-950 border border-slate-700 rounded-lg overflow-hidden focus-within:border-sky-400">
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="murat"
-              autoFocus
-              className="flex-1 px-3 py-2 bg-transparent text-sm text-slate-100 focus:outline-none"
-            />
-            <span className="px-3 py-2 bg-slate-800/80 text-xs font-mono text-sky-300 border-l border-slate-700">
-              @myldesk
-            </span>
-          </div>
-          <p className="text-[11px] text-slate-500 mt-1">
-            3–32 karakter (a-z, 0-9, nokta, tire, alt tire). Hem numaranız hem bu isim aynı anda çalışır.
-          </p>
-          {error && <p className="text-xs text-red-400 mt-1.5">{error}</p>}
-        </div>
-
-        <div className="flex items-center justify-end gap-2 pt-2">
+        {/* Mode Switcher */}
+        <div className="grid grid-cols-2 p-1 rounded-xl bg-slate-950 border border-white/[0.07] text-xs">
           <button
             type="button"
-            onClick={onSkip}
-            className="px-4 py-2 rounded-lg text-xs text-slate-300 hover:bg-slate-800 cursor-pointer"
+            onClick={() => setMode("claim")}
+            className={`py-1.5 rounded-lg font-medium cursor-pointer transition-colors ${
+              mode === "claim" ? "bg-sky-500/20 text-sky-300" : "text-slate-400 hover:text-slate-200"
+            }`}
           >
-            {isFirstRun ? "Şimdi değil" : "İptal"}
+            Takma Ad Seç
           </button>
           <button
-            type="submit"
-            disabled={busy}
-            className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+            type="button"
+            onClick={() => setMode("recover")}
+            className={`py-1.5 rounded-lg font-medium cursor-pointer transition-colors ${
+              mode === "recover" ? "bg-sky-500/20 text-sky-300" : "text-slate-400 hover:text-slate-200"
+            }`}
           >
-            {busy ? "Kaydediliyor..." : "Kaydet ve Yayınla"}
+            Format Sonrası Kurtar
           </button>
         </div>
-      </form>
+
+        {mode === "claim" ? (
+          <form onSubmit={handleClaim} className="space-y-4">
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 text-center">
+              <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                Benzersiz Bağlantı Numaranız
+              </div>
+              <div className="font-mono text-lg font-bold tracking-widest text-sky-300 mt-0.5 selectable">
+                {identity.device_id_formatted}
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="text-xs font-medium text-slate-300">
+                  Kolay Bağlantı İsmi
+                </label>
+                {/* Live availability badge */}
+                {name.trim().length > 0 && (
+                  <span
+                    className={`text-[11px] font-medium ${
+                      checking
+                        ? "text-slate-400"
+                        : check?.available
+                          ? "text-emerald-400"
+                          : "text-red-400"
+                    }`}
+                  >
+                    {checking
+                      ? "Kontrol ediliyor..."
+                      : check?.available
+                        ? "✓ Bu isim uygun"
+                        : `✕ ${check?.reason || "Uygun değil"}`}
+                  </span>
+                )}
+              </div>
+              <div
+                className={`flex items-center bg-slate-950 border rounded-xl overflow-hidden transition-colors ${
+                  checking
+                    ? "border-slate-600"
+                    : name.trim().length > 0 && check
+                      ? check.available
+                        ? "border-emerald-500/70"
+                        : "border-red-500/70"
+                      : "border-slate-700 focus-within:border-sky-400"
+                }`}
+              >
+                <input
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="murat"
+                  autoFocus
+                  className="flex-1 px-3 py-2.5 bg-transparent text-sm text-slate-100 focus:outline-none"
+                />
+                <span className="px-3 py-2.5 bg-slate-800/80 text-xs font-mono text-sky-300 border-l border-slate-700">
+                  @myldesk
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1.5">
+                3–32 karakter (a-z, 0-9, nokta, tire, alt tire). Kaydettiğinizde size 64 haneli
+                kurtarma kodu verilir.
+              </p>
+              {error && <p className="text-xs text-red-400 mt-1.5">{error}</p>}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={onSkip}
+                className="px-4 py-2 rounded-lg text-xs text-slate-300 hover:bg-slate-800 cursor-pointer"
+              >
+                {isFirstRun ? "Şimdi değil" : "İptal"}
+              </button>
+              <button
+                type="submit"
+                disabled={busy || checking || !check?.available}
+                className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {busy ? "Kaydediliyor..." : "Kaydet ve Yayınla"}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <form onSubmit={handleRecover} className="space-y-3.5">
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1">
+                Eski Takma Adınız
+              </label>
+              <div className="flex items-center bg-slate-950 border border-slate-700 rounded-xl overflow-hidden focus-within:border-sky-400">
+                <input
+                  value={recAlias}
+                  onChange={(e) => setRecAlias(e.target.value)}
+                  placeholder="murat"
+                  required
+                  className="flex-1 px-3 py-2 bg-transparent text-sm text-slate-100 focus:outline-none"
+                />
+                <span className="px-3 py-2 bg-slate-800/80 text-xs font-mono text-sky-300 border-l border-slate-700">
+                  @myldesk
+                </span>
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-xs font-medium text-slate-300">
+                  64 Haneli Kurtarma Anahtarı
+                </label>
+                <span
+                  className={`text-[10px] font-mono ${
+                    cleanRecLen === 64 ? "text-emerald-400" : "text-slate-500"
+                  }`}
+                >
+                  {cleanRecLen} / 64
+                </span>
+              </div>
+              <textarea
+                value={recKey}
+                onChange={(e) => setRecKey(e.target.value)}
+                rows={3}
+                placeholder="XXXXXXXXXXXXXXXX-XXXXXXXXXXXXXXXX-XXXXXXXXXXXXXXXX-XXXXXXXXXXXXXXXX"
+                required
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-400"
+              />
+            </div>
+
+            <label className="flex items-center justify-between gap-3 text-xs text-slate-300 cursor-pointer">
+              <span>Eski 16 haneli numaramı da geri yükle</span>
+              <input
+                type="checkbox"
+                checked={restoreId}
+                onChange={(e) => setRestoreId(e.target.checked)}
+                className="setting-check"
+              />
+            </label>
+
+            {recError && <p className="text-xs text-red-400">{recError}</p>}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={onSkip}
+                className="px-4 py-2 rounded-lg text-xs text-slate-300 hover:bg-slate-800 cursor-pointer"
+              >
+                İptal
+              </button>
+              <button
+                type="submit"
+                disabled={recBusy || cleanRecLen !== 64}
+                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-40"
+              >
+                {recBusy ? "Doğrulanıyor..." : "İsmimi Geri Al"}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
     </div>
   );
 };
@@ -385,6 +699,15 @@ export const SettingsModal: React.FC<{
               <option value="balanced">Dengeli</option>
               <option value="low_bandwidth">Düşük Bant</option>
             </select>
+          </label>
+          <label className="block text-xs space-y-1">
+            <span className="text-slate-400">Kayıt & Admin Sunucusu URL (Registry)</span>
+            <input
+              value={settings.registry_url}
+              onChange={(e) => patch({ registry_url: e.target.value })}
+              placeholder="https://mylaidesk.muratyalcin.com.tr"
+              className="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-slate-100 font-mono"
+            />
           </label>
         </section>
 

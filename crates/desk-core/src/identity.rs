@@ -182,6 +182,40 @@ impl ConnectTarget {
     }
 }
 
+pub const RECOVERY_KEY_LEN: usize = 64;
+const RECOVERY_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// Generates a cryptographically random 64-character unambiguous alphanumeric recovery key.
+pub fn generate_recovery_key_64() -> Result<String, IdentityError> {
+    let mut bytes = [0u8; RECOVERY_KEY_LEN];
+    getrandom::fill(&mut bytes).map_err(|e| IdentityError::RandomFailure(e.to_string()))?;
+    let mut out = String::with_capacity(RECOVERY_KEY_LEN);
+    for b in bytes {
+        let idx = (b as usize) % RECOVERY_ALPHABET.len();
+        out.push(RECOVERY_ALPHABET[idx] as char);
+    }
+    Ok(out)
+}
+
+/// Strips spaces, dashes, and line breaks so pasted/grouped recovery keys normalize cleanly.
+pub fn normalize_recovery_key(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .collect()
+}
+
+/// Formats a 64-character recovery key into 4 lines / groups of 16 characters separated by spaces.
+pub fn format_recovery_key(raw: &str) -> String {
+    let clean = normalize_recovery_key(raw);
+    clean
+        .as_bytes()
+        .chunks(16)
+        .map(|chunk| std::str::from_utf8(chunk).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
 /// Computes a human-friendly 6-char uppercase fingerprint (`XXX-XXX`) from a 32-byte public key.
 pub fn safety_fingerprint_from_pubkey(pubkey_bytes: &[u8]) -> String {
     let hash = blake3::hash(pubkey_bytes);
@@ -281,5 +315,17 @@ mod tests {
         let fp = safety_fingerprint_from_pubkey(&[1u8; 32]);
         assert_eq!(fp.len(), 7);
         assert_eq!(fp.as_bytes()[3], b'-');
+    }
+
+    #[test]
+    fn recovery_key_generation_and_normalization() {
+        let k1 = generate_recovery_key_64().unwrap();
+        let k2 = generate_recovery_key_64().unwrap();
+        assert_eq!(k1.len(), 64);
+        assert_eq!(k2.len(), 64);
+        assert_ne!(k1, k2);
+        let formatted = format_recovery_key(&k1);
+        assert_eq!(normalize_recovery_key(&formatted), k1);
+        assert_eq!(formatted.split('-').count(), 4);
     }
 }

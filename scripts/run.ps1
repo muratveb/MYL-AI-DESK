@@ -1,9 +1,21 @@
 param(
-    [string]$Profile = ""
+    [string]$Profile = "",
+    [switch]$WithServer
 )
 
 $ErrorActionPreference = "Stop"
 $exe = "$env:LOCALAPPDATA\myl-ai-desk-target\release\myl-ai-desk.exe"
+$srv = "$env:LOCALAPPDATA\myl-ai-desk-target\release\myl-desk-server.exe"
+$root = Split-Path -Parent $PSScriptRoot
+
+if ($WithServer -and (Test-Path $srv)) {
+    $running = Get-Process -Name "myl-desk-server" -ErrorAction SilentlyContinue
+    if (-not $running) {
+        Write-Host "Starting local MYL AI DESK Server & Admin Panel at http://127.0.0.1:8787 ..." -ForegroundColor Cyan
+        Start-Process -FilePath $srv -WorkingDirectory $root
+        Start-Sleep -Seconds 1
+    }
+}
 
 if (-not (Test-Path $exe)) {
     Write-Host "Release executable not found, building MYL AI DESK..." -ForegroundColor Cyan
@@ -12,7 +24,6 @@ if (-not (Test-Path $exe)) {
     $env:PATH = "$mingwBin;$cargoBin;$env:PATH"
     $env:CC = "gcc"
     $env:AR = "ar"
-    $root = Split-Path -Parent $PSScriptRoot
     Push-Location $root
     try {
         npm --prefix ui run build

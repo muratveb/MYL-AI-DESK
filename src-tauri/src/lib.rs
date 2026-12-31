@@ -1,6 +1,7 @@
 pub mod client;
 pub mod commands;
 pub mod host;
+pub mod registry;
 pub mod state;
 
 use std::path::PathBuf;
@@ -97,6 +98,9 @@ pub fn run() {
             commands::lock_vault,
             commands::set_master_password,
             commands::set_alias,
+            commands::check_alias_availability,
+            commands::claim_alias,
+            commands::recover_alias,
             commands::dismiss_alias_prompt,
             commands::update_settings,
             commands::set_unattended_password,

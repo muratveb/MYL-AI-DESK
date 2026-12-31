@@ -444,23 +444,29 @@ export default function App() {
         <AliasModal
           identity={boot.identity}
           isFirstRun={!boot.settings.alias_prompt_done && !boot.identity.alias}
-          onSave={async (raw) => {
-            try {
-              const identity = await api.setAlias(raw);
-              setBoot((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      identity,
-                      settings: { ...prev.settings, alias_prompt_done: true },
-                    }
-                  : prev,
-              );
-              setShowAliasModal(false);
-              return null;
-            } catch (e) {
-              return String(e);
-            }
+          onClaimed={(identity) => {
+            setBoot((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    identity,
+                    settings: { ...prev.settings, alias_prompt_done: true },
+                  }
+                : prev,
+            );
+            setShowAliasModal(false);
+          }}
+          onRecovered={(identity) => {
+            setBoot((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    identity,
+                    settings: { ...prev.settings, alias_prompt_done: true },
+                  }
+                : prev,
+            );
+            setShowAliasModal(false);
           }}
           onSkip={() => {
             void api.dismissAliasPrompt();

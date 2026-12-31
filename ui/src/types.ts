@@ -69,6 +69,21 @@ export interface AppSettings {
   unattended_password_hash: string | null;
   alias_prompt_done: boolean;
   lan_discovery_enabled: boolean;
+  registry_url: string;
+}
+
+export interface AliasCheckResult {
+  normalized: string | null;
+  valid: boolean;
+  available: boolean;
+  reason: string | null;
+  server_reachable: boolean;
+}
+
+export interface ClaimAliasResponse {
+  identity: IdentityView;
+  recovery_key: string;
+  claimed_at_ms: number;
 }
 
 export interface NetworkPeerView {

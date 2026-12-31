@@ -6,6 +6,7 @@ members = [
     "crates/desk-capture",
     "crates/desk-input",
     "crates/desk-net",
+    "crates/desk-server",
     "src-tauri",
 ]
 
@@ -47,6 +48,12 @@ zeroize = { version = "1", features = ["derive"] }
 iroh = "1.7"
 pkarr = { version = "9.0", default-features = false, features = ["full-client"] }
 socket2 = "0.6"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+
+# Registry / Admin server
+axum = "0.8"
+tower-http = { version = "0.7", features = ["cors", "fs"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # Media & clipboard
 jpeg-encoder = "0.7"

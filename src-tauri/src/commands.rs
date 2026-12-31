@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use desk_core::{
-    AppSettings, ControlMessage, DeviceAlias, Folder, InputEvent, QualityPreset, RecentSession,
-    SavedDevice, TrustedPeer,
+    AppSettings, ControlMessage, DeviceAlias, DeviceId, Folder, InputEvent, QualityPreset,
+    RecentSession, SavedDevice, TrustedPeer,
 };
 use desk_crypto::{VaultMode, decrypt_vault, hash_unattended_password};
 use serde::Serialize;
@@ -156,6 +156,101 @@ pub async fn set_alias(
 
     if let Some(lan) = state.lan.lock().await.as_ref() {
         lan.update_alias(parsed.map(|a| a.to_string()));
+    }
+    let state_pub = Arc::clone(&state);
+    tokio::spawn(async move {
+        state_pub.publish_directory_now().await;
+    });
+
+    Ok(make_identity_view(&state))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClaimAliasResponse {
+    pub identity: IdentityView,
+    pub recovery_key: String,
+    pub claimed_at_ms: u64,
+}
+
+#[tauri::command]
+pub async fn check_alias_availability(
+    name: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::registry::AliasCheckResult, String> {
+    let url = state.current_settings().registry_url;
+    let device_id = state.identity.read().unwrap().device_id.as_str().to_string();
+    Ok(crate::registry::check_alias(&url, &name, &device_id).await)
+}
+
+#[tauri::command]
+pub async fn claim_alias(
+    name: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ClaimAliasResponse, String> {
+    let normalized = DeviceAlias::normalize(&name).map_err(|e| e.to_string())?;
+    let url = state.current_settings().registry_url;
+    let (device_id, endpoint_id, hostname) = {
+        let id = state.identity.read().unwrap();
+        (
+            id.device_id.as_str().to_string(),
+            id.endpoint_id.clone(),
+            id.hostname.clone(),
+        )
+    };
+
+    let res =
+        crate::registry::claim_alias(&url, normalized.as_str(), &device_id, &endpoint_id, &hostname)
+            .await?;
+
+    state.update_alias_and_persist(Some(normalized.clone()))?;
+    if let Some(lan) = state.lan.lock().await.as_ref() {
+        lan.update_alias(Some(normalized.to_string()));
+    }
+    let state_pub = Arc::clone(&state);
+    tokio::spawn(async move {
+        state_pub.publish_directory_now().await;
+    });
+
+    Ok(ClaimAliasResponse {
+        identity: make_identity_view(&state),
+        recovery_key: res.recovery_key,
+        claimed_at_ms: res.claimed_at_ms,
+    })
+}
+
+#[tauri::command]
+pub async fn recover_alias(
+    alias: String,
+    recovery_key: String,
+    restore_device_id: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<IdentityView, String> {
+    let normalized = DeviceAlias::normalize(&alias).map_err(|e| e.to_string())?;
+    let url = state.current_settings().registry_url;
+    let (device_id, endpoint_id) = {
+        let id = state.identity.read().unwrap();
+        (id.device_id.as_str().to_string(), id.endpoint_id.clone())
+    };
+
+    let res = crate::registry::recover_alias(
+        &url,
+        normalized.as_str(),
+        &recovery_key,
+        &endpoint_id,
+        &device_id,
+        restore_device_id,
+    )
+    .await?;
+
+    let restored_did = if restore_device_id {
+        DeviceId::parse(&res.restored_device_id).ok()
+    } else {
+        None
+    };
+    state.restore_identity_from_recovery(normalized.clone(), restored_did)?;
+
+    if let Some(lan) = state.lan.lock().await.as_ref() {
+        lan.update_alias(Some(normalized.to_string()));
     }
     let state_pub = Arc::clone(&state);
     tokio::spawn(async move {

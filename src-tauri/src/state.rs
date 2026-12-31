@@ -458,7 +458,73 @@ impl AppState {
         }
         self.emit_network_status(&app);
 
-        // 3. Initialize serverless global Pkarr DHT directory & republish periodically.
+        // 3. Lightweight 30s heartbeat loop to registry server (supports remote session termination).
+        let hb_state = Arc::clone(&self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            loop {
+                let settings = hb_state.current_settings();
+                if !settings.registry_url.trim().is_empty() {
+                    let (device_id, eid, hostname, alias) = {
+                        let id = hb_state.identity.read().unwrap();
+                        (
+                            id.device_id.as_str().to_string(),
+                            id.endpoint_id.clone(),
+                            id.hostname.clone(),
+                            id.alias.as_ref().map(|a| a.to_string()),
+                        )
+                    };
+                    let host_ids: Vec<String> = hb_state
+                        .host_sessions
+                        .lock()
+                        .await
+                        .keys()
+                        .cloned()
+                        .collect();
+                    let client_ids: Vec<String> = hb_state
+                        .client_sessions
+                        .lock()
+                        .await
+                        .keys()
+                        .cloned()
+                        .collect();
+                    let mut all_ids = host_ids.clone();
+                    all_ids.extend(client_ids.clone());
+
+                    if let Some(reply) = crate::registry::send_heartbeat(
+                        &settings.registry_url,
+                        crate::registry::HeartbeatPayload {
+                            device_id,
+                            endpoint_id: eid,
+                            hostname,
+                            alias,
+                            os: crate::registry::current_os_name().to_string(),
+                            app_version: env!("CARGO_PKG_VERSION").to_string(),
+                            active_in: host_ids.len() as i64,
+                            active_out: client_ids.len() as i64,
+                            active_session_ids: all_ids,
+                        },
+                    )
+                    .await
+                    {
+                        for sid in reply.terminate_sessions {
+                            if let Some(tx) = hb_state.host_sessions.lock().await.remove(&sid) {
+                                let _ = tx.send(true);
+                            }
+                            if let Some(cs) = hb_state.client_sessions.lock().await.remove(&sid) {
+                                let _ = cs.control_tx.try_send(desk_core::ControlMessage::Disconnect {
+                                    reason: "Oturum yönetici tarafından sonlandırıldı.".into(),
+                                });
+                                cs.abort_handle.abort();
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        // 4. Initialize serverless global Pkarr DHT directory & republish periodically.
         match DirectoryService::new() {
             Ok(dir) => {
                 *self.directory.lock().await = Some(dir);
@@ -490,6 +556,29 @@ impl AppState {
                 .write()
                 .map_err(|_| "Identity lock error".to_string())?;
             id.alias = alias;
+        }
+        self.save_identity()?;
+        if let Ok(mut v) = self.vault.write() {
+            v.data.settings.alias_prompt_done = true;
+        }
+        let _ = self.save_vault();
+        Ok(())
+    }
+
+    pub fn restore_identity_from_recovery(
+        &self,
+        alias: DeviceAlias,
+        restored_device_id: Option<DeviceId>,
+    ) -> Result<(), String> {
+        {
+            let mut id = self
+                .identity
+                .write()
+                .map_err(|_| "Identity lock error".to_string())?;
+            id.alias = Some(alias);
+            if let Some(did) = restored_device_id {
+                id.device_id = did;
+            }
         }
         self.save_identity()?;
         if let Ok(mut v) = self.vault.write() {

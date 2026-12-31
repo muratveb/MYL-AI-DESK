@@ -1,0 +1,263 @@
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .build()
+        .unwrap_or_default()
+}
+
+fn base(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AliasCheckResult {
+    pub normalized: Option<String>,
+    pub valid: bool,
+    pub available: bool,
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub server_reachable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimAliasResult {
+    pub alias: String,
+    pub recovery_key: String,
+    pub claimed_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverAliasResult {
+    pub alias: String,
+    pub restored_device_id: String,
+    pub recovered_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegistryResolvedPeer {
+    pub device_id: String,
+    pub alias: Option<String>,
+    pub endpoint_id: String,
+    #[serde(default)]
+    pub banned: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HeartbeatPayload {
+    pub device_id: String,
+    pub endpoint_id: String,
+    pub hostname: String,
+    pub alias: Option<String>,
+    pub os: String,
+    pub app_version: String,
+    pub active_in: i64,
+    pub active_out: i64,
+    pub active_session_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HeartbeatReply {
+    pub banned: bool,
+    pub ban_reason: Option<String>,
+    #[serde(default)]
+    pub terminate_sessions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionEventPayload {
+    pub session_id: String,
+    pub event: String,
+    pub caller_device_id: String,
+    pub caller_alias: Option<String>,
+    pub host_device_id: String,
+    pub host_alias: Option<String>,
+    pub transport: String,
+    pub duration_secs: u64,
+}
+
+pub fn current_os_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    return "windows";
+    #[cfg(target_os = "macos")]
+    return "macos";
+    #[cfg(target_os = "linux")]
+    return "linux";
+}
+
+pub async fn check_alias(registry_url: &str, name: &str, device_id: &str) -> AliasCheckResult {
+    let b = base(registry_url);
+    if b.is_empty() {
+        return AliasCheckResult {
+            normalized: None,
+            valid: false,
+            available: false,
+            reason: Some("Kayıt sunucusu adresi ayarlı değil.".into()),
+            server_reachable: false,
+        };
+    }
+    let url = reqwest::Url::parse_with_params(
+        &format!("{b}/api/v1/aliases/check"),
+        &[("name", name), ("device_id", device_id)],
+    )
+    .map_err(|e| e.to_string());
+    let Ok(url) = url else {
+        return AliasCheckResult {
+            normalized: None,
+            valid: false,
+            available: false,
+            reason: Some("Geçersiz kayıt sunucusu adresi.".into()),
+            server_reachable: false,
+        };
+    };
+    let resp = http_client().get(url).send().await;
+    match resp {
+        Ok(r) if r.status().is_success() => match r.json::<AliasCheckResult>().await {
+            Ok(mut data) => {
+                data.server_reachable = true;
+                data
+            }
+            Err(e) => AliasCheckResult {
+                normalized: None,
+                valid: false,
+                available: false,
+                reason: Some(format!("Sunucu yanıtı okunamadı: {e}")),
+                server_reachable: false,
+            },
+        },
+        Ok(r) => AliasCheckResult {
+            normalized: None,
+            valid: false,
+            available: false,
+            reason: Some(format!("Sunucu hatası: HTTP {}", r.status())),
+            server_reachable: true,
+        },
+        Err(_) => AliasCheckResult {
+            normalized: None,
+            valid: false,
+            available: false,
+            reason: Some("Kayıt sunucusuna ulaşılamıyor (çevrimdışı).".into()),
+            server_reachable: false,
+        },
+    }
+}
+
+pub async fn claim_alias(
+    registry_url: &str,
+    alias: &str,
+    device_id: &str,
+    endpoint_id: &str,
+    hostname: &str,
+) -> Result<ClaimAliasResult, String> {
+    let b = base(registry_url);
+    if b.is_empty() {
+        return Err("Kayıt sunucusu adresi ayarlı değil.".into());
+    }
+    let resp = http_client()
+        .post(format!("{b}/api/v1/aliases/claim"))
+        .json(&serde_json::json!({
+            "alias": alias,
+            "device_id": device_id,
+            "endpoint_id": endpoint_id,
+            "hostname": hostname,
+            "os": current_os_name(),
+            "app_version": env!("CARGO_PKG_VERSION"),
+        }))
+        .send()
+        .await
+        .map_err(|_| "Kayıt sunucusuna bağlanılamadı. Sunucunun çalıştığından emin olun.".to_string())?;
+    if !resp.status().is_success() {
+        let err_val: serde_json::Value = resp.json().await.unwrap_or_default();
+        return Err(err_val["error"]
+            .as_str()
+            .unwrap_or("Takma ad kaydedilemedi.")
+            .to_string());
+    }
+    resp.json::<ClaimAliasResult>()
+        .await
+        .map_err(|e| format!("Sunucu yanıtı okunamadı: {e}"))
+}
+
+pub async fn recover_alias(
+    registry_url: &str,
+    alias: &str,
+    recovery_key: &str,
+    new_endpoint_id: &str,
+    new_device_id: &str,
+    restore_original_device_id: bool,
+) -> Result<RecoverAliasResult, String> {
+    let b = base(registry_url);
+    if b.is_empty() {
+        return Err("Kayıt sunucusu adresi ayarlı değil.".into());
+    }
+    let resp = http_client()
+        .post(format!("{b}/api/v1/aliases/recover"))
+        .json(&serde_json::json!({
+            "alias": alias,
+            "recovery_key": recovery_key,
+            "new_endpoint_id": new_endpoint_id,
+            "new_device_id": new_device_id,
+            "restore_original_device_id": restore_original_device_id,
+        }))
+        .send()
+        .await
+        .map_err(|_| "Kayıt sunucusuna bağlanılamadı.".to_string())?;
+    if !resp.status().is_success() {
+        let err_val: serde_json::Value = resp.json().await.unwrap_or_default();
+        return Err(err_val["error"]
+            .as_str()
+            .unwrap_or("Kurtarma işlemi başarısız oldu.")
+            .to_string());
+    }
+    resp.json::<RecoverAliasResult>()
+        .await
+        .map_err(|e| format!("Sunucu yanıtı okunamadı: {e}"))
+}
+
+pub async fn resolve_target(registry_url: &str, target: &str) -> Option<RegistryResolvedPeer> {
+    let b = base(registry_url);
+    if b.is_empty() {
+        return None;
+    }
+    let resp = http_client()
+        .get(format!("{b}/api/v1/resolve/{}", target.trim()))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<RegistryResolvedPeer>().await.ok()
+}
+
+pub async fn send_heartbeat(registry_url: &str, payload: HeartbeatPayload) -> Option<HeartbeatReply> {
+    let b = base(registry_url);
+    if b.is_empty() {
+        return None;
+    }
+    let resp = http_client()
+        .post(format!("{b}/api/v1/heartbeat"))
+        .json(&payload)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<HeartbeatReply>().await.ok()
+}
+
+pub async fn report_session_event(registry_url: String, payload: SessionEventPayload) {
+    let b = base(&registry_url);
+    if b.is_empty() {
+        return;
+    }
+    let _ = http_client()
+        .post(format!("{b}/api/v1/sessions/event"))
+        .json(&payload)
+        .send()
+        .await;
+}

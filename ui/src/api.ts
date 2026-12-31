@@ -1,7 +1,9 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
+  AliasCheckResult,
   AppSettings,
   BootstrapState,
+  ClaimAliasResponse,
   IdentityView,
   InputEvent,
   NetworkPeerView,
@@ -19,6 +21,16 @@ export const api = {
   setMasterPassword: (newPassword: string) =>
     invoke<void>("set_master_password", { newPassword }),
   setAlias: (alias: string) => invoke<IdentityView>("set_alias", { alias }),
+  checkAliasAvailability: (name: string) =>
+    invoke<AliasCheckResult>("check_alias_availability", { name }),
+  claimAlias: (name: string) =>
+    invoke<ClaimAliasResponse>("claim_alias", { name }),
+  recoverAlias: (alias: string, recoveryKey: string, restoreDeviceId: boolean) =>
+    invoke<IdentityView>("recover_alias", {
+      alias,
+      recoveryKey,
+      restoreDeviceId,
+    }),
   dismissAliasPrompt: () => invoke<void>("dismiss_alias_prompt"),
   updateSettings: (settings: AppSettings) =>
     invoke<AppSettings>("update_settings", { settings }),

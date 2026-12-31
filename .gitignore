@@ -7,11 +7,18 @@ Cargo.lock
 /ui/node_modules
 /ui/dist
 /ui/*.tsbuildinfo
+/admin-web/node_modules
+/admin-web/dist
+/admin-web/*.tsbuildinfo
 /node_modules
 
-# Local encrypted vaults / test data dirs
+# Local encrypted vaults / databases / test data dirs
 *.myldesk
 *.vault
+*.db
+*.db-shm
+*.db-wal
+/data
 .data-test*
 /test-data*
 
