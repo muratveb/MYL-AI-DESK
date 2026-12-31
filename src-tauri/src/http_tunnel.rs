@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::client::{ClientSession, ConnectErrorPayload, SessionClosedEvent, SessionStarted, SessionStatsEvent};
 use crate::host::{HostSessionEvent, IncomingRequestPayload};
 use crate::registry::http_client;
-use crate::state::{AppState, IncomingDecision, now_ms};
+use crate::state::{AppState, IncomingDecision};
 
 fn base_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
@@ -27,6 +27,8 @@ fn base_url(url: &str) -> String {
 #[derive(Debug, Deserialize)]
 struct PollResponse {
     pending: Option<PendingTunnel>,
+    #[serde(default)]
+    unread_messages: Vec<crate::registry::AdminMessage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,10 +69,14 @@ struct TunnelEventsResponse {
     events: Vec<ControlMessage>,
 }
 
-/// Polls `https://muratyalcin.com.tr/mylaidesk/api/v1/tunnel/poll` for incoming HTTPS-443 sessions.
-/// Allows hospital/corporate PCs behind strict firewalls to accept remote connections with zero UDP!
+/// Polls `https://muratyalcin.com.tr/mylaidesk/api/v1/tunnel/poll` for incoming HTTPS-443 sessions
+/// and unread Admin -> User messages.
 pub async fn run_tunnel_host_loop(state: Arc<AppState>, app: AppHandle) {
     info!("HTTPS-443 tunnel host listener started");
+    let poll_client = desk_net::build_http_client(Duration::from_secs(7))
+        .unwrap_or_else(|_| http_client());
+    let mut last_seen_msg_id: i64 = 0;
+
     loop {
         let reg_url = base_url(&state.current_settings().registry_url);
         if reg_url.is_empty() {
@@ -80,27 +86,47 @@ pub async fn run_tunnel_host_loop(state: Arc<AppState>, app: AppHandle) {
         let device_id = state.identity.read().unwrap().device_id.as_str().to_string();
         let url = format!("{reg_url}/api/v1/tunnel/poll?device_id={device_id}");
 
-        let ok_resp = http_client()
-            .get(&url)
-            .timeout(Duration::from_secs(6))
-            .send()
-            .await;
+        let ok_resp = poll_client.get(&url).send().await;
 
         match ok_resp {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(parsed) = resp.json::<PollResponse>().await
-                    && let Some(pending) = parsed.pending
-                {
-                    let st_c = Arc::clone(&state);
-                    let app_c = app.clone();
-                    let reg_c = reg_url.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = handle_tunnel_session(reg_c, pending, st_c, app_c).await {
-                            warn!("HTTPS tunnel host session ended: {e}");
+                if let Ok(parsed) = resp.json::<PollResponse>().await {
+                    if let Some(pending) = parsed.pending {
+                        let st_c = Arc::clone(&state);
+                        let app_c = app.clone();
+                        let reg_c = reg_url.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = handle_tunnel_session(reg_c, pending, st_c, app_c).await {
+                                warn!("HTTPS tunnel host session ended: {e}");
+                            }
+                        });
+                    }
+                    if !parsed.unread_messages.is_empty() {
+                        let new_msgs: Vec<crate::registry::AdminMessage> = parsed
+                            .unread_messages
+                            .into_iter()
+                            .filter(|m| m.id > last_seen_msg_id)
+                            .collect();
+                        if let Some(max_id) = new_msgs.iter().map(|m| m.id).max() {
+                            last_seen_msg_id = max_id;
+                            {
+                                use tauri::Manager;
+                                if let Some(w) = app.get_webview_window("main") {
+                                    let _ = w.unminimize();
+                                    let _ = w.show();
+                                    let _ = w.set_focus();
+                                }
+                            }
+                            let _ = app.emit("admin-message", &new_msgs);
+                            let reg_ack = reg_url.clone();
+                            let dev_ack = device_id.clone();
+                            tokio::spawn(async move {
+                                crate::registry::ack_admin_messages(&reg_ack, &dev_ack, max_id).await;
+                            });
                         }
-                    });
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(1400)).await;
+                tokio::time::sleep(Duration::from_millis(1200)).await;
             }
             _ => {
                 tokio::time::sleep(Duration::from_secs(4)).await;
@@ -238,7 +264,7 @@ async fn handle_tunnel_session(
         }))
         .send()
         .await
-        .map_err(|e| format!("Tünel yanıtı gönderilemedi: {e}"))?;
+        .map_err(|e| format!("Tünel yanıtı gönderilemedi: {}", desk_net::format_error_chain(&e)))?;
     if !resp.status().is_success() {
         return Err(format!("Tünel yanıt HTTP {}", resp.status()));
     }
@@ -269,37 +295,52 @@ async fn handle_tunnel_session(
     );
 
     let active_monitor = Arc::new(RwLock::new(0usize));
-    let active_quality = Arc::new(RwLock::new(QualityPreset::Balanced));
+    let active_quality = Arc::new(RwLock::new(QualityPreset::Auto));
     let active_bounds = Arc::new(RwLock::new(initial_bounds));
 
-    // Frame upload task (~8-10 FPS over HTTPS 443, very smooth and low CPU/bandwidth)
-    let f_reg = reg_url.clone();
-    let f_tid = req.tunnel_id.clone();
-    let mut f_stop = stop_rx.clone();
-    let f_mon = Arc::clone(&active_monitor);
-    let f_qual = Arc::clone(&active_quality);
-    let f_bounds = Arc::clone(&active_bounds);
-    let frame_task = tokio::spawn(async move {
+    // Pipelined capture + concurrent upload via watch channel (latest frame wins, zero lag buildup!)
+    let (frame_tx, mut frame_rx) =
+        watch::channel::<Option<Arc<desk_capture::CapturedFrame>>>(None);
+    let mut cap_stop = stop_rx.clone();
+    let cap_mon = Arc::clone(&active_monitor);
+    let cap_qual = Arc::clone(&active_quality);
+    let cap_bounds = Arc::clone(&active_bounds);
+    let capture_task = tokio::spawn(async move {
         let mut cap = capturer;
         let mut last_hash: Option<[u8; 32]> = None;
         let mut last_sent = Instant::now() - Duration::from_secs(10);
-        let mut seq = 0u64;
+        let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
 
         loop {
-            if *f_stop.borrow() {
+            if *cap_stop.borrow() {
                 break;
             }
-            let mon_idx = *f_mon.read().await;
-            let qual = *f_qual.read().await;
-            let min_interval = match qual {
-                QualityPreset::High => Duration::from_millis(120),
-                QualityPreset::LowBandwidth => Duration::from_millis(250),
-                _ => Duration::from_millis(150),
+            let mon_idx = *cap_mon.read().await;
+            let qual = *cap_qual.read().await;
+            let (enc_qual, max_w, min_interval) = match qual {
+                QualityPreset::High => (QualityPreset::High, Some(1600), Duration::from_millis(55)),
+                QualityPreset::Balanced => {
+                    (QualityPreset::Balanced, Some(1280), Duration::from_millis(66))
+                }
+                QualityPreset::LowBandwidth => {
+                    (QualityPreset::LowBandwidth, Some(1024), Duration::from_millis(110))
+                }
+                QualityPreset::Auto => {
+                    (QualityPreset::LowBandwidth, Some(1280), Duration::from_millis(66))
+                }
             };
+            let need_heartbeat = last_sent.elapsed() > Duration::from_millis(1500);
+            let hash_arg = if need_heartbeat { None } else { last_hash };
+            let refresh_mons = last_mon_refresh.elapsed() >= Duration::from_secs(3);
+
             let started = Instant::now();
             let res_pair = tokio::task::spawn_blocking(move || {
-                let mons = cap.monitors().ok();
-                let res = cap.capture_frame(mon_idx, qual);
+                let mons = if refresh_mons {
+                    cap.monitors().ok()
+                } else {
+                    None
+                };
+                let res = cap.capture_frame_if_changed(mon_idx, enc_qual, hash_arg, max_w);
                 (cap, mons, res)
             })
             .await;
@@ -308,53 +349,79 @@ async fn handle_tunnel_session(
             };
             cap = returned_cap;
 
+            if refresh_mons {
+                last_mon_refresh = Instant::now();
+            }
             if let Some(mons) = mons_opt
                 && let Some(m) = mons.get(mon_idx).or_else(|| mons.first())
             {
-                *f_bounds.write().await = m.rect;
+                *cap_bounds.write().await = m.rect;
             }
 
-            if let Ok(frame) = res {
-                let changed = last_hash.map(|h| h != frame.hash).unwrap_or(true);
-                let heartbeat = last_sent.elapsed() > Duration::from_millis(1500);
-                if changed || heartbeat {
-                    last_hash = Some(frame.hash);
-                    last_sent = Instant::now();
-                    seq += 1;
-                    let put_url = format!(
-                        "{f_reg}/api/v1/tunnel/frame?id={f_tid}&w={}&h={}&seq={seq}",
-                        frame.width, frame.height
-                    );
-                    match http_client()
-                        .post(&put_url)
-                        .header("Content-Type", "application/octet-stream")
-                        .body(frame.jpeg_bytes)
-                        .send()
-                        .await
-                    {
-                        Ok(r) if r.status().as_u16() == 410 || r.status().as_u16() == 404 => {
-                            let _ = stop_tx.send(true);
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(_) => {
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                        }
-                    }
-                }
+            if let Ok(Some(frame)) = res {
+                last_hash = Some(frame.hash);
+                last_sent = Instant::now();
+                let _ = frame_tx.send(Some(Arc::new(frame)));
             }
 
             let elapsed = started.elapsed();
             if elapsed < min_interval {
                 tokio::select! {
                     _ = tokio::time::sleep(min_interval - elapsed) => {}
-                    _ = f_stop.changed() => { break; }
+                    _ = cap_stop.changed() => { break; }
                 }
             }
         }
     });
 
-    // Control event polling task
+    let f_reg = reg_url.clone();
+    let f_tid = req.tunnel_id.clone();
+    let mut f_stop = stop_rx.clone();
+    let upload_task = tokio::spawn(async move {
+        let upload_client = desk_net::build_http_client(Duration::from_secs(6))
+            .unwrap_or_else(|_| http_client());
+        let mut seq = 0u64;
+        loop {
+            tokio::select! {
+                res = frame_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                _ = f_stop.changed() => {
+                    break;
+                }
+            }
+            let Some(frame) = frame_rx.borrow_and_update().clone() else {
+                continue;
+            };
+            seq += 1;
+            let put_url = format!(
+                "{f_reg}/api/v1/tunnel/frame?id={f_tid}&w={}&h={}&seq={seq}",
+                frame.width, frame.height
+            );
+            match upload_client
+                .post(&put_url)
+                .header("Content-Type", "application/octet-stream")
+                .body(frame.jpeg_bytes.clone())
+                .send()
+                .await
+            {
+                Ok(r) if r.status().as_u16() == 410 || r.status().as_u16() == 404 => {
+                    let _ = stop_tx.send(true);
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            }
+        }
+    });
+
+    // Control event long-polling task (instant click/key delivery!)
+    let ctrl_client = desk_net::build_http_client(Duration::from_secs(6))
+        .unwrap_or_else(|_| http_client());
     let mut injector = create_injector();
     let mut after_seq = 0u64;
     let mut c_stop = stop_rx.clone();
@@ -362,15 +429,20 @@ async fn handle_tunnel_session(
         if *c_stop.borrow() {
             break;
         }
+        let poll_started = Instant::now();
         let poll_url = format!(
-            "{reg_url}/api/v1/tunnel/events?id={}&after={after_seq}",
+            "{reg_url}/api/v1/tunnel/events?id={}&after={after_seq}&wait=2000",
             req.tunnel_id
         );
-        match http_client().get(&poll_url).send().await {
+        let mut fast_empty = false;
+        match ctrl_client.get(&poll_url).send().await {
             Ok(resp) if resp.status().as_u16() == 410 || resp.status().as_u16() == 404 => break,
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(parsed) = resp.json::<TunnelEventsResponse>().await {
                     after_seq = parsed.seq;
+                    if parsed.events.is_empty() && poll_started.elapsed() < Duration::from_millis(120) {
+                        fast_empty = true;
+                    }
                     for msg in parsed.events {
                         match msg {
                             ControlMessage::Input(ev) => {
@@ -394,7 +466,8 @@ async fn handle_tunnel_session(
                             }
                             ControlMessage::Disconnect { .. } => {
                                 let _ = injector.release_all();
-                                frame_task.abort();
+                                capture_task.abort();
+                                upload_task.abort();
                                 state.host_sessions.lock().await.remove(&session_id);
                                 let _ = app.emit(
                                     "host-session-status",
@@ -414,16 +487,21 @@ async fn handle_tunnel_session(
                     }
                 }
             }
-            _ => {}
+            _ => {
+                fast_empty = true;
+            }
         }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(65)) => {}
-            _ = c_stop.changed() => { break; }
+        if fast_empty {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(45)) => {}
+                _ = c_stop.changed() => { break; }
+            }
         }
     }
 
     let _ = injector.release_all();
-    frame_task.abort();
+    capture_task.abort();
+    upload_task.abort();
     post_tunnel_close(&reg_url, &req.tunnel_id, "Ana bilgisayar bağlantıyı kapattı.").await;
     state.host_sessions.lock().await.remove(&session_id);
     let _ = app.emit(
@@ -485,7 +563,7 @@ pub async fn connect_via_https_tunnel(
         .await
         .map_err(|e| ConnectErrorPayload {
             code: "tunnel_error".into(),
-            message: format!("HTTPS tünele bağlanılamadı: {e}"),
+            message: format!("HTTPS tünele bağlanılamadı: {}", desk_net::format_error_chain(&e)),
             old_fingerprint: None,
             new_fingerprint: None,
             new_endpoint_id: None,
@@ -611,10 +689,12 @@ pub async fn connect_via_https_tunnel(
     let host_alias_end = status.host_alias.clone();
 
     let join = tokio::spawn(async move {
-        // Control sender with MouseMove coalescing for low HTTPS overhead.
+        // Control sender with 25ms MouseMove coalescing and dedicated keep-alive client.
         let send_task = tokio::spawn(async move {
+            let ctrl_client = desk_net::build_http_client(Duration::from_secs(6))
+                .unwrap_or_else(|_| http_client());
             let mut batch: Vec<ControlMessage> = Vec::with_capacity(16);
-            let mut flush_tick = tokio::time::interval(Duration::from_millis(45));
+            let mut flush_tick = tokio::time::interval(Duration::from_millis(25));
             loop {
                 tokio::select! {
                     Some(msg) = ctrl_rx.recv() => {
@@ -626,7 +706,7 @@ pub async fn connect_via_https_tunnel(
                         } else {
                             batch.push(msg);
                             let to_send = std::mem::take(&mut batch);
-                            let _ = http_client()
+                            let _ = ctrl_client
                                 .post(format!("{reg_send}/api/v1/tunnel/events?id={tid_send}"))
                                 .json(&serde_json::json!({ "events": to_send }))
                                 .send()
@@ -639,7 +719,7 @@ pub async fn connect_via_https_tunnel(
                     _ = flush_tick.tick() => {
                         if !batch.is_empty() {
                             let to_send = std::mem::take(&mut batch);
-                            let _ = http_client()
+                            let _ = ctrl_client
                                 .post(format!("{reg_send}/api/v1/tunnel/events?id={tid_send}"))
                                 .json(&serde_json::json!({ "events": to_send }))
                                 .send()
@@ -651,20 +731,24 @@ pub async fn connect_via_https_tunnel(
             }
         });
 
-        // Video frame receiver over HTTPS GET
+        // Video frame receiver over HTTPS GET long-polling with dedicated keep-alive client.
         let mut vid_task = tokio::spawn(async move {
+            let vid_client = desk_net::build_http_client(Duration::from_secs(8))
+                .unwrap_or_else(|_| http_client());
             let mut after = 0u64;
             let mut frames = 0u32;
             let mut window = Instant::now();
             loop {
                 let t0 = Instant::now();
-                let url = format!("{reg_vid}/api/v1/tunnel/frame?id={tid_vid}&after={after}");
-                match http_client().get(&url).send().await {
+                let url = format!("{reg_vid}/api/v1/tunnel/frame?id={tid_vid}&after={after}&wait=2000");
+                match vid_client.get(&url).send().await {
                     Ok(resp) if resp.status().as_u16() == 410 || resp.status().as_u16() == 404 => {
                         return "Oturum kapandı.".to_string();
                     }
                     Ok(resp) if resp.status().as_u16() == 204 => {
-                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        if t0.elapsed() < Duration::from_millis(120) {
+                            tokio::time::sleep(Duration::from_millis(35)).await;
+                        }
                     }
                     Ok(resp) if resp.status().is_success() => {
                         let rtt = t0.elapsed().as_millis() as u64;
@@ -706,7 +790,7 @@ pub async fn connect_via_https_tunnel(
                         }
                     }
                     _ => {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        tokio::time::sleep(Duration::from_millis(150)).await;
                     }
                 }
             }

@@ -40,6 +40,7 @@ export interface NetworkDiagnosticsReport {
   proxy_detected: string | null;
   direct_ticket: string;
   internet_ok: boolean;
+  server_ok: boolean;
   any_relay_ok: boolean;
   checks: RelayDiagResult[];
   summary_tr: string;
@@ -155,6 +156,15 @@ export interface NetworkPeerView {
   online: boolean;
   first_seen_ms: number;
   last_seen_ms: number;
+}
+
+export interface AdminMessage {
+  id: number;
+  device_id: string;
+  sender: "admin" | "device" | string;
+  sender_name: string;
+  body: string;
+  created_at_ms: number;
 }
 
 export interface BootstrapState {

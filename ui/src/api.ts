@@ -1,5 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
+  AdminMessage,
   AliasCheckResult,
   AppSettings,
   BootstrapState,
@@ -117,4 +118,6 @@ export const api = {
       deviceIdFormatted,
       recoveryKey,
     }),
+  replyAdminMessage: (body: string) =>
+    invoke<AdminMessage>("reply_admin_message", { body }),
 };

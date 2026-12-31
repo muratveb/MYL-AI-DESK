@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type {
+  AdminMessage,
   AliasCheckResult,
   AppSettings,
   ConnectErrorPayload,
@@ -1288,6 +1289,7 @@ export const DiagnosticsModal: React.FC<{
       `iroh Relay: ${report.iroh_online ? report.relay_url : "BAĞLI DEĞİL"}`,
       `Sistem Proxy: ${report.proxy_detected ?? "Yok"}`,
       `Genel İnternet: ${report.internet_ok ? "AÇIK" : "ENGEL/HATA"}`,
+      `MYL Sunucusu (HTTPS-443): ${report.server_ok ? "AÇIK" : "ENGEL/HATA"}`,
       `Dizin Relayleri: ${report.any_relay_ok ? "AÇIK" : "ENGEL/HATA"}`,
       ...report.checks.map(
         (c) =>
@@ -1306,7 +1308,7 @@ export const DiagnosticsModal: React.FC<{
           <div>
             <h2 className="text-base font-semibold text-slate-100">Ağ ve Güvenlik Duvarı Tanılama</h2>
             <p className="text-xs text-slate-400">
-              simplewall, kurumsal güvenlik duvarı, proxy ve Pkarr relay erişimini canlı test eder.
+              Kurumsal güvenlik duvarı, Windows Schannel TLS, proxy, TCP:443 ve sunucu erişimini canlı test eder.
             </p>
           </div>
           <button onClick={onClose} className="text-slate-400 hover:text-slate-100 cursor-pointer">
@@ -1330,7 +1332,7 @@ export const DiagnosticsModal: React.FC<{
           <>
             <div
               className={`rounded-xl p-3 text-xs leading-relaxed border ${
-                report.iroh_online && report.any_relay_ok
+                report.server_ok || (report.iroh_online && report.any_relay_ok)
                   ? "bg-emerald-950/50 border-emerald-600/40 text-emerald-200"
                   : "bg-amber-950/55 border-amber-600/45 text-amber-200"
               }`}
@@ -1360,19 +1362,23 @@ export const DiagnosticsModal: React.FC<{
 
             <div className="bg-slate-950 border border-slate-800 rounded-xl divide-y divide-white/[0.06] text-xs">
               {report.checks.map((c) => (
-                <div key={c.name} className="px-3 py-2 flex items-center justify-between gap-2">
-                  <span className="text-slate-200 truncate">{c.name}</span>
-                  {c.ok ? (
-                    <span className="font-mono text-[11px] text-emerald-400 shrink-0">
-                      ✓ HTTP {c.status} · {c.latency_ms} ms
-                    </span>
-                  ) : (
-                    <span
-                      className="font-mono text-[10.5px] text-red-400 truncate max-w-[230px]"
-                      title={c.error ?? ""}
-                    >
-                      ✕ {c.error ?? "Hata"}
-                    </span>
+                <div key={c.name} className="px-3 py-2 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-200 truncate">{c.name}</span>
+                    {c.ok ? (
+                      <span className="font-mono text-[11px] text-emerald-400 shrink-0">
+                        ✓ {c.name.startsWith("Ham TCP") ? `Port ${c.status}` : `HTTP ${c.status}`} · {c.latency_ms} ms
+                      </span>
+                    ) : (
+                      <span className="font-mono text-[10.5px] text-red-400 shrink-0">
+                        ✕ Hata · {c.latency_ms} ms
+                      </span>
+                    )}
+                  </div>
+                  {!c.ok && (
+                    <div className="text-[10.5px] font-mono text-red-400 break-words selectable leading-relaxed">
+                      {c.error ?? "Hata"}
+                    </div>
                   )}
                 </div>
               ))}
@@ -1468,6 +1474,127 @@ export const VaultUnlockModal: React.FC<{
           Kasayı Aç
         </button>
       </form>
+    </div>
+  );
+};
+
+/* Admin -> User Live Message Popup Modal */
+export const AdminMessageModal: React.FC<{
+  messages: AdminMessage[];
+  onReply: (body: string) => Promise<void>;
+  onClose: () => void;
+}> = ({ messages, onReply, onClose }) => {
+  const [replyText, setReplyText] = useState("");
+  const [sending, setSending] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const endRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages.length]);
+
+  const send = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = replyText.trim();
+    if (!trimmed || sending) return;
+    setSending(true);
+    setErr(null);
+    try {
+      await onReply(trimmed);
+      setReplyText("");
+    } catch (error) {
+      setErr(String(error));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+      <div className="w-full max-w-md bg-slate-900 border border-sky-500/50 rounded-2xl shadow-2xl flex flex-col max-h-[82vh] overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-white/[0.08] flex items-center justify-between gap-3 shrink-0 bg-slate-950/60">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-full bg-sky-500/20 border border-sky-400/40 flex items-center justify-center text-sky-300 text-xs font-bold shrink-0">
+              A
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-slate-100 truncate">
+                  Yöneticiden Mesaj
+                </h2>
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[10px] font-medium">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                  Canlı
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                MYL AI DESK Destek &amp; Yönetim
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+          >
+            <IconX />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 space-y-2.5 bg-slate-950/40 min-h-[180px]">
+          {messages.map((m) => {
+            const isAdmin = m.sender === "admin";
+            const time = new Date(m.created_at_ms).toLocaleTimeString("tr-TR", {
+              hour: "2-digit",
+              minute: "2-digit",
+            });
+            return (
+              <div
+                key={m.id}
+                className={`flex flex-col ${isAdmin ? "items-start" : "items-end"}`}
+              >
+                <div
+                  className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed break-words selectable border ${
+                    isAdmin
+                      ? "bg-sky-950/80 border-sky-500/35 text-slate-100 rounded-tl-sm"
+                      : "bg-emerald-950/80 border-emerald-500/35 text-emerald-50 rounded-tr-sm"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-3 text-[10px] mb-1 opacity-80">
+                    <span className="font-semibold">
+                      {isAdmin ? m.sender_name || "Yönetici" : "Siz"}
+                    </span>
+                    <span className="font-mono">{time}</span>
+                  </div>
+                  <div className="whitespace-pre-wrap">{m.body}</div>
+                </div>
+              </div>
+            );
+          })}
+          <div ref={endRef} />
+        </div>
+
+        <form onSubmit={send} className="p-3.5 border-t border-white/[0.08] bg-slate-900 space-y-2 shrink-0">
+          {err && <div className="text-[11px] text-red-400 break-words">{err}</div>}
+          <div className="flex items-center gap-2">
+            <input
+              value={replyText}
+              onChange={(e) => setReplyText(e.target.value)}
+              placeholder="Yöneticiye cevap yazın..."
+              autoFocus
+              disabled={sending}
+              className="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-sky-400 disabled:opacity-50"
+            />
+            <button
+              type="submit"
+              disabled={sending || !replyText.trim()}
+              className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+            >
+              {sending ? "..." : "Cevap Ver"}
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
   );
 };

@@ -3,21 +3,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-const USER_AGENT: &str = "MYL-AI-DESK/0.1 (Windows NT 10.0; Win64; x64)";
-
 pub fn http_client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            let mut b = reqwest::Client::builder()
-                .timeout(Duration::from_secs(8))
-                .user_agent(USER_AGENT);
-            if let Some(proxy_str) = desk_net::detect_system_proxy_url()
-                && let Ok(proxy) = reqwest::Proxy::all(&proxy_str)
-            {
-                b = b.proxy(proxy);
-            }
-            b.build().unwrap_or_default()
+            desk_net::build_http_client(Duration::from_secs(8)).unwrap_or_default()
         })
         .clone()
 }
@@ -78,6 +68,8 @@ pub struct HeartbeatPayload {
     pub endpoint_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub internal_ip: Option<String>,
     pub hostname: String,
     pub alias: Option<String>,
     pub os: String,
@@ -85,6 +77,16 @@ pub struct HeartbeatPayload {
     pub active_in: i64,
     pub active_out: i64,
     pub active_session_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminMessage {
+    pub id: i64,
+    pub device_id: String,
+    pub sender: String,
+    pub sender_name: String,
+    pub body: String,
+    pub created_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -309,10 +311,11 @@ pub async fn send_heartbeat(
         .send()
         .await
         .map_err(|e| {
+            let detail = desk_net::format_error_chain(&e);
             if e.is_timeout() {
-                "Sunucu zaman aşımı.".to_string()
+                format!("Sunucu zaman aşımı ({detail})")
             } else {
-                format!("Sunucu bağlantı hatası: {e}")
+                format!("Sunucu bağlantı hatası: {detail}")
             }
         })?;
     if !resp.status().is_success() {
@@ -367,17 +370,67 @@ pub async fn check_health(registry_url: &str) -> desk_net::RelayDiagResult {
                 },
             }
         }
-        Err(e) => desk_net::RelayDiagResult {
-            name,
-            url,
-            ok: false,
-            status: None,
-            latency_ms: start.elapsed().as_millis() as u64,
-            error: Some(if e.is_timeout() {
-                "Zaman aşımı".into()
-            } else {
-                e.to_string()
-            }),
-        },
+        Err(e) => {
+            let detail = desk_net::format_error_chain(&e);
+            desk_net::RelayDiagResult {
+                name,
+                url,
+                ok: false,
+                status: None,
+                latency_ms: start.elapsed().as_millis() as u64,
+                error: Some(if e.is_timeout() {
+                    format!("Zaman aşımı ({detail})")
+                } else {
+                    detail
+                }),
+            }
+        }
     }
+}
+
+pub async fn ack_admin_messages(registry_url: &str, device_id: &str, up_to_id: i64) {
+    let b = base(registry_url);
+    if b.is_empty() {
+        return;
+    }
+    let _ = http_client()
+        .post(format!("{b}/api/v1/messages/ack"))
+        .json(&serde_json::json!({
+            "device_id": device_id,
+            "up_to_id": up_to_id,
+        }))
+        .send()
+        .await;
+}
+
+pub async fn send_device_reply(
+    registry_url: &str,
+    device_id: &str,
+    sender_name: &str,
+    body: &str,
+) -> Result<AdminMessage, String> {
+    let b = base(registry_url);
+    if b.is_empty() {
+        return Err("Sunucu adresi ayarlı değil.".into());
+    }
+    let resp = http_client()
+        .post(format!("{b}/api/v1/messages/reply"))
+        .json(&serde_json::json!({
+            "device_id": device_id,
+            "sender_name": sender_name,
+            "body": body,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Mesaj gönderilemedi: {}", desk_net::format_error_chain(&e)))?;
+    if !resp.status().is_success() {
+        let err_val: serde_json::Value = resp.json().await.unwrap_or_default();
+        return Err(err_val["error"]
+            .as_str()
+            .unwrap_or("Mesaj sunucuya iletilemedi.")
+            .to_string());
+    }
+    resp.json::<AdminMessage>()
+        .await
+        .map_err(|e| format!("Sunucu yanıtı okunamadı: {e}"))
 }

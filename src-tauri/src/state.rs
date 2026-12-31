@@ -35,6 +35,22 @@ pub fn detect_hostname() -> String {
         .unwrap_or_else(|_| "MYL-PC".to_string())
 }
 
+/// Detects the machine's primary local/LAN IPv4 address without sending any network packet.
+pub fn detect_internal_ip() -> Option<String> {
+    for target in ["1.1.1.1:80", "8.8.8.8:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(target).is_ok()
+            && let Ok(addr) = sock.local_addr()
+        {
+            let ip = addr.ip();
+            if !ip.is_loopback() && !ip.is_unspecified() {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct IncomingDecision {
     pub accepted: bool,
@@ -120,6 +136,7 @@ pub struct AppState {
     pub pending_incoming: Mutex<HashMap<String, oneshot::Sender<IncomingDecision>>>,
     pub host_sessions: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub auth_limiter: Mutex<AuthRateLimiter>,
+    pub heartbeat_notify: Arc<tokio::sync::Notify>,
 }
 
 fn migrate_legacy_registry_url(data: &mut VaultData) -> bool {
@@ -242,6 +259,7 @@ impl AppState {
             pending_incoming: Mutex::new(HashMap::new()),
             host_sessions: Mutex::new(HashMap::new()),
             auth_limiter: Mutex::new(AuthRateLimiter::new()),
+            heartbeat_notify: Arc::new(tokio::sync::Notify::new()),
         };
 
         if need_save {
@@ -541,6 +559,7 @@ impl AppState {
                             device_id,
                             endpoint_id: eid,
                             relay_url: relay_url.clone(),
+                            internal_ip: detect_internal_ip(),
                             hostname,
                             alias,
                             os: crate::registry::current_os_name().to_string(),
@@ -596,7 +615,10 @@ impl AppState {
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(20)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(20)) => {}
+                    _ = hb_state.heartbeat_notify.notified() => {}
+                }
             }
         });
 
@@ -646,6 +668,9 @@ impl AppState {
             }
         }
         self.emit_network_status(&app);
+        if initial_relay.is_some() {
+            self.heartbeat_notify.notify_one();
+        }
 
         // Watch for relay coming online later (e.g. after allowing in simplewall / firewall).
         let relay_watch_state = Arc::clone(&self);
@@ -677,6 +702,7 @@ impl AppState {
                 if changed {
                     relay_watch_state.emit_network_status(&relay_watch_app);
                     if changed_to_online {
+                        relay_watch_state.heartbeat_notify.notify_one();
                         let _ = relay_watch_state
                             .publish_directory_now(Some(&relay_watch_app))
                             .await;
@@ -694,7 +720,9 @@ impl AppState {
                 {
                     let mut st = self.network_status.write().unwrap();
                     st.dht_ready = true;
-                    st.status_text = "Çevrimiçi · P2P/DHT hazır".to_string();
+                    if !st.server_connected && st.online && st.relay_url.is_none() {
+                        st.status_text = "Çevrimiçi · P2P/DHT hazır".to_string();
+                    }
                 }
                 self.emit_network_status(&app);
 

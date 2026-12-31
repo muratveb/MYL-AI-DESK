@@ -42,4 +42,5 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+reqwest = { workspace = true, features = ["native-tls-no-alpn"] }
 windows.workspace = true

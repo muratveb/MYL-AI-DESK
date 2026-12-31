@@ -270,6 +270,7 @@ async fn handle_incoming_connection(
         let mut cap = capturer;
         let mut last_hash: Option<[u8; 32]> = None;
         let mut last_sent = Instant::now() - Duration::from_secs(10);
+        let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
 
         loop {
             if *video_stop.borrow() {
@@ -278,11 +279,23 @@ async fn handle_incoming_connection(
             let mon_idx = *vid_monitor.read().await;
             let quality = *vid_quality.read().await;
             let frame_interval = Duration::from_millis((1000 / quality.target_fps()).max(33));
+            let max_w = match quality {
+                QualityPreset::High => None,
+                QualityPreset::LowBandwidth => Some(1280),
+                _ => Some(1600),
+            };
+            let need_heartbeat = last_sent.elapsed() > Duration::from_millis(1500);
+            let hash_arg = if need_heartbeat { None } else { last_hash };
+            let refresh_mons = last_mon_refresh.elapsed() >= Duration::from_secs(3);
 
             let started = Instant::now();
             let frame_res = tokio::task::spawn_blocking(move || {
-                let mons = cap.monitors().ok();
-                let res = cap.capture_frame(mon_idx, quality);
+                let mons = if refresh_mons {
+                    cap.monitors().ok()
+                } else {
+                    None
+                };
+                let res = cap.capture_frame_if_changed(mon_idx, quality, hash_arg, max_w);
                 (cap, mons, res)
             })
             .await;
@@ -292,6 +305,9 @@ async fn handle_incoming_connection(
             };
             cap = returned_cap;
 
+            if refresh_mons {
+                last_mon_refresh = Instant::now();
+            }
             if let Some(mons) = mons_opt
                 && let Some(m) = mons.get(mon_idx).or_else(|| mons.first())
             {
@@ -299,27 +315,23 @@ async fn handle_incoming_connection(
             }
 
             match res {
-                Ok(frame) => {
-                    // Send immediately on change, or heartbeat every 1.2s so fresh clients render right away.
-                    let changed = last_hash.map(|h| h != frame.hash).unwrap_or(true);
-                    let heartbeat = last_sent.elapsed() > Duration::from_millis(1200);
-                    if changed || heartbeat {
-                        last_hash = Some(frame.hash);
-                        last_sent = Instant::now();
-                        if write_frame(
-                            &mut video_send,
-                            frame.width,
-                            frame.height,
-                            now_ms(),
-                            &frame.jpeg_bytes,
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
-                        }
+                Ok(Some(frame)) => {
+                    last_hash = Some(frame.hash);
+                    last_sent = Instant::now();
+                    if write_frame(
+                        &mut video_send,
+                        frame.width,
+                        frame.height,
+                        now_ms(),
+                        &frame.jpeg_bytes,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
                     }
                 }
+                Ok(None) => {}
                 Err(e) => {
                     warn!("Screen capture error: {e}");
                     tokio::time::sleep(Duration::from_millis(300)).await;

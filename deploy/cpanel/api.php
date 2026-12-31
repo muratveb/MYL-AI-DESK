@@ -133,6 +133,30 @@ function generate_otp_6(): string {
     return str_pad((string) random_int(0, 999999), 6, '0', STR_PAD_LEFT);
 }
 
+function client_external_ip(): ?string {
+    $candidates = [];
+    if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
+        $candidates[] = trim((string) $_SERVER['HTTP_CF_CONNECTING_IP']);
+    }
+    if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+        foreach (explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR']) as $part) {
+            $candidates[] = trim($part);
+        }
+    }
+    if (!empty($_SERVER['HTTP_X_REAL_IP'])) {
+        $candidates[] = trim((string) $_SERVER['HTTP_X_REAL_IP']);
+    }
+    if (!empty($_SERVER['REMOTE_ADDR'])) {
+        $candidates[] = trim((string) $_SERVER['REMOTE_ADDR']);
+    }
+    foreach ($candidates as $ip) {
+        if ($ip !== '' && filter_var($ip, FILTER_VALIDATE_IP) !== false) {
+            return $ip;
+        }
+    }
+    return null;
+}
+
 // ---------- Dual Backend (Supabase PostgREST or cPanel SQLite) ----------
 
 $USE_SB = SupabaseStore::enabled();
@@ -155,6 +179,8 @@ if (!$USE_SB) {
             device_id TEXT PRIMARY KEY,
             endpoint_id TEXT NOT NULL,
             relay_url TEXT,
+            internal_ip TEXT,
+            external_ip TEXT,
             hostname TEXT NOT NULL,
             alias TEXT,
             os TEXT NOT NULL DEFAULT 'windows',
@@ -166,6 +192,17 @@ if (!$USE_SB) {
             first_seen_ms INTEGER NOT NULL,
             last_seen_ms INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS device_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            device_id TEXT NOT NULL,
+            sender TEXT NOT NULL CHECK (sender IN ('admin', 'device')),
+            sender_name TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL,
+            read_by_device INTEGER NOT NULL DEFAULT 0,
+            read_by_admin INTEGER NOT NULL DEFAULT 0,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_device_messages_dev ON device_messages (device_id, id DESC);
         CREATE TABLE IF NOT EXISTS aliases (
             alias TEXT PRIMARY KEY,
             device_id TEXT NOT NULL,
@@ -265,6 +302,16 @@ if (!$USE_SB) {
         $DB->exec('ALTER TABLE admin_tokens ADD COLUMN user_id INTEGER');
     }
 
+    // Migrate devices.internal_ip / devices.external_ip if upgrading an existing SQLite DB
+    $devCols = $DB->query('PRAGMA table_info(devices)')->fetchAll();
+    $devColNames = array_map(static fn ($c) => (string) ($c['name'] ?? ''), $devCols);
+    if (!in_array('internal_ip', $devColNames, true)) {
+        $DB->exec('ALTER TABLE devices ADD COLUMN internal_ip TEXT');
+    }
+    if (!in_array('external_ip', $devColNames, true)) {
+        $DB->exec('ALTER TABLE devices ADD COLUMN external_ip TEXT');
+    }
+
     // Seed default admin/admin
     $adminCount = (int) $DB->query('SELECT COUNT(*) FROM admin_users')->fetchColumn();
     if ($adminCount === 0) {
@@ -303,6 +350,8 @@ function db_upsert_device(array $d): void {
             'device_id' => $d['device_id'],
             'endpoint_id' => $d['endpoint_id'],
             'relay_url' => $d['relay_url'] ?? ($existing['relay_url'] ?? null),
+            'internal_ip' => $d['internal_ip'] ?? ($existing['internal_ip'] ?? null),
+            'external_ip' => $d['external_ip'] ?? ($existing['external_ip'] ?? null),
             'hostname' => $d['hostname'],
             'alias' => $d['alias'] ?? ($existing['alias'] ?? null),
             'os' => $d['os'],
@@ -318,11 +367,13 @@ function db_upsert_device(array $d): void {
         return;
     }
     $DB->prepare('
-        INSERT INTO devices (device_id, endpoint_id, relay_url, hostname, alias, os, app_version, banned, active_in, active_out, first_seen_ms, last_seen_ms)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+        INSERT INTO devices (device_id, endpoint_id, relay_url, internal_ip, external_ip, hostname, alias, os, app_version, banned, active_in, active_out, first_seen_ms, last_seen_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
         ON CONFLICT(device_id) DO UPDATE SET
             endpoint_id = excluded.endpoint_id,
             relay_url = COALESCE(excluded.relay_url, devices.relay_url),
+            internal_ip = COALESCE(excluded.internal_ip, devices.internal_ip),
+            external_ip = COALESCE(excluded.external_ip, devices.external_ip),
             hostname = excluded.hostname,
             alias = COALESCE(excluded.alias, devices.alias),
             os = excluded.os,
@@ -334,6 +385,8 @@ function db_upsert_device(array $d): void {
         $d['device_id'],
         $d['endpoint_id'],
         $d['relay_url'],
+        $d['internal_ip'] ?? null,
+        $d['external_ip'] ?? null,
         $d['hostname'],
         $d['alias'],
         $d['os'],
@@ -343,6 +396,95 @@ function db_upsert_device(array $d): void {
         (int) $d['first_seen_ms'],
         (int) $d['last_seen_ms'],
     ]);
+}
+
+function db_get_unread_admin_messages(string $deviceId): array {
+    global $USE_SB, $SB, $DB;
+    if ($USE_SB) {
+        $rows = $SB->select(
+            'device_messages',
+            'device_id=eq.' . urlencode($deviceId) . '&sender=eq.admin&read_by_device=eq.false&order=id.asc&limit=20'
+        );
+    } else {
+        $st = $DB->prepare("SELECT * FROM device_messages WHERE device_id = ? AND sender = 'admin' AND read_by_device = 0 ORDER BY id ASC LIMIT 20");
+        $st->execute([$deviceId]);
+        $rows = $st->fetchAll();
+    }
+    return array_map(static fn ($m) => [
+        'id' => (int) $m['id'],
+        'device_id' => (string) $m['device_id'],
+        'sender' => (string) $m['sender'],
+        'sender_name' => (string) $m['sender_name'],
+        'body' => (string) $m['body'],
+        'created_at_ms' => (int) $m['created_at_ms'],
+    ], $rows);
+}
+
+function db_get_unread_counts_by_device(): array {
+    global $USE_SB, $SB, $DB;
+    $counts = [];
+    if ($USE_SB) {
+        $rows = $SB->select(
+            'device_messages',
+            'select=device_id&sender=eq.device&read_by_admin=eq.false&limit=1000'
+        );
+        foreach ($rows as $r) {
+            $did = (string) ($r['device_id'] ?? '');
+            if ($did !== '') {
+                $counts[$did] = ($counts[$did] ?? 0) + 1;
+            }
+        }
+    } else {
+        $rows = $DB->query("SELECT device_id, COUNT(*) AS cnt FROM device_messages WHERE sender = 'device' AND read_by_admin = 0 GROUP BY device_id")->fetchAll();
+        foreach ($rows as $r) {
+            $counts[(string) $r['device_id']] = (int) $r['cnt'];
+        }
+    }
+    return $counts;
+}
+
+function db_insert_device_message(string $deviceId, string $sender, string $senderName, string $body): array {
+    global $USE_SB, $SB, $DB;
+    $now = now_ms();
+    $readByDevice = $sender === 'device';
+    $readByAdmin = $sender === 'admin';
+    if ($USE_SB) {
+        $res = $SB->insert('device_messages', [
+            'device_id' => $deviceId,
+            'sender' => $sender,
+            'sender_name' => $senderName,
+            'body' => $body,
+            'read_by_device' => $readByDevice,
+            'read_by_admin' => $readByAdmin,
+            'created_at_ms' => $now,
+        ]);
+        $row = is_array($res) && isset($res[0]) ? $res[0] : (is_array($res) ? $res : []);
+        return [
+            'id' => (int) ($row['id'] ?? $now),
+            'device_id' => $deviceId,
+            'sender' => $sender,
+            'sender_name' => $senderName,
+            'body' => $body,
+            'read_by_device' => $readByDevice,
+            'read_by_admin' => $readByAdmin,
+            'created_at_ms' => (int) ($row['created_at_ms'] ?? $now),
+        ];
+    }
+    $DB->prepare('
+        INSERT INTO device_messages (device_id, sender, sender_name, body, read_by_device, read_by_admin, created_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    ')->execute([$deviceId, $sender, $senderName, $body, $readByDevice ? 1 : 0, $readByAdmin ? 1 : 0, $now]);
+    $id = (int) $DB->lastInsertId();
+    return [
+        'id' => $id,
+        'device_id' => $deviceId,
+        'sender' => $sender,
+        'sender_name' => $senderName,
+        'body' => $body,
+        'read_by_device' => $readByDevice,
+        'read_by_admin' => $readByAdmin,
+        'created_at_ms' => $now,
+    ];
 }
 
 function db_list_devices(): array {
@@ -825,6 +967,9 @@ try {
         }
         $endpointId = trim((string) ($b['endpoint_id'] ?? ''));
         $relayUrl = isset($b['relay_url']) && trim((string) $b['relay_url']) !== '' ? trim((string) $b['relay_url']) : null;
+        $rawInternal = isset($b['internal_ip']) ? trim((string) $b['internal_ip']) : '';
+        $internalIp = ($rawInternal !== '' && strlen($rawInternal) <= 64 && filter_var($rawInternal, FILTER_VALIDATE_IP) !== false) ? $rawInternal : null;
+        $externalIp = client_external_ip();
         $alias = isset($b['alias']) && trim((string) $b['alias']) !== '' ? trim((string) $b['alias']) : null;
         $now = now_ms();
 
@@ -832,6 +977,8 @@ try {
             'device_id' => $deviceId,
             'endpoint_id' => $endpointId,
             'relay_url' => $relayUrl,
+            'internal_ip' => $internalIp,
+            'external_ip' => $externalIp,
             'hostname' => (string) ($b['hostname'] ?? 'MYL-PC'),
             'alias' => $alias,
             'os' => (string) ($b['os'] ?? 'windows'),
@@ -943,6 +1090,50 @@ try {
         respond(200, ['ok' => true]);
     }
 
+    // ---------- Bidirectional Admin <-> Device Messaging Endpoints ----------
+    if ($method === 'POST' && $route === 'v1/messages/ack') {
+        $b = json_body();
+        $devId = normalize_device_id((string) ($b['device_id'] ?? ''));
+        $upToId = (int) ($b['up_to_id'] ?? 0);
+        if ($devId === null || $upToId <= 0) {
+            respond(400, ['error' => 'Geçersiz parametreler.']);
+        }
+        if ($USE_SB) {
+            $SB->update(
+                'device_messages',
+                'device_id=eq.' . urlencode($devId) . '&sender=eq.admin&id=lte.' . $upToId,
+                ['read_by_device' => true]
+            );
+        } else {
+            $DB->prepare("UPDATE device_messages SET read_by_device = 1 WHERE device_id = ? AND sender = 'admin' AND id <= ?")
+                ->execute([$devId, $upToId]);
+        }
+        respond(200, ['ok' => true]);
+    }
+
+    if ($method === 'POST' && $route === 'v1/messages/reply') {
+        $b = json_body();
+        $devId = normalize_device_id((string) ($b['device_id'] ?? ''));
+        $senderName = trim((string) ($b['sender_name'] ?? 'Kullanıcı'));
+        $body = trim((string) ($b['body'] ?? ''));
+        if ($devId === null) {
+            respond(400, ['error' => 'Geçersiz device_id.']);
+        }
+        if ($body === '' || mb_strlen($body) > 2000) {
+            respond(400, ['error' => 'Mesaj boş olamaz ve en fazla 2000 karakter olabilir.']);
+        }
+        $msg = db_insert_device_message($devId, 'device', mb_substr($senderName, 0, 80), $body);
+        db_add_log('device_message_reply', $senderName, $devId, mb_substr($body, 0, 120));
+        respond(200, [
+            'id' => $msg['id'],
+            'device_id' => $msg['device_id'],
+            'sender' => $msg['sender'],
+            'sender_name' => $msg['sender_name'],
+            'body' => $msg['body'],
+            'created_at_ms' => $msg['created_at_ms'],
+        ]);
+    }
+
     // ---------- HTTPS-443 Relay Tunnel Endpoints (AnyDesk-style corporate firewall fallback) ----------
     if (str_starts_with($route, 'v1/tunnel/')) {
         $tunnelRoot = __DIR__ . '/data/tunnels';
@@ -1052,19 +1243,25 @@ try {
             if ($devId === null) {
                 respond(400, ['error' => 'Geçersiz device_id.']);
             }
+            $unreadMsgs = [];
+            try {
+                $unreadMsgs = db_get_unread_admin_messages($devId);
+            } catch (Throwable $e) {
+                $unreadMsgs = [];
+            }
             $inboxFile = $tunnelRoot . '/inbox_' . $devId . '.json';
             if (!is_file($inboxFile)) {
-                respond(200, ['pending' => null]);
+                respond(200, ['pending' => null, 'unread_messages' => $unreadMsgs]);
             }
             $raw = @file_get_contents($inboxFile);
             $data = is_string($raw) ? json_decode($raw, true) : null;
             if (!is_array($data) || (now_ms() - (int) ($data['created_at_ms'] ?? 0)) > 65000) {
                 @unlink($inboxFile);
-                respond(200, ['pending' => null]);
+                respond(200, ['pending' => null, 'unread_messages' => $unreadMsgs]);
             }
             // Claim & remove immediately so the host doesn't double-prompt.
             @unlink($inboxFile);
-            respond(200, ['pending' => $data]);
+            respond(200, ['pending' => $data, 'unread_messages' => $unreadMsgs]);
         }
 
         // 3. POST api/v1/tunnel/respond
@@ -1147,30 +1344,47 @@ try {
 
             if ($method === 'GET') {
                 $after = (int) ($_GET['after'] ?? 0);
+                $waitMs = max(0, min(2500, (int) ($_GET['wait'] ?? 0)));
                 $fmetaFile = $dir . '/frame.json';
                 $jpgFile = $dir . '/frame.jpg';
-                if (!is_file($fmetaFile) || !is_file($jpgFile)) {
-                    http_response_code(204);
-                    exit;
+                $deadline = microtime(true) + ($waitMs / 1000.0);
+                if ($waitMs > 0) {
+                    @set_time_limit(15);
                 }
-                $fmeta = json_decode((string) file_get_contents($fmetaFile), true);
-                if (!is_array($fmeta) || (int) ($fmeta['seq'] ?? 0) <= $after) {
-                    http_response_code(204);
-                    exit;
+
+                while (true) {
+                    if (!is_file($metaFile)) {
+                        http_response_code(410);
+                        exit;
+                    }
+                    $curMeta = json_decode((string) @file_get_contents($metaFile), true);
+                    if (is_array($curMeta) && (($curMeta['status'] ?? '') === 'closed' || ($curMeta['status'] ?? '') === 'rejected')) {
+                        http_response_code(410);
+                        exit;
+                    }
+                    if (is_file($fmetaFile) && is_file($jpgFile)) {
+                        $fmeta = json_decode((string) @file_get_contents($fmetaFile), true);
+                        if (is_array($fmeta) && (int) ($fmeta['seq'] ?? 0) > $after) {
+                            $bytes = @file_get_contents($jpgFile);
+                            if ($bytes !== false && $bytes !== '') {
+                                header('Content-Type: image/jpeg');
+                                header('Cache-Control: no-store');
+                                header('X-Frame-Seq: ' . (int) $fmeta['seq']);
+                                header('X-Frame-W: ' . (int) $fmeta['w']);
+                                header('X-Frame-H: ' . (int) $fmeta['h']);
+                                header('X-Frame-Ts: ' . (int) ($fmeta['ts'] ?? now_ms()));
+                                echo $bytes;
+                                exit;
+                            }
+                        }
+                    }
+                    if ($waitMs <= 0 || microtime(true) >= $deadline) {
+                        http_response_code(204);
+                        exit;
+                    }
+                    usleep(15000);
+                    clearstatcache(true);
                 }
-                $bytes = @file_get_contents($jpgFile);
-                if ($bytes === false || $bytes === '') {
-                    http_response_code(204);
-                    exit;
-                }
-                header('Content-Type: image/jpeg');
-                header('Cache-Control: no-store');
-                header('X-Frame-Seq: ' . (int) $fmeta['seq']);
-                header('X-Frame-W: ' . (int) $fmeta['w']);
-                header('X-Frame-H: ' . (int) $fmeta['h']);
-                header('X-Frame-Ts: ' . (int) ($fmeta['ts'] ?? now_ms()));
-                echo $bytes;
-                exit;
             }
         }
 
@@ -1232,20 +1446,43 @@ try {
 
             if ($method === 'GET') {
                 $after = (int) ($_GET['after'] ?? 0);
-                if (!is_file($evFile)) {
-                    respond(200, ['seq' => $after, 'events' => []]);
+                $waitMs = max(0, min(2500, (int) ($_GET['wait'] ?? 0)));
+                $deadline = microtime(true) + ($waitMs / 1000.0);
+                if ($waitMs > 0) {
+                    @set_time_limit(15);
                 }
-                $lines = @file($evFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
-                $maxSeq = $after;
-                $out = [];
-                foreach ($lines as $line) {
-                    $row = json_decode($line, true);
-                    if (is_array($row) && isset($row['seq'], $row['msg']) && (int) $row['seq'] > $after) {
-                        $maxSeq = max($maxSeq, (int) $row['seq']);
-                        $out[] = $row['msg'];
+
+                while (true) {
+                    if (!is_file($metaFile)) {
+                        http_response_code(410);
+                        exit;
                     }
+                    $curMeta = json_decode((string) @file_get_contents($metaFile), true);
+                    if (is_array($curMeta) && (($curMeta['status'] ?? '') === 'closed' || ($curMeta['status'] ?? '') === 'rejected')) {
+                        http_response_code(410);
+                        exit;
+                    }
+                    if (is_file($evFile)) {
+                        $lines = @file($evFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+                        $maxSeq = $after;
+                        $out = [];
+                        foreach ($lines as $line) {
+                            $row = json_decode($line, true);
+                            if (is_array($row) && isset($row['seq'], $row['msg']) && (int) $row['seq'] > $after) {
+                                $maxSeq = max($maxSeq, (int) $row['seq']);
+                                $out[] = $row['msg'];
+                            }
+                        }
+                        if (count($out) > 0) {
+                            respond(200, ['seq' => $maxSeq, 'events' => $out]);
+                        }
+                    }
+                    if ($waitMs <= 0 || microtime(true) >= $deadline) {
+                        respond(200, ['seq' => $after, 'events' => []]);
+                    }
+                    usleep(15000);
+                    clearstatcache(true);
                 }
-                respond(200, ['seq' => $maxSeq, 'events' => $out]);
             }
         }
 
@@ -1550,9 +1787,17 @@ try {
 
         if ($method === 'GET' && $route === 'admin/devices') {
             $rows = db_list_devices();
+            $unreadCounts = [];
+            try {
+                $unreadCounts = db_get_unread_counts_by_device();
+            } catch (Throwable $e) {
+                $unreadCounts = [];
+            }
             respond(200, array_map(static fn ($d) => [
                 'device_id' => $d['device_id'],
                 'endpoint_id' => $d['endpoint_id'],
+                'internal_ip' => $d['internal_ip'] ?? null,
+                'external_ip' => $d['external_ip'] ?? null,
                 'hostname' => $d['hostname'],
                 'alias' => $d['alias'],
                 'os' => $d['os'],
@@ -1561,10 +1806,54 @@ try {
                 'ban_reason' => $d['ban_reason'],
                 'active_in' => (int) $d['active_in'],
                 'active_out' => (int) $d['active_out'],
+                'unread_messages_count' => (int) ($unreadCounts[(string) $d['device_id']] ?? 0),
                 'first_seen_ms' => (int) $d['first_seen_ms'],
                 'last_seen_ms' => (int) $d['last_seen_ms'],
                 'online' => ($now - (int) $d['last_seen_ms']) <= MYL_ONLINE_WINDOW_MS,
             ], $rows));
+        }
+
+        if ($method === 'GET' && preg_match('#^admin/devices/([^/]+)/messages$#', $route, $m)) {
+            $did = normalize_device_id(urldecode($m[1]));
+            if ($did === null) {
+                respond(400, ['error' => 'Geçersiz device_id.']);
+            }
+            if ($USE_SB) {
+                $rows = $SB->select('device_messages', 'device_id=eq.' . urlencode($did) . '&order=id.desc&limit=100');
+                $rows = array_reverse($rows);
+                $SB->update('device_messages', 'device_id=eq.' . urlencode($did) . '&sender=eq.device&read_by_admin=eq.false', ['read_by_admin' => true]);
+            } else {
+                $st = $DB->prepare('SELECT * FROM device_messages WHERE device_id = ? ORDER BY id DESC LIMIT 100');
+                $st->execute([$did]);
+                $rows = array_reverse($st->fetchAll());
+                $DB->prepare("UPDATE device_messages SET read_by_admin = 1 WHERE device_id = ? AND sender = 'device' AND read_by_admin = 0")
+                    ->execute([$did]);
+            }
+            respond(200, array_map(static fn ($r) => [
+                'id' => (int) $r['id'],
+                'device_id' => (string) $r['device_id'],
+                'sender' => (string) $r['sender'],
+                'sender_name' => (string) $r['sender_name'],
+                'body' => (string) $r['body'],
+                'read_by_device' => (bool) $r['read_by_device'],
+                'read_by_admin' => (bool) $r['read_by_admin'],
+                'created_at_ms' => (int) $r['created_at_ms'],
+            ], $rows));
+        }
+
+        if ($method === 'POST' && preg_match('#^admin/devices/([^/]+)/messages$#', $route, $m)) {
+            $did = normalize_device_id(urldecode($m[1]));
+            if ($did === null) {
+                respond(400, ['error' => 'Geçersiz device_id.']);
+            }
+            $b = json_body();
+            $body = trim((string) ($b['body'] ?? ''));
+            if ($body === '' || mb_strlen($body) > 2000) {
+                respond(400, ['error' => 'Mesaj boş olamaz ve en fazla 2000 karakter olabilir.']);
+            }
+            $msg = db_insert_device_message($did, 'admin', $currentAdminName, $body);
+            db_add_log('admin_message_sent', $currentAdminName, $did, mb_substr($body, 0, 120));
+            respond(201, $msg);
         }
 
         if ($method === 'POST' && preg_match('#^admin/devices/([^/]+)/ban$#', $route, $m)) {

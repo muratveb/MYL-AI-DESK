@@ -132,9 +132,133 @@ pub struct NetworkDiagnosticsReport {
     pub proxy_detected: Option<String>,
     pub direct_ticket: String,
     pub internet_ok: bool,
+    pub server_ok: bool,
     pub any_relay_ok: bool,
     pub checks: Vec<desk_net::RelayDiagResult>,
     pub summary_tr: String,
+}
+
+async fn probe_raw_tcp(registry_url: &str) -> desk_net::RelayDiagResult {
+    let parsed = reqwest::Url::parse(registry_url.trim());
+    let (host, port) = match parsed {
+        Ok(u) => {
+            let h = u.host_str().unwrap_or("muratyalcin.com.tr").to_string();
+            let p = u.port_or_known_default().unwrap_or(443);
+            (h, p)
+        }
+        Err(_) => ("muratyalcin.com.tr".to_string(), 443),
+    };
+    let name = format!("Ham TCP:{port} ({host})");
+    let url = format!("tcp://{host}:{port}");
+    let start = std::time::Instant::now();
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(_stream)) => desk_net::RelayDiagResult {
+            name,
+            url,
+            ok: true,
+            status: Some(port),
+            latency_ms: start.elapsed().as_millis() as u64,
+            error: None,
+        },
+        Ok(Err(e)) => {
+            let os_part = e
+                .raw_os_error()
+                .map(|c| format!(" [os error {c}]"))
+                .unwrap_or_default();
+            desk_net::RelayDiagResult {
+                name,
+                url,
+                ok: false,
+                status: None,
+                latency_ms: start.elapsed().as_millis() as u64,
+                error: Some(format!("{e}{os_part}")),
+            }
+        }
+        Err(_) => desk_net::RelayDiagResult {
+            name,
+            url,
+            ok: false,
+            status: None,
+            latency_ms: start.elapsed().as_millis() as u64,
+            error: Some("TCP bağlantı zaman aşımı (5 sn)".to_string()),
+        },
+    }
+}
+
+async fn probe_windows_curl(registry_url: &str) -> Option<desk_net::RelayDiagResult> {
+    #[cfg(windows)]
+    {
+        let base = registry_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return None;
+        }
+        let target_url = format!("{base}/api/v1/health");
+        let name = "Windows curl.exe (Sistem HTTPS)".to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let start = std::time::Instant::now();
+            match std::process::Command::new("curl.exe")
+                .args([
+                    "-sS",
+                    "-o",
+                    "NUL",
+                    "-w",
+                    "%{http_code}",
+                    "--max-time",
+                    "6",
+                    &target_url,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let status = stdout.parse::<u16>().ok().filter(|&c| c > 0);
+                    let ok = out.status.success()
+                        && status.map(|c| (200..300).contains(&c)).unwrap_or(false);
+                    let error = if ok {
+                        None
+                    } else if !stderr.is_empty() {
+                        Some(stderr)
+                    } else if let Some(code) = status {
+                        Some(format!("HTTP {code}"))
+                    } else {
+                        Some(format!("curl.exe çıkış kodu: {:?}", out.status.code()))
+                    };
+                    desk_net::RelayDiagResult {
+                        name,
+                        url: target_url,
+                        ok,
+                        status,
+                        latency_ms: start.elapsed().as_millis() as u64,
+                        error,
+                    }
+                }
+                Err(e) => desk_net::RelayDiagResult {
+                    name,
+                    url: target_url,
+                    ok: false,
+                    status: None,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    error: Some(format!("curl.exe çalıştırılamadı: {e}")),
+                },
+            }
+        })
+        .await;
+        return res.ok();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = registry_url;
+        None
+    }
 }
 
 #[tauri::command]
@@ -156,43 +280,86 @@ pub async fn diagnose_network(
     };
 
     let settings = state.current_settings();
-    let reg_check = crate::registry::check_health(&settings.registry_url).await;
-    let reg_ok = reg_check.ok;
     let dir = match state.directory.lock().await.clone() {
         Some(d) => d,
         None => desk_net::DirectoryService::new()?,
     };
-    let mut checks = dir.diagnose().await;
-    let insert_pos = usize::from(!checks.is_empty());
-    checks.insert(insert_pos, reg_check);
-    let internet_ok = checks
+
+    let (reg_check, tcp_check, curl_check, mut pkarr_checks) = tokio::join!(
+        crate::registry::check_health(&settings.registry_url),
+        probe_raw_tcp(&settings.registry_url),
+        probe_windows_curl(&settings.registry_url),
+        dir.diagnose(),
+    );
+
+    let reg_ok = reg_check.ok;
+    let curl_ok = curl_check.as_ref().map(|c| c.ok).unwrap_or(false);
+
+    let internet_check = pkarr_checks
         .iter()
-        .find(|c| c.name.starts_with("Genel"))
-        .map(|c| c.ok)
-        .unwrap_or(false);
-    let any_relay_ok = checks
-        .iter()
-        .any(|c| !c.name.starts_with("Genel") && !c.name.starts_with("MYL AI DESK") && c.ok);
+        .position(|c| c.name.starts_with("Genel"))
+        .map(|idx| pkarr_checks.remove(idx));
+    let internet_ok = internet_check.as_ref().map(|c| c.ok).unwrap_or(false);
+    let any_relay_ok = pkarr_checks.iter().any(|c| c.ok);
     let iroh_online = relay_url.is_some();
 
-    let summary_tr = if iroh_online && (reg_ok || any_relay_ok) {
-        // Also retry publishing right away so the badge turns green immediately.
+    let mut checks = Vec::with_capacity(pkarr_checks.len() + 4);
+    if let Some(ic) = internet_check {
+        checks.push(ic);
+    }
+    checks.push(reg_check);
+    checks.push(tcp_check);
+    if let Some(cc) = curl_check {
+        checks.push(cc);
+    }
+    checks.extend(pkarr_checks);
+
+    let all_errors_lower = checks
+        .iter()
+        .filter_map(|c| c.error.as_deref())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+
+    let summary_tr = if reg_ok && iroh_online {
         let _ = state.publish_directory_now(Some(&app)).await;
-        if reg_ok {
-            "Bağlantı sağlıklı! MYL AI DESK sunucusu (muratyalcin.com.tr) ve iroh relay erişilebilir durumda."
-                .to_string()
-        } else {
-            "Bağlantı sağlıklı! Hem iroh relay hem Pkarr HTTPS dizin sunucuları erişilebilir durumda."
-                .to_string()
-        }
-    } else if !internet_ok && !reg_ok {
-        "MYL-AI-DESK.exe internete çıkamıyor. Bilgisayarda simplewall / Windows Güvenlik Duvarı veya kurumsal proxy engeli var — lütfen MYL-AI-DESK.exe'ye izin verin."
+        "Bağlantı tamamen sağlıklı! Hem P2P (iroh) hem MYL AI DESK HTTPS-443 tüneli aktif."
             .to_string()
-    } else if !reg_ok && !any_relay_ok {
-        "Genel internet açık ancak sunucu ve tüm Pkarr dizin sunucuları engellendi/yanıt vermedi. Kurumsal firewall/proxy kısıtlaması olabilir; aşağıdaki 'Direkt Bağlantı Bileti' ile bağlanabilirsiniz."
+    } else if reg_ok {
+        "MYL AI DESK HTTPS-443 Tüneli Çevrimiçi! Kurumsal ağda UDP/iroh kapalı olsa bile muratyalcin.com.tr üzerinden uzaktan bağlantı kurulabilir."
+            .to_string()
+    } else if iroh_online && any_relay_ok {
+        let _ = state.publish_directory_now(Some(&app)).await;
+        "Bağlantı sağlıklı! iroh relay ve Pkarr HTTPS dizin sunucuları erişilebilir durumda."
+            .to_string()
+    } else if all_errors_lower.contains("10013")
+        || all_errors_lower.contains("erişim engellendi")
+        || all_errors_lower.contains("access is denied")
+        || all_errors_lower.contains("permission denied")
+    {
+        "Windows güvenlik duvarı / WFP çekirdek filtresi MYL-AI-DESK.exe'nin soket açmasını engelliyor (OS 10013). Not: simplewall penceresi kapalı olsa bile WFP kuralları çekirdekte aktif kalabilir — simplewall'ı açıp 'Filtreleri devre dışı bırak' yapın veya MYL-AI-DESK.exe'ye izin verin."
+            .to_string()
+    } else if curl_ok {
+        "Windows curl.exe sunucuya ulaşabiliyor ancak MYL-AI-DESK.exe engelleniyor. Güvenlik duvarı, simplewall WFP çekirdek kuralı veya antivirüs üzerinden MYL-AI-DESK.exe'ye giden bağlantı izni verin."
+            .to_string()
+    } else if all_errors_lower.contains("407") || all_errors_lower.contains("proxy") {
+        "Kurumsal proxy engeli veya proxy kimlik doğrulaması (HTTP 407) tespit edildi. Ayrıntı aşağıdaki test satırlarında."
+            .to_string()
+    } else if all_errors_lower.contains("cert")
+        || all_errors_lower.contains("ssl")
+        || all_errors_lower.contains("tls")
+        || all_errors_lower.contains("trust")
+        || all_errors_lower.contains("schannel")
+        || all_errors_lower.contains("0x8009")
+        || all_errors_lower.contains("0x800b")
+    {
+        "Kurumsal HTTPS/SSL sertifika doğrulama hatası tespit edildi. Ayrıntı aşağıdaki test satırlarında."
+            .to_string()
+    } else if !internet_ok {
+        "MYL-AI-DESK.exe internete çıkamıyor. Tam hata sebebi aşağıdaki satırlarda listelenmiştir — raporu kopyalayıp inceleyebilirsiniz."
             .to_string()
     } else {
-        "Dizin sunucuları açık ancak iroh relay bağlantısı henüz kurulamadı. Güvenlik duvarında (ör. simplewall) giden HTTPS/UDP bağlantısına izin verip tekrar deneyin."
+        "Genel internet açık ancak MYL AI DESK sunucusu ve dizin relayleri yanıt vermedi. Aşağıdaki hata ayrıntılarını inceleyin."
             .to_string()
     };
 
@@ -202,6 +369,7 @@ pub async fn diagnose_network(
         proxy_detected,
         direct_ticket,
         internet_ok,
+        server_ok: reg_ok,
         any_relay_ok: reg_ok || any_relay_ok,
         checks,
         summary_tr,
@@ -875,4 +1043,29 @@ pub async fn save_recovery_key_file(
         .map_err(|e| format!("PDF dosyası kaydedilemedi: {e}"))?;
 
     Ok(full_path.display().to_string())
+}
+
+#[tauri::command]
+pub async fn reply_admin_message(
+    body: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::registry::AdminMessage, String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err("Mesaj boş olamaz.".into());
+    }
+    if trimmed.chars().count() > 2000 {
+        return Err("Mesaj en fazla 2000 karakter olabilir.".into());
+    }
+    let reg_url = state.current_settings().registry_url;
+    let (device_id, sender_name) = {
+        let id = state.identity.read().unwrap();
+        let name = id
+            .alias
+            .as_ref()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| id.hostname.clone());
+        (id.device_id.as_str().to_string(), name)
+    };
+    crate::registry::send_device_reply(&reg_url, &device_id, &sender_name, trimmed).await
 }

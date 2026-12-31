@@ -2,6 +2,7 @@ import type {
   AdminUserRecord,
   AliasRecord,
   AuditLogRecord,
+  DeviceMessageRecord,
   DeviceRecord,
   MailLogRecord,
   OverviewStats,
@@ -90,6 +91,13 @@ export const adminApi = {
     }),
   unbanDevice: (id: string) =>
     req(`/api/admin/devices/${encodeURIComponent(id)}/unban`, { method: "POST" }),
+  deviceMessages: (deviceId: string) =>
+    req<DeviceMessageRecord[]>(`/api/admin/devices/${encodeURIComponent(deviceId)}/messages`),
+  sendDeviceMessage: (deviceId: string, body: string) =>
+    req<DeviceMessageRecord>(`/api/admin/devices/${encodeURIComponent(deviceId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ body }),
+    }),
   aliases: () => req<AliasRecord[]>("/api/admin/aliases"),
   deleteAlias: (alias: string) =>
     req(`/api/admin/aliases/${encodeURIComponent(alias)}`, { method: "DELETE" }),

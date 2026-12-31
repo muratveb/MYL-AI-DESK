@@ -1,22 +1,30 @@
+use std::time::{Duration, Instant};
+
 use desk_core::{MonitorInfo, MonitorRect, QualityPreset};
-use jpeg_encoder::{ColorType, Encoder};
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use windows::Win32::Foundation::{LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
     CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
-    GetDIBits, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, ReleaseDC, SRCCOPY,
-    SelectObject,
+    GetDIBits, GetMonitorInfoW, HBITMAP, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, ReleaseDC,
+    SRCCOPY, SelectObject,
 };
 use windows::core::BOOL;
 
 use crate::{CaptureError, CapturedFrame, MonitorDescriptor, ScreenCapturer};
 
 const MONITORINFOF_PRIMARY: u32 = 1;
+const MONITOR_CACHE_TTL: Duration = Duration::from_secs(3);
 
 pub struct WindowsCapturer {
     rgb_buf: Vec<u8>,
     bgra_buf: Vec<u8>,
-    scaled_buf: Vec<u8>,
+    cached_mem_dc: isize,
+    cached_bitmap: isize,
+    cached_w: usize,
+    cached_h: usize,
+    cached_monitors: Vec<MonitorDescriptor>,
+    monitors_fetched_at: Option<Instant>,
 }
 
 impl WindowsCapturer {
@@ -24,8 +32,80 @@ impl WindowsCapturer {
         Self {
             rgb_buf: Vec::new(),
             bgra_buf: Vec::new(),
-            scaled_buf: Vec::new(),
+            cached_mem_dc: 0,
+            cached_bitmap: 0,
+            cached_w: 0,
+            cached_h: 0,
+            cached_monitors: Vec::new(),
+            monitors_fetched_at: None,
         }
+    }
+
+    fn release_gdi_cache(&mut self) {
+        unsafe {
+            if self.cached_bitmap != 0 {
+                let bmp = HBITMAP(self.cached_bitmap as *mut _);
+                let _ = DeleteObject(bmp.into());
+                self.cached_bitmap = 0;
+            }
+            if self.cached_mem_dc != 0 {
+                let dc = HDC(self.cached_mem_dc as *mut _);
+                let _ = DeleteDC(dc);
+                self.cached_mem_dc = 0;
+            }
+        }
+        self.cached_w = 0;
+        self.cached_h = 0;
+    }
+
+    fn ensure_gdi_cache(&mut self, screen_dc: HDC, w: usize, h: usize) -> Result<(HDC, HBITMAP), CaptureError> {
+        if self.cached_mem_dc != 0
+            && self.cached_bitmap != 0
+            && self.cached_w == w
+            && self.cached_h == h
+        {
+            return Ok((
+                HDC(self.cached_mem_dc as *mut _),
+                HBITMAP(self.cached_bitmap as *mut _),
+            ));
+        }
+
+        self.release_gdi_cache();
+
+        unsafe {
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                return Err(CaptureError::Failed("CreateCompatibleDC başarısız".into()));
+            }
+            let bitmap = CreateCompatibleBitmap(screen_dc, w as i32, h as i32);
+            if bitmap.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+                return Err(CaptureError::Failed("CreateCompatibleBitmap başarısız".into()));
+            }
+            self.cached_mem_dc = mem_dc.0 as isize;
+            self.cached_bitmap = bitmap.0 as isize;
+            self.cached_w = w;
+            self.cached_h = h;
+            Ok((mem_dc, bitmap))
+        }
+    }
+
+    fn monitors_cached(&mut self) -> Result<&[MonitorDescriptor], CaptureError> {
+        let stale = self
+            .monitors_fetched_at
+            .map(|t| t.elapsed() >= MONITOR_CACHE_TTL)
+            .unwrap_or(true);
+        if self.cached_monitors.is_empty() || stale {
+            self.cached_monitors = enumerate_monitors()?;
+            self.monitors_fetched_at = Some(Instant::now());
+        }
+        Ok(&self.cached_monitors)
+    }
+}
+
+impl Drop for WindowsCapturer {
+    fn drop(&mut self) {
+        self.release_gdi_cache();
     }
 }
 
@@ -99,8 +179,18 @@ fn enumerate_monitors() -> Result<Vec<MonitorDescriptor>, CaptureError> {
     Ok(list)
 }
 
-fn downscale_rgb_nearest(
-    src: &[u8],
+fn hash_bgra_sampled(bgra: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    let step = (bgra.len() / 2048).max(16);
+    for i in (0..bgra.len()).step_by(step) {
+        let end = (i + 16).min(bgra.len());
+        hasher.update(&bgra[i..end]);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn bgra_to_rgb_scaled(
+    bgra: &[u8],
     src_w: usize,
     src_h: usize,
     dst_w: usize,
@@ -108,17 +198,25 @@ fn downscale_rgb_nearest(
     dst: &mut Vec<u8>,
 ) {
     dst.resize(dst_w * dst_h * 3, 0);
+    if dst_w == src_w && dst_h == src_h {
+        for (src, d) in bgra.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+            d[0] = src[2];
+            d[1] = src[1];
+            d[2] = src[0];
+        }
+        return;
+    }
     for y in 0..dst_h {
         let sy = (y * src_h) / dst_h;
-        let src_row = sy * src_w * 3;
+        let src_row = sy * src_w * 4;
         let dst_row = y * dst_w * 3;
         for x in 0..dst_w {
             let sx = (x * src_w) / dst_w;
-            let si = src_row + sx * 3;
+            let si = src_row + sx * 4;
             let di = dst_row + x * 3;
-            dst[di] = src[si];
-            dst[di + 1] = src[si + 1];
-            dst[di + 2] = src[si + 2];
+            dst[di] = bgra[si + 2];
+            dst[di + 1] = bgra[si + 1];
+            dst[di + 2] = bgra[si];
         }
     }
 }
@@ -133,11 +231,26 @@ impl ScreenCapturer for WindowsCapturer {
         monitor_index: usize,
         quality: QualityPreset,
     ) -> Result<CapturedFrame, CaptureError> {
-        let list = enumerate_monitors()?;
-        let target = list
-            .get(monitor_index)
-            .or_else(|| list.first())
-            .ok_or(CaptureError::InvalidMonitor(monitor_index))?;
+        match self.capture_frame_if_changed(monitor_index, quality, None, None)? {
+            Some(frame) => Ok(frame),
+            None => Err(CaptureError::Failed("Kare yakalanamadı".into())),
+        }
+    }
+
+    fn capture_frame_if_changed(
+        &mut self,
+        monitor_index: usize,
+        quality: QualityPreset,
+        last_hash: Option<[u8; 32]>,
+        max_width_override: Option<usize>,
+    ) -> Result<Option<CapturedFrame>, CaptureError> {
+        let target = {
+            let list = self.monitors_cached()?;
+            list.get(monitor_index)
+                .or_else(|| list.first())
+                .cloned()
+                .ok_or(CaptureError::InvalidMonitor(monitor_index))?
+        };
 
         let left = target.rect.left;
         let top = target.rect.top;
@@ -149,17 +262,13 @@ impl ScreenCapturer for WindowsCapturer {
             if screen_dc.is_invalid() {
                 return Err(CaptureError::Failed("GetDC başarısız".into()));
             }
-            let mem_dc = CreateCompatibleDC(Some(screen_dc));
-            if mem_dc.is_invalid() {
-                let _ = ReleaseDC(None, screen_dc);
-                return Err(CaptureError::Failed("CreateCompatibleDC başarısız".into()));
-            }
-            let bitmap = CreateCompatibleBitmap(screen_dc, w as i32, h as i32);
-            if bitmap.is_invalid() {
-                let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(None, screen_dc);
-                return Err(CaptureError::Failed("CreateCompatibleBitmap başarısız".into()));
-            }
+            let (mem_dc, bitmap) = match self.ensure_gdi_cache(screen_dc, w, h) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = ReleaseDC(None, screen_dc);
+                    return Err(e);
+                }
+            };
 
             let old_obj = SelectObject(mem_dc, bitmap.into());
             let blt_res = BitBlt(
@@ -188,9 +297,8 @@ impl ScreenCapturer for WindowsCapturer {
                 );
                 if retry.is_err() {
                     SelectObject(mem_dc, old_obj);
-                    let _ = DeleteObject(bitmap.into());
-                    let _ = DeleteDC(mem_dc);
                     let _ = ReleaseDC(None, screen_dc);
+                    self.release_gdi_cache();
                     return Err(CaptureError::Failed("BitBlt başarısız".into()));
                 }
             }
@@ -221,8 +329,6 @@ impl ScreenCapturer for WindowsCapturer {
             );
 
             SelectObject(mem_dc, old_obj);
-            let _ = DeleteObject(bitmap.into());
-            let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
 
             if copied == 0 {
@@ -230,58 +336,56 @@ impl ScreenCapturer for WindowsCapturer {
             }
         }
 
-        // Convert BGRA -> RGB.
-        self.rgb_buf.resize(w * h * 3, 0);
-        for (src, dst) in self
-            .bgra_buf
-            .chunks_exact(4)
-            .zip(self.rgb_buf.chunks_exact_mut(3))
+        // Hash raw BGRA buffer BEFORE color conversion and JPEG encode to save CPU on idle screens.
+        let hash = hash_bgra_sampled(&self.bgra_buf);
+        if last_hash == Some(hash) {
+            return Ok(None);
+        }
+
+        let mut effective_scale = quality.scale_factor();
+        if let Some(max_w) = max_width_override {
+            let scaled_w = w as f32 * effective_scale;
+            if scaled_w > max_w as f32 {
+                effective_scale = max_w as f32 / w as f32;
+            }
+        } else if w > 1920
+            && matches!(quality, QualityPreset::Auto | QualityPreset::Balanced)
+            && (w as f32 * effective_scale) > 1920.0
         {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
+            effective_scale = 1920.0 / w as f32;
         }
 
-        let scale = quality.scale_factor();
-        // Clamp width/height to <= u16::MAX and downscale if requested or very large (>1920px wide on Auto).
-        let effective_scale = if scale < 1.0 {
-            scale
-        } else if w > 1920 && matches!(quality, QualityPreset::Auto | QualityPreset::Balanced) {
-            1920.0 / w as f32
+        let (enc_w, enc_h) = if effective_scale < 0.99 {
+            let mut nw = ((w as f32 * effective_scale).round() as usize).max(16);
+            let mut nh = ((h as f32 * effective_scale).round() as usize).max(16);
+            // Keep dimensions even for 4:2:0 chroma subsampling efficiency.
+            if nw % 2 == 1 {
+                nw = nw.saturating_sub(1).max(16);
+            }
+            if nh % 2 == 1 {
+                nh = nh.saturating_sub(1).max(16);
+            }
+            (nw, nh)
         } else {
-            1.0
+            (w, h)
         };
 
-        let (enc_w, enc_h, enc_slice) = if effective_scale < 0.99 {
-            let nw = ((w as f32 * effective_scale).round() as usize).max(16);
-            let nh = ((h as f32 * effective_scale).round() as usize).max(16);
-            downscale_rgb_nearest(&self.rgb_buf, w, h, nw, nh, &mut self.scaled_buf);
-            (nw, nh, self.scaled_buf.as_slice())
-        } else {
-            (w, h, self.rgb_buf.as_slice())
-        };
+        // Single-pass BGRA -> scaled RGB conversion directly into self.rgb_buf.
+        bgra_to_rgb_scaled(&self.bgra_buf, w, h, enc_w, enc_h, &mut self.rgb_buf);
 
-        // Fast sample-based frame hash to skip encoding identical frames.
-        let mut hasher = blake3::Hasher::new();
-        let step = (enc_slice.len() / 2048).max(1);
-        for i in (0..enc_slice.len()).step_by(step) {
-            let end = (i + 16).min(enc_slice.len());
-            hasher.update(&enc_slice[i..end]);
-        }
-        let hash = *hasher.finalize().as_bytes();
-
-        let mut jpeg_bytes = Vec::with_capacity(64 * 1024);
-        let encoder = Encoder::new(&mut jpeg_bytes, quality.jpeg_quality());
+        let mut jpeg_bytes = Vec::with_capacity(48 * 1024);
+        let mut encoder = Encoder::new(&mut jpeg_bytes, quality.jpeg_quality());
+        encoder.set_sampling_factor(SamplingFactor::F_2_2);
         encoder
-            .encode(enc_slice, enc_w as u16, enc_h as u16, ColorType::Rgb)
+            .encode(&self.rgb_buf, enc_w as u16, enc_h as u16, ColorType::Rgb)
             .map_err(|e| CaptureError::Encode(e.to_string()))?;
 
-        Ok(CapturedFrame {
+        Ok(Some(CapturedFrame {
             width: enc_w as u16,
             height: enc_h as u16,
             jpeg_bytes,
             hash,
-        })
+        }))
     }
 }
 
@@ -300,5 +404,13 @@ mod tests {
         assert!(frame.jpeg_bytes.len() > 100);
         // Valid JPEG SOI marker (0xFF, 0xD8).
         assert_eq!(&frame.jpeg_bytes[0..2], &[0xFF, 0xD8]);
+
+        // Test max_width_override scaling.
+        let scaled = cap
+            .capture_frame_if_changed(0, QualityPreset::Balanced, None, Some(640))
+            .expect("scaled capture")
+            .expect("should return frame when last_hash is None");
+        assert!(scaled.width <= 640, "expected width <= 640, got {}", scaled.width);
+        assert_eq!(&scaled.jpeg_bytes[0..2], &[0xFF, 0xD8]);
     }
 }

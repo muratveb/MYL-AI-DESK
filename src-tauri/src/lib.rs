@@ -145,6 +145,7 @@ pub fn run() {
             commands::respond_incoming,
             commands::disconnect_host_session,
             commands::save_recovery_key_file,
+            commands::reply_admin_message,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MYL AI DESK");

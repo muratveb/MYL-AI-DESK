@@ -1,6 +1,8 @@
 export interface DeviceRecord {
   device_id: string;
   endpoint_id: string;
+  internal_ip: string | null;
+  external_ip: string | null;
   hostname: string;
   alias: string | null;
   os: string;
@@ -9,9 +11,21 @@ export interface DeviceRecord {
   ban_reason: string | null;
   active_in: number;
   active_out: number;
+  unread_messages_count?: number;
   first_seen_ms: number;
   last_seen_ms: number;
   online: boolean;
+}
+
+export interface DeviceMessageRecord {
+  id: number;
+  device_id: string;
+  sender: "admin" | "device" | string;
+  sender_name: string;
+  body: string;
+  read_by_device: boolean;
+  read_by_admin: boolean;
+  created_at_ms: number;
 }
 
 export interface AliasRecord {

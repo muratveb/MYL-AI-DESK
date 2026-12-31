@@ -12,6 +12,49 @@ use crate::lan::LanDiscovery;
 
 const MAX_CONTROL_MSG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const HTTP_USER_AGENT: &str = "MYL-AI-DESK/0.1 (Windows NT 10.0; Win64; x64)";
+
+/// Walks an error and all nested `source()` errors so root causes (OS 10013, TLS CA, DNS, proxy 407)
+/// are never hidden behind `reqwest`'s generic `"error sending request for url (...)"` message.
+pub fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        let s = e.to_string();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && parts.last().map(|p| p.as_str()) != Some(trimmed) {
+            parts.push(trimmed.to_string());
+        }
+        cur = e.source();
+    }
+    if parts.is_empty() {
+        "Bilinmeyen ağ hatası".to_string()
+    } else if parts.len() > 1 && parts[0].starts_with("error sending request for url") {
+        parts[1..].join(" -> ")
+    } else {
+        parts.join(" -> ")
+    }
+}
+
+/// Builds a corporate-firewall-friendly HTTP/1.1 client that uses Windows Native Schannel TLS
+/// (trusting corporate/hospital Root CAs installed in Windows) and respects detected system proxies.
+pub fn build_http_client(timeout: std::time::Duration) -> Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(std::time::Duration::from_secs(6))
+        .http1_only()
+        .user_agent(HTTP_USER_AGENT);
+    #[cfg(windows)]
+    {
+        builder = builder.tls_backend_native();
+    }
+    if let Some(proxy_str) = detect_system_proxy_url()
+        && let Ok(proxy) = reqwest::Proxy::all(&proxy_str)
+    {
+        builder = builder.proxy(proxy);
+    }
+    builder.build()
+}
 
 #[derive(Debug, Error)]
 pub enum NetError {
@@ -40,6 +83,101 @@ pub fn detect_system_proxy_url() -> Option<String> {
     CACHE.get_or_init(detect_system_proxy_url_uncached).clone()
 }
 
+fn parse_proxy_server_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('=') {
+        let mut picked = None;
+        for part in trimmed.split(';') {
+            if let Some((k, v)) = part.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                if v.is_empty() {
+                    continue;
+                }
+                if k.eq_ignore_ascii_case("https") {
+                    picked = Some(v);
+                    break;
+                } else if k.eq_ignore_ascii_case("http") && picked.is_none() {
+                    picked = Some(v);
+                }
+            }
+        }
+        return picked.map(normalize_proxy_url);
+    }
+    Some(normalize_proxy_url(trimmed))
+}
+
+#[cfg(windows)]
+fn query_reg_proxy(key: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let enabled = std::process::Command::new("reg")
+        .args(["query", key, "/v", "ProxyEnable"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("0x1"))
+        .unwrap_or(false);
+
+    if enabled
+        && let Ok(out) = std::process::Command::new("reg")
+            .args(["query", key, "/v", "ProxyServer"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if let Some(pos) = line.find("REG_SZ") {
+                if let Some(parsed) = parse_proxy_server_value(&line[pos + 6..]) {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn query_winhttp_proxy() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("netsh")
+        .args(["winhttp", "show", "proxy"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lower_all = text.to_ascii_lowercase();
+    if lower_all.contains("direct access")
+        || text.to_lowercase().contains("doğrudan erişim")
+        || text.to_lowercase().contains("dogrudan erisim")
+    {
+        return None;
+    }
+    for line in text.lines() {
+        let low = line.to_lowercase();
+        if (low.contains("proxy server") || low.contains("ara sunucu") || low.contains("proxy"))
+            && let Some((_, val)) = line.split_once(':')
+        {
+            let v = val.trim();
+            if !v.is_empty() && !v.eq_ignore_ascii_case("(none)") {
+                if let Some(parsed) = parse_proxy_server_value(v) {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn detect_system_proxy_url_uncached() -> Option<String> {
     for var in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
         if let Ok(val) = std::env::var(var) {
@@ -54,48 +192,18 @@ fn detect_system_proxy_url_uncached() -> Option<String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-        let enabled = std::process::Command::new("reg")
-            .args(["query", key, "/v", "ProxyEnable"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("0x1"))
-            .unwrap_or(false);
 
-        if enabled
-            && let Ok(out) = std::process::Command::new("reg")
-                .args(["query", key, "/v", "ProxyServer"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            && out.status.success()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                if let Some(pos) = line.find("REG_SZ") {
-                    let raw = line[pos + 6..].trim();
-                    if !raw.is_empty() {
-                        if raw.contains('=') {
-                            let mut picked = None;
-                            for part in raw.split(';') {
-                                if let Some((k, v)) = part.split_once('=') {
-                                    if k.trim().eq_ignore_ascii_case("https") {
-                                        picked = Some(v.trim());
-                                        break;
-                                    } else if k.trim().eq_ignore_ascii_case("http") && picked.is_none() {
-                                        picked = Some(v.trim());
-                                    }
-                                }
-                            }
-                            if let Some(p) = picked {
-                                return Some(normalize_proxy_url(p));
-                            }
-                        }
-                        return Some(normalize_proxy_url(raw));
-                    }
-                }
+        for key in [
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ] {
+            if let Some(proxy) = query_reg_proxy(key) {
+                return Some(proxy);
             }
+        }
+
+        if let Some(proxy) = query_winhttp_proxy() {
+            return Some(proxy);
         }
 
         // Resolve Windows PAC / WPAD AutoConfigURL proxy if configured (common in hospitals/gov networks).
@@ -356,4 +464,65 @@ pub async fn read_frame(recv: &mut RecvStream) -> Result<(FrameHeader, Vec<u8>),
         .await
         .map_err(|e| NetError::Stream(e.to_string()))?;
     Ok((header, data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct InnerErr(&'static str);
+    impl fmt::Display for InnerErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for InnerErr {}
+
+    #[derive(Debug)]
+    struct OuterErr(&'static str, InnerErr);
+    impl fmt::Display for OuterErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for OuterErr {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.1)
+        }
+    }
+
+    #[test]
+    fn http_client_builds_cleanly() {
+        let client = build_http_client(std::time::Duration::from_secs(8));
+        assert!(client.is_ok(), "build_http_client failed: {:?}", client.err());
+    }
+
+    #[test]
+    fn format_error_chain_unwraps_nested_sources() {
+        let nested = OuterErr(
+            "error sending request for url (https://example.com)",
+            InnerErr("os error 10013: access denied"),
+        );
+        assert_eq!(format_error_chain(&nested), "os error 10013: access denied");
+
+        let custom = OuterErr("handshake failed", InnerErr("untrusted root CA"));
+        assert_eq!(
+            format_error_chain(&custom),
+            "handshake failed -> untrusted root CA"
+        );
+    }
+
+    #[test]
+    fn parse_proxy_server_handles_scheme_pairs() {
+        assert_eq!(
+            parse_proxy_server_value("http=10.0.0.1:8080;https=10.0.0.2:8443"),
+            Some("http://10.0.0.2:8443".to_string())
+        );
+        assert_eq!(
+            parse_proxy_server_value("10.0.0.3:3128"),
+            Some("http://10.0.0.3:3128".to_string())
+        );
+    }
 }

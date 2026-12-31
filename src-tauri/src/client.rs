@@ -201,7 +201,7 @@ pub async fn connect_to_peer(
     }
 
     let conn = match tokio::time::timeout(
-        Duration::from_secs(7),
+        Duration::from_secs(8),
         ep.connect_hex_with_relay(&endpoint_id_hex, relay_url.as_deref()),
     )
     .await
@@ -209,6 +209,7 @@ pub async fn connect_to_peer(
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
             if can_try_tunnel {
+                tracing::warn!("P2P/iroh connection failed ({e}), falling back to HTTPS-443 tunnel");
                 return crate::http_tunnel::connect_via_https_tunnel(
                     state,
                     app,
@@ -228,6 +229,7 @@ pub async fn connect_to_peer(
         }
         Err(_) => {
             if can_try_tunnel {
+                tracing::warn!("P2P/iroh connection timed out after 8s, falling back to HTTPS-443 tunnel");
                 return crate::http_tunnel::connect_via_https_tunnel(
                     state,
                     app,

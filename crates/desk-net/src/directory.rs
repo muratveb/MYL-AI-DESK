@@ -9,7 +9,6 @@ use tracing::{debug, info, warn};
 
 const TXT_NAME: &str = "_myl";
 const RECORD_TTL_SECS: u32 = 1800;
-const USER_AGENT: &str = "MYL-AI-DESK/0.1 (Windows NT 10.0; Win64; x64)";
 
 /// Diagnostic result for a single internet or Pkarr relay probe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,10 +160,7 @@ pub struct DirectoryService {
 
 impl DirectoryService {
     pub fn new() -> Result<Self, String> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
-            .user_agent(USER_AGENT)
-            .build()
+        let http = crate::transport::build_http_client(Duration::from_secs(12))
             .map_err(|e| format!("HTTPS dizin istemcisi oluşturulamadı: {e}"))?;
         let relays = PUBLIC_PKARR_RELAYS
             .iter()
@@ -180,10 +176,7 @@ impl DirectoryService {
     }
 
     pub fn with_relays(relays: Vec<String>, include_dht: bool) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
-            .user_agent(USER_AGENT)
-            .build()
+        let http = crate::transport::build_http_client(Duration::from_secs(12))
             .map_err(|e| format!("HTTPS dizin istemcisi oluşturulamadı: {e}"))?;
         let dht_client = if include_dht {
             Client::builder().no_relays().build().ok()
@@ -500,12 +493,13 @@ impl DirectoryService {
 }
 
 fn format_reqwest_err(e: &reqwest::Error) -> String {
+    let detail = crate::transport::format_error_chain(e);
     if e.is_timeout() {
-        "Zaman aşımı".to_string()
+        format!("Zaman aşımı ({detail})")
     } else if e.is_connect() {
-        format!("Bağlantı engellendi / kurulamadı ({e})")
+        format!("Bağlantı kurulamadı: {detail}")
     } else {
-        e.to_string()
+        detail
     }
 }
 

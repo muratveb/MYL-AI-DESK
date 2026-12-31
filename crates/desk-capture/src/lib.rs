@@ -41,6 +41,23 @@ pub trait ScreenCapturer: Send {
         monitor_index: usize,
         quality: QualityPreset,
     ) -> Result<CapturedFrame, CaptureError>;
+
+    /// Captures and encodes a frame only if its sampled pixel hash differs from `last_hash`.
+    /// When `max_width_override` is provided, scales output proportionally down to that width.
+    fn capture_frame_if_changed(
+        &mut self,
+        monitor_index: usize,
+        quality: QualityPreset,
+        last_hash: Option<[u8; 32]>,
+        max_width_override: Option<usize>,
+    ) -> Result<Option<CapturedFrame>, CaptureError> {
+        let _ = max_width_override;
+        let frame = self.capture_frame(monitor_index, quality)?;
+        if last_hash == Some(frame.hash) {
+            return Ok(None);
+        }
+        Ok(Some(frame))
+    }
 }
 
 pub fn create_capturer() -> Box<dyn ScreenCapturer> {

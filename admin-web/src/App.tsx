@@ -4,6 +4,7 @@ import type {
   AdminUserRecord,
   AliasRecord,
   AuditLogRecord,
+  DeviceMessageRecord,
   DeviceRecord,
   MailLogRecord,
   OverviewStats,
@@ -65,6 +66,13 @@ export default function App() {
   const [resetPwValue, setResetPwValue] = useState("");
   const [userFeedback, setUserFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // Live Admin <-> Device Messaging state
+  const [chatDevice, setChatDevice] = useState<DeviceRecord | null>(null);
+  const [chatMessages, setChatMessages] = useState<DeviceMessageRecord[]>([]);
+  const [chatInput, setChatInput] = useState("");
+  const [chatSending, setChatSending] = useState(false);
+  const [chatErr, setChatErr] = useState<string | null>(null);
+
   const refreshAll = useCallback(async () => {
     try {
       const [ov, dv, al, us, ss, ml, lg] = await Promise.all([
@@ -99,6 +107,28 @@ export default function App() {
     return () => clearInterval(id);
   }, [authed, refreshAll]);
 
+  useEffect(() => {
+    if (!authed || !chatDevice) return;
+    let active = true;
+    const load = async () => {
+      try {
+        const list = await adminApi.deviceMessages(chatDevice.device_id);
+        if (active) {
+          setChatMessages(list);
+          setChatErr(null);
+        }
+      } catch (e) {
+        if (active) setChatErr((e as Error).message);
+      }
+    };
+    void load();
+    const id = setInterval(() => void load(), 2500);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, [authed, chatDevice]);
+
   const copy = async (key: string, text: string) => {
     await navigator.clipboard.writeText(text);
     setCopied(key);
@@ -113,7 +143,9 @@ export default function App() {
           !q ||
           d.device_id.includes(q) ||
           d.hostname.toLowerCase().includes(q) ||
-          (d.alias && d.alias.toLowerCase().includes(q)),
+          (d.alias && d.alias.toLowerCase().includes(q)) ||
+          (d.internal_ip && d.internal_ip.toLowerCase().includes(q)) ||
+          (d.external_ip && d.external_ip.toLowerCase().includes(q)),
       ),
     [devices, q],
   );
@@ -622,14 +654,15 @@ export default function App() {
           {tab === "devices" && (
             <div className="card rounded-2xl overflow-hidden">
               <div className="overflow-x-auto">
-                <table className="w-full text-xs text-left min-w-[680px]">
+                <table className="w-full text-xs text-left min-w-[920px]">
                   <thead className="bg-white/[0.02] text-slate-400">
                     <tr>
                       <th className="px-4 py-2.5">Durum</th>
-                      <th className="px-4 py-2.5">16 Haneli ID</th>
-                      <th className="px-4 py-2.5">Takma Ad</th>
+                      <th className="px-4 py-2.5">16 Haneli ID / Takma Ad</th>
                       <th className="px-4 py-2.5">Bilgisayar</th>
-                      <th className="px-4 py-2.5">OS / Sürüm</th>
+                      <th className="px-4 py-2.5">İç IP</th>
+                      <th className="px-4 py-2.5">Dış IP</th>
+                      <th className="px-4 py-2.5">Sürüm</th>
                       <th className="px-4 py-2.5">Son Görülme</th>
                       <th className="px-4 py-2.5 text-right">İşlem</th>
                     </tr>
@@ -637,75 +670,103 @@ export default function App() {
                   <tbody className="divide-y divide-white/[0.05]">
                     {filteredDevices.length === 0 ? (
                       <tr>
-                        <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                        <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
                           Henüz kayıtlı cihaz yok.
                         </td>
                       </tr>
                     ) : (
-                      filteredDevices.map((d) => (
-                        <tr key={d.device_id} className="hover:bg-white/[0.02]">
-                          <td className="px-4 py-2.5">
-                            <span className="inline-flex items-center gap-1.5">
-                              <span
-                                className={`w-2 h-2 rounded-full ${
-                                  d.banned
-                                    ? "bg-red-500"
-                                    : d.online
-                                      ? "bg-emerald-400"
-                                      : "bg-slate-600"
-                                }`}
-                              />
-                              <span
-                                className={
-                                  d.banned
-                                    ? "text-red-400"
-                                    : d.online
-                                      ? "text-emerald-300"
-                                      : "text-slate-500"
-                                }
-                              >
-                                {d.banned ? "Engelli" : d.online ? "Çevrimiçi" : "Çevrimdışı"}
+                      filteredDevices.map((d) => {
+                        const unread = d.unread_messages_count ?? 0;
+                        return (
+                          <tr key={d.device_id} className="hover:bg-white/[0.02]">
+                            <td className="px-4 py-2.5">
+                              <span className="inline-flex items-center gap-1.5">
+                                <span
+                                  className={`w-2 h-2 rounded-full ${
+                                    d.banned
+                                      ? "bg-red-500"
+                                      : d.online
+                                        ? "bg-emerald-400"
+                                        : "bg-slate-600"
+                                  }`}
+                                />
+                                <span
+                                  className={
+                                    d.banned
+                                      ? "text-red-400"
+                                      : d.online
+                                        ? "text-emerald-300"
+                                        : "text-slate-500"
+                                  }
+                                >
+                                  {d.banned ? "Engelli" : d.online ? "Çevrimiçi" : "Çevrimdışı"}
+                                </span>
                               </span>
-                            </span>
-                          </td>
-                          <td className="px-4 py-2.5 font-mono text-slate-200">
-                            {fmtId(d.device_id)}
-                          </td>
-                          <td className="px-4 py-2.5 font-mono text-sky-300">
-                            {d.alias || "—"}
-                          </td>
-                          <td className="px-4 py-2.5 text-slate-300">{d.hostname}</td>
-                          <td className="px-4 py-2.5 text-slate-400">
-                            {d.os} · v{d.app_version}
-                          </td>
-                          <td className="px-4 py-2.5 text-slate-400">
-                            {fmtDate(d.last_seen_ms)}
-                          </td>
-                          <td className="px-4 py-2.5 text-right">
-                            {d.banned ? (
+                            </td>
+                            <td className="px-4 py-2.5">
+                              <div className="font-mono text-slate-200">{fmtId(d.device_id)}</div>
+                              {d.alias && (
+                                <div className="font-mono text-[11px] text-sky-300">{d.alias}</div>
+                              )}
+                            </td>
+                            <td className="px-4 py-2.5 text-slate-300">{d.hostname}</td>
+                            <td className="px-4 py-2.5 font-mono text-slate-300">
+                              {d.internal_ip || <span className="text-slate-600">—</span>}
+                            </td>
+                            <td className="px-4 py-2.5 font-mono text-amber-300/90">
+                              {d.external_ip || <span className="text-slate-600">—</span>}
+                            </td>
+                            <td className="px-4 py-2.5">
+                              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white/[0.05] border border-white/[0.08] font-mono text-[10.5px] text-slate-200">
+                                <span>v{d.app_version}</span>
+                                <span className="text-slate-500">· {d.os}</span>
+                              </span>
+                            </td>
+                            <td className="px-4 py-2.5 text-slate-400">
+                              {fmtDate(d.last_seen_ms)}
+                            </td>
+                            <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1.5">
                               <button
-                                onClick={async () => {
-                                  await adminApi.unbanDevice(d.device_id);
-                                  await refreshAll();
+                                onClick={() => {
+                                  setChatMessages([]);
+                                  setChatErr(null);
+                                  setChatInput("");
+                                  setChatDevice(d);
                                 }}
-                                className="px-2.5 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500 text-emerald-300 hover:text-slate-950 text-[11px] font-semibold cursor-pointer"
+                                className="relative px-2.5 py-1 rounded bg-sky-500/20 hover:bg-sky-500 text-sky-300 hover:text-slate-950 text-[11px] font-semibold cursor-pointer"
                               >
-                                Engeli Kaldır
+                                Mesaj
+                                {unread > 0 && (
+                                  <span className="ml-1.5 px-1.5 py-0.2 rounded-full bg-emerald-500 text-slate-950 font-mono text-[10px] font-bold">
+                                    {unread}
+                                  </span>
+                                )}
                               </button>
-                            ) : (
-                              <button
-                                onClick={async () => {
-                                  await adminApi.banDevice(d.device_id, "Admin panelinden engellendi");
-                                  await refreshAll();
-                                }}
-                                className="px-2.5 py-1 rounded bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white text-[11px] font-semibold cursor-pointer"
-                              >
-                                Engelle
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      ))
+                              {d.banned ? (
+                                <button
+                                  onClick={async () => {
+                                    await adminApi.unbanDevice(d.device_id);
+                                    await refreshAll();
+                                  }}
+                                  className="px-2.5 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500 text-emerald-300 hover:text-slate-950 text-[11px] font-semibold cursor-pointer"
+                                >
+                                  Engeli Kaldır
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={async () => {
+                                    await adminApi.banDevice(d.device_id, "Admin panelinden engellendi");
+                                    await refreshAll();
+                                  }}
+                                  className="px-2.5 py-1 rounded bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white text-[11px] font-semibold cursor-pointer"
+                                >
+                                  Engelle
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -1206,6 +1267,124 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* Live Admin <-> Device Messaging Modal */}
+      {chatDevice && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-[#0c1220] border border-sky-500/40 rounded-2xl shadow-2xl flex flex-col max-h-[84vh] overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-white/[0.08] flex items-start justify-between gap-3 bg-[#090e18]">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      chatDevice.online ? "bg-emerald-400" : "bg-slate-500"
+                    }`}
+                  />
+                  <h3 className="text-sm font-semibold text-slate-100 truncate">
+                    {chatDevice.alias || chatDevice.hostname}
+                  </h3>
+                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-300">
+                    v{chatDevice.app_version}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] font-mono text-slate-400">
+                  <span>{fmtId(chatDevice.device_id)}</span>
+                  <span>İç IP: {chatDevice.internal_ip || "—"}</span>
+                  <span className="text-amber-300/80">
+                    Dış IP: {chatDevice.external_ip || "—"}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setChatDevice(null);
+                  void refreshAll();
+                }}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+                aria-label="Kapat"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-2.5 min-h-[220px] bg-[#070b13]">
+              {chatMessages.length === 0 ? (
+                <div className="text-center text-xs text-slate-500 py-10">
+                  Henüz mesaj yok. Aşağıdan ilk mesajı gönderebilirsiniz.
+                </div>
+              ) : (
+                chatMessages.map((m) => {
+                  const isAdmin = m.sender === "admin";
+                  return (
+                    <div
+                      key={m.id}
+                      className={`flex flex-col ${isAdmin ? "items-end" : "items-start"}`}
+                    >
+                      <div
+                        className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed break-words border ${
+                          isAdmin
+                            ? "bg-sky-950/85 border-sky-500/35 text-slate-100 rounded-tr-sm"
+                            : "bg-emerald-950/80 border-emerald-500/35 text-emerald-50 rounded-tl-sm"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-3 text-[10px] mb-1 opacity-75">
+                          <span className="font-semibold">
+                            {isAdmin ? m.sender_name || "Admin" : m.sender_name || chatDevice.hostname}
+                          </span>
+                          <span className="font-mono">{fmtDate(m.created_at_ms)}</span>
+                        </div>
+                        <div className="whitespace-pre-wrap">{m.body}</div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const body = chatInput.trim();
+                if (!body || chatSending) return;
+                setChatSending(true);
+                setChatErr(null);
+                try {
+                  const sent = await adminApi.sendDeviceMessage(chatDevice.device_id, body);
+                  setChatMessages((prev) =>
+                    prev.some((x) => x.id === sent.id) ? prev : [...prev, sent],
+                  );
+                  setChatInput("");
+                } catch (err) {
+                  setChatErr((err as Error).message);
+                } finally {
+                  setChatSending(false);
+                }
+              }}
+              className="p-3.5 border-t border-white/[0.08] bg-[#090e18] space-y-2"
+            >
+              {chatErr && <div className="text-[11px] text-red-400 break-words">{chatErr}</div>}
+              <div className="flex items-center gap-2">
+                <input
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  placeholder="Kullanıcıya mesaj yazın..."
+                  autoFocus
+                  disabled={chatSending}
+                  className="flex-1 px-3 py-2 rounded-lg bg-[#060a11] border border-white/10 text-xs text-slate-100 focus:outline-none focus:border-sky-400 disabled:opacity-50"
+                />
+                <button
+                  type="submit"
+                  disabled={chatSending || !chatInput.trim()}
+                  className="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-50 shrink-0"
+                >
+                  {chatSending ? "..." : "Gönder"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

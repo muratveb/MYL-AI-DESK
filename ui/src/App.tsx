@@ -3,6 +3,7 @@ import { Channel } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import type {
+  AdminMessage,
   AppSettings,
   BootstrapState,
   ConnectErrorPayload,
@@ -21,6 +22,7 @@ import { HubView } from "./components/HubView";
 import { RemoteView } from "./components/RemoteView";
 import { StatusBar } from "./components/StatusBar";
 import {
+  AdminMessageModal,
   AliasModal,
   DeviceModal,
   DiagnosticsModal,
@@ -43,6 +45,8 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
+  const [adminMessages, setAdminMessages] = useState<AdminMessage[]>([]);
+  const [showAdminChat, setShowAdminChat] = useState(false);
   const [editingDevice, setEditingDevice] = useState<SavedDevice | null | undefined>(undefined);
   const [mismatch, setMismatch] = useState<{
     target: string;
@@ -116,6 +120,23 @@ export default function App() {
 
     void listen<NetworkPeerView[]>("lan-peers-updated", (ev) => {
       setBoot((prev) => (prev ? { ...prev, network_peers: ev.payload } : prev));
+    }).then((u) => unsubs.push(u));
+
+    void listen<AdminMessage[]>("admin-message", (ev) => {
+      const incomingMsgs = Array.isArray(ev.payload) ? ev.payload : [];
+      if (incomingMsgs.length === 0) return;
+      setAdminMessages((prev) => {
+        const seen = new Set(prev.map((m) => m.id));
+        const next = [...prev];
+        for (const m of incomingMsgs) {
+          if (!seen.has(m.id)) {
+            seen.add(m.id);
+            next.push(m);
+          }
+        }
+        return next;
+      });
+      setShowAdminChat(true);
     }).then((u) => unsubs.push(u));
 
     void listen<IncomingRequestPayload>("incoming-request", (ev) => {
@@ -584,6 +605,19 @@ export default function App() {
             setMismatch(null);
             void handleConnect(m.target, m.label, m.tone, m.password, true);
           }}
+        />
+      )}
+
+      {showAdminChat && adminMessages.length > 0 && (
+        <AdminMessageModal
+          messages={adminMessages}
+          onReply={async (body) => {
+            const sent = await api.replyAdminMessage(body);
+            setAdminMessages((prev) =>
+              prev.some((m) => m.id === sent.id) ? prev : [...prev, sent],
+            );
+          }}
+          onClose={() => setShowAdminChat(false)}
         />
       )}
     </div>

@@ -8,6 +8,6 @@ pub use directory::{
 };
 pub use lan::{LanDiscovery, LanPeer};
 pub use transport::{
-    DeskEndpoint, NetError, detect_system_proxy_url, read_control_message, read_frame,
-    write_control_message, write_frame,
+    DeskEndpoint, NetError, build_http_client, detect_system_proxy_url, format_error_chain,
+    read_control_message, read_frame, write_control_message, write_frame,
 };
