@@ -316,7 +316,9 @@ async fn handle_tunnel_session(
     let active_quality = Arc::new(RwLock::new(QualityPreset::Auto));
     let active_bounds = Arc::new(RwLock::new(initial_bounds));
     let quality_notify = Arc::new(tokio::sync::Notify::new());
-    // Adaptive bandwidth level (0 = best .. 4 = lowest). Raised by the uploader when frame uploads are slow.
+    let input_wake = Arc::new(tokio::sync::Notify::new());
+    let last_input_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // Adaptive bandwidth level (0 = full 1080p crisp .. 4 = 1280p fast). Never drops to blurry 800px!
     let adapt_level = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let cap_adapt = Arc::clone(&adapt_level);
     let up_adapt = Arc::clone(&adapt_level);
@@ -329,12 +331,14 @@ async fn handle_tunnel_session(
     let cap_qual = Arc::clone(&active_quality);
     let cap_bounds = Arc::clone(&active_bounds);
     let cap_notify = Arc::clone(&quality_notify);
+    let cap_input_wake = Arc::clone(&input_wake);
+    let cap_last_input_ms = Arc::clone(&last_input_at_ms);
     let capture_task = tokio::spawn(async move {
+        use std::sync::atomic::Ordering;
         let mut cap = capturer;
         let mut last_hash: Option<[u8; 32]> = None;
         let mut last_change_at = Instant::now();
         let mut refined_sent = false;
-        let mut last_sent = Instant::now() - Duration::from_secs(10);
         let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
 
         loop {
@@ -343,52 +347,60 @@ async fn handle_tunnel_session(
             }
             let mon_idx = *cap_mon.read().await;
             let qual = *cap_qual.read().await;
-            // (max_width, jpeg_quality) per adaptive level — degrades automatically on slow uplinks.
-            const LEVELS: [(usize, u8); 5] = [(1920, 66), (1600, 56), (1280, 46), (1024, 38), (800, 32)];
-            let min_level: u8 = if matches!(qual, QualityPreset::LowBandwidth) { 2 } else { 0 };
+            // Crisp resolutions on unthrottled HTTPS-443 server (never blurry 800px!).
+            const LEVELS: [(usize, u8); 5] = [
+                (1920, 72),
+                (1920, 60),
+                (1600, 56),
+                (1440, 50),
+                (1280, 44),
+            ];
+            let min_level: u8 = if matches!(qual, QualityPreset::LowBandwidth) { 3 } else { 0 };
             let level = cap_adapt
-                .load(std::sync::atomic::Ordering::Relaxed)
+                .load(Ordering::Relaxed)
                 .max(min_level)
                 .min(4);
             let (lvl_w, lvl_q) = LEVELS[level as usize];
-            let need_heartbeat = last_sent.elapsed() > Duration::from_millis(1800);
+            let idle_since_input =
+                crate::state::now_ms().saturating_sub(cap_last_input_ms.load(Ordering::Relaxed));
+            // Zero idle heartbeat traffic: only capture/upload when pixels actually change!
             let need_refine = matches!(qual, QualityPreset::Auto | QualityPreset::Balanced)
-                && level <= 1
                 && !refined_sent
                 && last_hash.is_some()
-                && last_change_at.elapsed() >= Duration::from_millis(350);
+                && last_change_at.elapsed() >= Duration::from_millis(450)
+                && idle_since_input >= 550;
 
             let (opts, min_interval, hash_arg) = match qual {
                 QualityPreset::High => (
                     desk_capture::CaptureOptions {
-                        jpeg_quality: (lvl_q + 20).min(90),
-                        max_width: Some(lvl_w),
-                        sharp_chroma_444: level == 0,
-                        allow_dirty_rect: false,
-                    },
-                    Duration::from_millis(50),
-                    if need_heartbeat { None } else { last_hash },
-                ),
-                QualityPreset::LowBandwidth => (
-                    desk_capture::CaptureOptions {
-                        jpeg_quality: lvl_q,
-                        max_width: Some(lvl_w.min(1280)),
+                        jpeg_quality: (lvl_q + 14).min(88),
+                        max_width: Some(1920),
                         sharp_chroma_444: false,
                         allow_dirty_rect: false,
                     },
-                    Duration::from_millis(90),
-                    if need_heartbeat { None } else { last_hash },
+                    Duration::from_millis(40),
+                    last_hash,
+                ),
+                QualityPreset::LowBandwidth => (
+                    desk_capture::CaptureOptions {
+                        jpeg_quality: 44,
+                        max_width: Some(1280),
+                        sharp_chroma_444: false,
+                        allow_dirty_rect: false,
+                    },
+                    Duration::from_millis(75),
+                    last_hash,
                 ),
                 QualityPreset::Auto | QualityPreset::Balanced => {
                     if need_refine {
                         (
                             desk_capture::CaptureOptions {
-                                jpeg_quality: 86,
+                                jpeg_quality: 84,
                                 max_width: Some(1920),
-                                sharp_chroma_444: true,
+                                sharp_chroma_444: false,
                                 allow_dirty_rect: false,
                             },
-                            Duration::from_millis(60),
+                            Duration::from_millis(50),
                             None,
                         )
                     } else {
@@ -399,8 +411,8 @@ async fn handle_tunnel_session(
                                 sharp_chroma_444: false,
                                 allow_dirty_rect: false,
                             },
-                            Duration::from_millis(50),
-                            if need_heartbeat { None } else { last_hash },
+                            Duration::from_millis(40),
+                            last_hash,
                         )
                     }
                 }
@@ -442,7 +454,6 @@ async fn handle_tunnel_session(
                     }
                     last_hash = Some(frame.hash);
                 }
-                last_sent = Instant::now();
                 let _ = frame_tx.send(Some(Arc::new(frame)));
             }
 
@@ -450,6 +461,7 @@ async fn handle_tunnel_session(
             if elapsed < min_interval {
                 tokio::select! {
                     _ = tokio::time::sleep(min_interval - elapsed) => {}
+                    _ = cap_input_wake.notified() => {}
                     _ = cap_notify.notified() => {
                         last_hash = None;
                         refined_sent = false;
@@ -551,15 +563,30 @@ async fn handle_tunnel_session(
                         match msg {
                             ControlMessage::Input(ev) => {
                                 if permissions.allow_input {
+                                    last_input_at_ms.store(
+                                        crate::state::now_ms(),
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    let wake = matches!(
+                                        ev,
+                                        InputEvent::MouseButton { .. }
+                                            | InputEvent::Key { .. }
+                                            | InputEvent::MouseWheel { .. }
+                                    );
                                     let bounds = *active_bounds.read().await;
                                     let _ = injector.inject(&ev, bounds);
+                                    if wake {
+                                        input_wake.notify_one();
+                                    }
                                 }
                             }
                             ControlMessage::ClipboardSync { text } => {
-                                if permissions.allow_clipboard
-                                    && let Ok(mut cb) = arboard::Clipboard::new()
-                                {
-                                    let _ = cb.set_text(text);
+                                if permissions.allow_clipboard {
+                                    tokio::task::spawn_blocking(move || {
+                                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                                            let _ = cb.set_text(text);
+                                        }
+                                    });
                                 }
                             }
                             ControlMessage::SelectMonitor { index } => {
@@ -789,7 +816,7 @@ pub async fn connect_via_https_tunnel(
         });
     }
 
-    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(128);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
     let rtt_shared = Arc::new(Mutex::new(0u64));
     let fps_shared = Arc::new(Mutex::new(0f32));
 
@@ -802,6 +829,7 @@ pub async fn connect_via_https_tunnel(
     let sid_task = session_id.clone();
     let app_task = app.clone();
     let state_task = Arc::clone(&state);
+    let rtt_ctrl = Arc::clone(&rtt_shared);
     let rtt_vid = Arc::clone(&rtt_shared);
     let fps_vid = Arc::clone(&fps_shared);
     let rtt_stats = Arc::clone(&rtt_shared);
@@ -810,12 +838,22 @@ pub async fn connect_via_https_tunnel(
     let host_alias_end = status.host_alias.clone();
 
     let join = tokio::spawn(async move {
-        // Control sender: zero-delay, order-preserving batching. The first event is sent immediately;
-        // everything that queued up while the previous POST was in flight goes out in ONE request.
+        // Control sender: zero-delay, order-preserving batching on a dedicated HTTPS keep-alive socket.
+        // Clicks/keys NEVER wait behind video frames!
         let send_task = tokio::spawn(async move {
             let ctrl_client = desk_net::build_http_client(Duration::from_secs(6))
                 .unwrap_or_else(|_| http_client());
             let url = format!("{reg_send}/api/v1/tunnel/events?id={tid_send}");
+            // Quick initial RTT probe against health endpoint so toolbar shows real ms immediately.
+            let p0 = Instant::now();
+            if ctrl_client
+                .get(format!("{reg_send}/api/v1/health"))
+                .send()
+                .await
+                .is_ok()
+            {
+                *rtt_ctrl.lock().await = p0.elapsed().as_millis() as u64;
+            }
             loop {
                 let Some(first) = ctrl_rx.recv().await else {
                     break;
@@ -841,11 +879,16 @@ pub async fn connect_via_https_tunnel(
                 let is_disc = compact
                     .iter()
                     .any(|m| matches!(m, ControlMessage::Disconnect { .. }));
-                let _ = ctrl_client
+                let post_t0 = Instant::now();
+                if ctrl_client
                     .post(&url)
                     .json(&serde_json::json!({ "events": compact }))
                     .send()
-                    .await;
+                    .await
+                    .is_ok()
+                {
+                    *rtt_ctrl.lock().await = post_t0.elapsed().as_millis() as u64;
+                }
                 if is_disc {
                     break;
                 }
@@ -872,8 +915,6 @@ pub async fn connect_via_https_tunnel(
                         }
                     }
                     Ok(resp) if resp.status().is_success() => {
-                        let rtt = t0.elapsed().as_millis() as u64;
-                        *rtt_vid.lock().await = rtt;
                         let seq = resp
                             .headers()
                             .get("x-frame-seq")
@@ -893,9 +934,23 @@ pub async fn connect_via_https_tunnel(
                             .and_then(|s| s.parse::<u16>().ok())
                             .unwrap_or(720);
                         after = seq;
+                        let body_t0 = Instant::now();
                         if let Ok(bytes) = resp.bytes().await
                             && !bytes.is_empty()
                         {
+                            // Only update RTT from fast non-idle fetches so long-poll idle waits don't inflate ms.
+                            let total_ms = t0.elapsed().as_millis() as u64;
+                            if total_ms < 250 {
+                                *rtt_vid.lock().await = total_ms;
+                            } else {
+                                let dl_ms = body_t0.elapsed().as_millis() as u64;
+                                if dl_ms > 0 {
+                                    let mut guard = rtt_vid.lock().await;
+                                    if *guard == 0 {
+                                        *guard = dl_ms;
+                                    }
+                                }
+                            }
                             let mut payload = Vec::with_capacity(5 + bytes.len());
                             payload.push(desk_core::FRAME_CODEC_JPEG);
                             payload.extend_from_slice(&w.to_le_bytes());

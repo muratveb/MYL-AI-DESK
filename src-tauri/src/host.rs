@@ -423,25 +423,12 @@ async fn handle_incoming_connection(
                             },
                             None,
                         )
-                    } else if slow_relay && !last_sent_was_native {
-                        // On a 45 KB/s relay: during active drag/scroll use compact ~20 KB frame (~400 ms);
-                        // once calm, restore native canvas so dirty-rects stay tiny and sharp.
+                    } else if slow_relay && active_motion && bytes_now > 55_000 {
+                        // Large full-screen change on slow relay: stay at readable 1280p (never blurry 960px!).
                         (
                             desk_capture::CaptureOptions {
-                                jpeg_quality: 36,
-                                max_width: Some(960),
-                                sharp_chroma_444: false,
-                                allow_dirty_rect: false,
-                            },
-                            last_hash,
-                        )
-                    } else if slow_relay && active_motion && bytes_now > 35_000 {
-                        // Large full-screen change (e.g. window drag) on slow relay: switch to compact
-                        // ~20 KB motion frame so input stays responsive (< 400 ms) instead of 4+ sec!
-                        (
-                            desk_capture::CaptureOptions {
-                                jpeg_quality: 36,
-                                max_width: Some(960),
+                                jpeg_quality: 44,
+                                max_width: Some(1280),
                                 sharp_chroma_444: false,
                                 allow_dirty_rect: false,
                             },
@@ -450,7 +437,7 @@ async fn handle_incoming_connection(
                     } else {
                         let (mw, jq) = if slow_relay {
                             // Keep native res so small clicks/cursor/text changes send tiny 2-15 KB dirty-rects!
-                            (None, 50)
+                            (None, 52)
                         } else {
                             AUTO_LEVELS[level as usize]
                         };

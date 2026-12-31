@@ -73,6 +73,59 @@ async fn quic_loopback_handshake_and_frame() {
 
 #[tokio::test]
 #[ignore]
+async fn relay_pipelined_throughput_probe() {
+    use std::time::{Duration, Instant};
+
+    let mk = |seed: u8| async move {
+        iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+            .secret_key(iroh::SecretKey::from_bytes(&[seed; 32]))
+            .alpns(vec![desk_core::ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind()
+            .await
+            .expect("bind")
+    };
+    let host_ep = mk(55).await;
+    let client_ep = mk(66).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), host_ep.online()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), client_ep.online()).await;
+    let h_relay = host_ep.addr().relay_urls().next().expect("relay").clone();
+    println!("RELAY={h_relay}");
+    let host_id = host_ep.id();
+
+    let host_task = tokio::spawn(async move {
+        let conn = host_ep.accept().await.expect("accept").await.expect("conn");
+        let mut vid = conn.open_uni().await.expect("uni");
+        let chunk = vec![0xCDu8; 65_000];
+        // Pipelined: 40 frames back-to-back (2.6 MB) to measure true relay ceiling
+        for seq in 1u64..=40 {
+            write_frame(&mut vid, 1920, 1080, seq, &chunk).await.expect("write");
+        }
+        let _ = vid.finish();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    let addr = iroh::EndpointAddr::new(host_id).with_relay_url(h_relay);
+    let conn = client_ep.connect(addr, desk_core::ALPN).await.expect("connect");
+    let mut vid = conn.accept_uni().await.expect("accept uni");
+    let t0 = Instant::now();
+    let mut total = 0usize;
+    for i in 1..=40 {
+        let (_h, d) = read_frame(&mut vid).await.expect("read");
+        total += d.len();
+        if i % 10 == 0 {
+            let s = t0.elapsed().as_secs_f64();
+            println!(
+                "PIPELINED frames={i} bytes={total} secs={s:.2} KBps={:.0}",
+                total as f64 / 1024.0 / s
+            );
+        }
+    }
+    host_task.abort();
+}
+
+#[tokio::test]
+#[ignore]
 async fn relay_latency_probe() {
     use std::time::{Duration, Instant};
 

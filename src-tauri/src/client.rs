@@ -292,9 +292,44 @@ pub async fn connect_to_peer(
         }
     };
 
-    // Check if connection uses direct IP vs relay (heuristic via iroh conn paths if available)
+    // Detect whether iroh actually punched a direct UDP IP path vs being stuck on n0's
+    // heavily rate-limited (~45 KB/s) public relay. Give hole-punching up to 1.5s to promote;
+    // if still relay-only behind a corporate/hospital firewall, automatically switch to our
+    // unthrottled low-latency HTTPS-443 server tunnel (independent control + video streams!).
+    let mut has_direct_ip = transport == TransportKind::Lan
+        || conn.paths().iter().any(|p| p.is_ip());
+    if !has_direct_ip && can_try_tunnel {
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if conn.paths().iter().any(|p| p.is_ip()) {
+                has_direct_ip = true;
+                break;
+            }
+        }
+        if !has_direct_ip {
+            tracing::info!(
+                "iroh has no direct UDP path (stuck on rate-limited public relay); switching to fast HTTPS-443 tunnel"
+            );
+            conn.close(0u32.into(), b"prefer-https443");
+            return crate::http_tunnel::connect_via_https_tunnel(
+                state,
+                app,
+                target_input,
+                effective_password,
+                manual_consent,
+                Some("Hızlı HTTPS-443".to_string()),
+                frame_channel,
+            )
+            .await;
+        }
+    }
+
     if transport != TransportKind::Lan {
-        transport = TransportKind::P2p;
+        transport = if has_direct_ip {
+            TransportKind::P2p
+        } else {
+            TransportKind::Relay
+        };
     }
 
     let (mut ctrl_send, mut ctrl_recv) = conn
