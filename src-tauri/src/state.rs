@@ -369,6 +369,12 @@ impl AppState {
     pub async fn publish_directory_now(&self, app: Option<&AppHandle>) -> bool {
         let dir_opt = self.directory.lock().await.clone();
         let Some(dir) = dir_opt else { return false };
+        let relay_url = self
+            .endpoint
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|ep| ep.active_relay_url());
         let (sk, device_id, alias, eid) = {
             let Ok(id) = self.identity.read() else {
                 return false;
@@ -379,11 +385,11 @@ impl AppState {
             (sk, id.device_id.clone(), id.alias.clone(), id.endpoint_id.clone())
         };
         match dir
-            .publish_identity(sk, &device_id, alias.as_ref(), &eid)
+            .publish_identity(sk, &device_id, alias.as_ref(), &eid, relay_url.as_deref())
             .await
         {
             Ok(()) => {
-                info!("Published identity to global Pkarr DHT directory");
+                info!("Published identity to global Pkarr HTTPS/DHT directory (relay={relay_url:?})");
                 if let Ok(mut st) = self.network_status.write() {
                     st.dht_published = true;
                     st.status_text = "Çevrimiçi · P2P/DHT Yayınlandı".to_string();
@@ -394,7 +400,15 @@ impl AppState {
                 true
             }
             Err(e) => {
-                warn!("Pkarr DHT publish warning: {e}");
+                warn!("Pkarr directory publish warning: {e}");
+                if let Ok(mut st) = self.network_status.write()
+                    && !st.dht_published
+                {
+                    st.status_text = "P2P hazır · Dizin tekrar deneniyor...".to_string();
+                }
+                if let Some(handle) = app {
+                    self.emit_network_status(handle);
+                }
                 false
             }
         }
@@ -553,17 +567,23 @@ impl AppState {
                 let pub_state = Arc::clone(&self);
                 let pub_app = app.clone();
                 tokio::spawn(async move {
-                    // Retry aggressively on startup until the initial global DHT publish succeeds.
-                    for delay in [0u64, 3, 8, 15, 30] {
-                        if delay > 0 {
-                            tokio::time::sleep(Duration::from_secs(delay)).await;
-                        }
+                    // Retry quickly at startup and keep retrying every 10s until initial publish succeeds.
+                    let mut attempts = 0u32;
+                    loop {
                         if pub_state.publish_directory_now(Some(&pub_app)).await {
                             break;
                         }
+                        let wait_secs = match attempts {
+                            0 => 3,
+                            1 => 6,
+                            _ => 10,
+                        };
+                        attempts = attempts.saturating_add(1);
+                        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
                     }
+                    // Periodically republish every 15 minutes so relay/DHT TTL stays fresh.
                     loop {
-                        tokio::time::sleep(Duration::from_secs(20 * 60)).await;
+                        tokio::time::sleep(Duration::from_secs(15 * 60)).await;
                         let _ = pub_state.publish_directory_now(Some(&pub_app)).await;
                     }
                 });

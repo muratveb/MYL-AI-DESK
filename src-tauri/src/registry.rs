@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(2))
         .build()
         .unwrap_or_default()
 }

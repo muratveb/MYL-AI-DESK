@@ -94,8 +94,8 @@ pub async fn connect_to_peer(
     let dir = state.directory.lock().await.clone();
     let registry_url = state.current_settings().registry_url;
 
-    // Resolution order: 1) LAN cache (<10ms) -> 2) Registry DB -> 3) Pkarr DHT
-    let (endpoint_id_hex, resolved_device_id, mut transport) =
+    // Resolution order: 1) LAN cache (<10ms) -> 2) Registry DB -> 3) Pkarr HTTPS relays / DHT
+    let (endpoint_id_hex, resolved_device_id, relay_url, mut transport) =
         match DeskEndpoint::resolve_target(&target, &lan, None).await {
             Ok(found) => found,
             Err(_) => {
@@ -114,6 +114,7 @@ pub async fn connect_to_peer(
                     (
                         reg_peer.endpoint_id,
                         Some(reg_peer.device_id),
+                        None,
                         TransportKind::P2p,
                     )
                 } else {
@@ -158,7 +159,7 @@ pub async fn connect_to_peer(
     }
 
     let conn = ep
-        .connect_hex(&endpoint_id_hex)
+        .connect_hex_with_relay(&endpoint_id_hex, relay_url.as_deref())
         .await
         .map_err(|e| ConnectErrorPayload {
             code: "connect_failed".into(),

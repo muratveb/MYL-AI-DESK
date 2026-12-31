@@ -4,7 +4,7 @@ use desk_core::{
     ALPN, ConnectTarget, ControlMessage, FRAME_CODEC_JPEG, FrameHeader, TransportKind,
 };
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
-use iroh::{Endpoint, EndpointId, SecretKey};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use thiserror::Error;
 
 use crate::directory::DirectoryService;
@@ -64,56 +64,89 @@ impl DeskEndpoint {
         incoming.await.ok()
     }
 
-    /// Resolves a `ConnectTarget` using LAN cache first, then global Pkarr DHT/Relays.
+    pub fn active_relay_url(&self) -> Option<String> {
+        self.endpoint
+            .addr()
+            .relay_urls()
+            .next()
+            .map(|u| u.to_string())
+    }
+
+    /// Resolves a `ConnectTarget` using LAN cache first, then global Pkarr HTTPS Relays / DHT.
+    /// Returns `(endpoint_id_hex, device_id, relay_url, transport)`.
     pub async fn resolve_target(
         target: &ConnectTarget,
         lan: &LanDiscovery,
         dir: Option<&DirectoryService>,
-    ) -> Result<(String, Option<String>, TransportKind), NetError> {
+    ) -> Result<(String, Option<String>, Option<String>, TransportKind), NetError> {
         match target {
-            ConnectTarget::EndpointId(eid) => Ok((eid.clone(), None, TransportKind::P2p)),
+            ConnectTarget::EndpointId(eid) => Ok((eid.clone(), None, None, TransportKind::P2p)),
             ConnectTarget::DirectAddr(addr) => Err(NetError::Connect(format!(
                 "Doğrudan IP:Port ({addr}) yerine 16 haneli ID veya @myldesk adresi kullanın."
             ))),
             ConnectTarget::DeviceId(id) => {
                 if let Some(peer) = lan.resolve_by_id(id.as_str()) {
-                    return Ok((peer.endpoint_id, Some(peer.device_id), TransportKind::Lan));
+                    return Ok((peer.endpoint_id, Some(peer.device_id), None, TransportKind::Lan));
                 }
                 if let Some(dir) = dir
                     && let Some(peer) = dir.resolve("id", id.as_str()).await
                 {
-                    return Ok((peer.endpoint_id, Some(peer.device_id), TransportKind::P2p));
+                    return Ok((
+                        peer.endpoint_id,
+                        Some(peer.device_id),
+                        peer.relay_url,
+                        TransportKind::P2p,
+                    ));
                 }
                 Err(NetError::NotFound(id.formatted()))
             }
             ConnectTarget::Alias(alias) => {
                 if let Some(peer) = lan.resolve_by_alias(alias.as_str()) {
-                    return Ok((peer.endpoint_id, Some(peer.device_id), TransportKind::Lan));
+                    return Ok((peer.endpoint_id, Some(peer.device_id), None, TransportKind::Lan));
                 }
                 if let Some(dir) = dir
                     && let Some(peer) = dir.resolve("alias", alias.as_str()).await
                 {
-                    return Ok((peer.endpoint_id, Some(peer.device_id), TransportKind::P2p));
+                    return Ok((
+                        peer.endpoint_id,
+                        Some(peer.device_id),
+                        peer.relay_url,
+                        TransportKind::P2p,
+                    ));
                 }
                 Err(NetError::NotFound(alias.to_string()))
             }
         }
     }
 
-    /// Connects to a remote peer by 64-char hex `EndpointId` over end-to-end encrypted QUIC.
-    pub async fn connect_hex(&self, endpoint_id_hex: &str) -> Result<Connection, NetError> {
+    /// Connects to a remote peer by 64-char hex `EndpointId` (optionally hinted with its `RelayUrl`).
+    pub async fn connect_hex_with_relay(
+        &self,
+        endpoint_id_hex: &str,
+        relay_url: Option<&str>,
+    ) -> Result<Connection, NetError> {
         let bytes: [u8; 32] = hex::decode(endpoint_id_hex)
             .map_err(|e| NetError::Protocol(format!("Geçersiz EndpointId hex: {e}")))?
             .try_into()
             .map_err(|_| NetError::Protocol("EndpointId 32 byte olmalıdır".into()))?;
         let eid = EndpointId::from_bytes(&bytes)
             .map_err(|e| NetError::Protocol(format!("Geçersiz EndpointId: {e}")))?;
-        let conn = self
-            .endpoint
-            .connect(eid, ALPN)
-            .await
-            .map_err(|e| NetError::Connect(e.to_string()))?;
+
+        let conn = if let Some(r_str) = relay_url
+            && let Ok(r_url) = RelayUrl::from_str(r_str)
+        {
+            let addr = EndpointAddr::new(eid).with_relay_url(r_url);
+            self.endpoint.connect(addr, ALPN).await
+        } else {
+            self.endpoint.connect(eid, ALPN).await
+        }
+        .map_err(|e| NetError::Connect(e.to_string()))?;
         Ok(conn)
+    }
+
+    /// Connects to a remote peer by 64-char hex `EndpointId` over end-to-end encrypted QUIC.
+    pub async fn connect_hex(&self, endpoint_id_hex: &str) -> Result<Connection, NetError> {
+        self.connect_hex_with_relay(endpoint_id_hex, None).await
     }
 
     pub fn parse_endpoint_id_str(s: &str) -> Result<String, NetError> {
