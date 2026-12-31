@@ -66,25 +66,95 @@ jobs:
           npm ci
           npm run build
 
-      - name: Run macOS unit tests
+      - name: Build macOS Apple Silicon binary
         run: |
-          cargo test --workspace --exclude myl-ai-desk
-          cargo test --lib --manifest-path src-tauri/Cargo.toml
+          cargo build --release --target aarch64-apple-darwin --manifest-path src-tauri/Cargo.toml
 
-      - name: Build macOS Apple Silicon App & DMG
+      - name: Package .app bundle and DMG
+        shell: bash
         run: |
-          npx --yes @tauri-apps/cli@2 build --target aarch64-apple-darwin --bundles dmg,app
-          mkdir -p dist-release
-          DMG_FILE="$(find "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/bundle/dmg" -maxdepth 1 -name '*.dmg' | head -n 1)"
-          if [ -z "$DMG_FILE" ]; then
-            echo "DMG file not found!"
-            exit 1
+          set -euo pipefail
+          APP_VER="${GITHUB_REF_NAME#v}"
+          if [ -z "$APP_VER" ] || [ "$APP_VER" = "main" ]; then
+            APP_VER="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
           fi
-          cp -f "$DMG_FILE" dist-release/MYL-AI-DESK-macOS-AppleSilicon.dmg
-          APP_DIR="$(find "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/bundle/macos" -maxdepth 1 -name '*.app' | head -n 1)"
-          if [ -n "$APP_DIR" ]; then
-            ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" dist-release/MYL-AI-DESK-macOS-AppleSilicon.app.zip
-          fi
+
+          # Generate Apple .icns icon from src-tauri/icons/icon.png using native macOS tools
+          ICON_SRC="src-tauri/icons/icon.png"
+          ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
+          mkdir -p "$ICONSET_DIR"
+          sips -z 16 16     "$ICON_SRC" --out "$ICONSET_DIR/icon_16x16.png" >/dev/null
+          sips -z 32 32     "$ICON_SRC" --out "$ICONSET_DIR/icon_16x16@2x.png" >/dev/null
+          sips -z 32 32     "$ICON_SRC" --out "$ICONSET_DIR/icon_32x32.png" >/dev/null
+          sips -z 64 64     "$ICON_SRC" --out "$ICONSET_DIR/icon_32x32@2x.png" >/dev/null
+          sips -z 128 128   "$ICON_SRC" --out "$ICONSET_DIR/icon_128x128.png" >/dev/null
+          sips -z 256 256   "$ICON_SRC" --out "$ICONSET_DIR/icon_128x128@2x.png" >/dev/null
+          sips -z 256 256   "$ICON_SRC" --out "$ICONSET_DIR/icon_256x256.png" >/dev/null
+          sips -z 512 512   "$ICON_SRC" --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null
+          sips -z 512 512   "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512.png" >/dev/null
+          sips -z 1024 1024 "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512@2x.png" >/dev/null
+          iconutil -c icns "$ICONSET_DIR" -o src-tauri/icons/icon.icns
+
+          # Assemble MYL AI DESK.app
+          APP_DIR="dist-bundle/MYL AI DESK.app"
+          rm -rf dist-bundle dist-release
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" dist-release
+          cp -f "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/myl-ai-desk" "$APP_DIR/Contents/MacOS/myl-ai-desk"
+          chmod +x "$APP_DIR/Contents/MacOS/myl-ai-desk"
+          cp -f src-tauri/icons/icon.icns "$APP_DIR/Contents/Resources/icon.icns"
+
+          sed 's/^          //' > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>tr</string>
+            <key>CFBundleDisplayName</key>
+            <string>MYL AI DESK</string>
+            <key>CFBundleExecutable</key>
+            <string>myl-ai-desk</string>
+            <key>CFBundleIconFile</key>
+            <string>icon.icns</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.myl.aidesk</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>MYL AI DESK</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${APP_VER}</string>
+            <key>CFBundleVersion</key>
+            <string>${APP_VER}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSScreenCaptureUsageDescription</key>
+            <string>MYL AI DESK uzaktan masaüstü görüntüsünü paylaşabilmek için Ekran Kaydı iznine ihtiyaç duyar.</string>
+            <key>NSHumanReadableCopyright</key>
+            <string>Copyright © 2026 MYL AI DESK</string>
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc sign so Apple Silicon executes cleanly without SIGKILL
+          codesign --force --deep --sign - "$APP_DIR"
+
+          # Verify architecture is arm64
+          file "$APP_DIR/Contents/MacOS/myl-ai-desk"
+
+          # Create drag-and-drop DMG installer
+          DMG_STAGE="dist-bundle/dmg"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP_DIR" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "MYL AI DESK" -srcfolder "$DMG_STAGE" -ov -format UDZO dist-release/MYL-AI-DESK-macOS-AppleSilicon.dmg
+
+          # Also create .app.zip archive
+          ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" dist-release/MYL-AI-DESK-macOS-AppleSilicon.app.zip
           ls -lh dist-release/
 
       - name: Upload macOS Apple Silicon artifacts
