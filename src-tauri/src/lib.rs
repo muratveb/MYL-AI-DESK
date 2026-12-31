@@ -5,6 +5,7 @@ pub mod installer;
 pub mod recovery_pdf;
 pub mod registry;
 pub mod state;
+pub mod webview2_shim;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -66,6 +67,8 @@ fn trim_working_set_hint() {
 }
 
 pub fn run() {
+    webview2_shim::ensure_linked();
+
     if let Some(code) = installer::handle_cli_flags_if_any() {
         std::process::exit(code);
     }
