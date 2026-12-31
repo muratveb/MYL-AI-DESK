@@ -75,15 +75,31 @@ export default function App() {
 
   const quickInputRef = useRef<HTMLInputElement | null>(null);
   const canvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const canvasCtxRef = useRef<Map<string, CanvasRenderingContext2D>>(new Map());
   const sessionToTabRef = useRef<Map<string, string>>(new Map());
-  const decodingRef = useRef<Map<string, boolean>>(new Map());
-  const frameQueueRef = useRef<Map<string, ArrayBuffer[]>>(new Map());
+  const drainingRef = useRef<Map<string, boolean>>(new Map());
+  const decodeQueueRef = useRef<
+    Map<
+      string,
+      Array<{
+        fullW: number;
+        fullH: number;
+        dx: number;
+        dy: number;
+        dw: number;
+        dh: number;
+        promise: Promise<ImageBitmap | null>;
+        cancelled: boolean;
+      }>
+    >
+  >(new Map());
 
   const registerCanvas = useCallback((tabId: string, canvas: HTMLCanvasElement | null) => {
     if (canvas) {
       canvasesRef.current.set(tabId, canvas);
     } else {
       canvasesRef.current.delete(tabId);
+      canvasCtxRef.current.delete(tabId);
     }
   }, []);
 
@@ -349,21 +365,58 @@ export default function App() {
       );
       setActiveTabId(tabId);
 
-      // Unified binary frame decoder:
+      // Parallel pre-decoding ordered paint queue:
       //   codec 1 (full frame): [1][w LE][h LE][jpeg...]
-      //   codec 2 (dirty rect): [2][fullW LE][fullH LE][rx LE][ry LE][rw LE][rh LE][jpeg...]
-      const decodeNext = (tabKey: string) => {
-        const q = frameQueueRef.current.get(tabKey);
-        if (!q || q.length === 0) {
-          decodingRef.current.set(tabKey, false);
-          return;
+      //   codec 2 (dirty rect / parallel strip): [2][fullW LE][fullH LE][rx LE][ry LE][rw LE][rh LE][jpeg...]
+      const drainPaintQueue = async (tabKey: string) => {
+        if (drainingRef.current.get(tabKey)) return;
+        drainingRef.current.set(tabKey, true);
+        try {
+          while (true) {
+            const q = decodeQueueRef.current.get(tabKey);
+            if (!q || q.length === 0) break;
+            const job = q.shift()!;
+            const bitmap = await job.promise;
+            if (!bitmap) continue;
+            if (job.cancelled) {
+              bitmap.close();
+              continue;
+            }
+            const canvas = canvasesRef.current.get(tabKey);
+            if (!canvas) {
+              bitmap.close();
+              continue;
+            }
+            if (canvas.width !== job.fullW || canvas.height !== job.fullH) {
+              canvas.width = job.fullW;
+              canvas.height = job.fullH;
+              canvas.dispatchEvent(new Event("myl-resize"));
+            }
+            let ctx = canvasCtxRef.current.get(tabKey);
+            if (!ctx || ctx.canvas !== canvas) {
+              ctx =
+                canvas.getContext("2d", { alpha: false, desynchronized: true }) ??
+                canvas.getContext("2d", { alpha: false }) ??
+                undefined;
+              if (ctx) {
+                canvasCtxRef.current.set(tabKey, ctx);
+              }
+            }
+            if (ctx) {
+              ctx.imageSmoothingEnabled = true;
+              ctx.imageSmoothingQuality = "high";
+              ctx.drawImage(bitmap, job.dx, job.dy, job.dw, job.dh);
+            }
+            bitmap.close();
+          }
+        } finally {
+          drainingRef.current.set(tabKey, false);
         }
-        const buf = q.shift()!;
-        const canvas = canvasesRef.current.get(tabKey);
-        if (!canvas || buf.byteLength < 7) {
-          decodeNext(tabKey);
-          return;
-        }
+      };
+
+      const channel = new Channel<ArrayBuffer>();
+      channel.onmessage = (buf) => {
+        if (!(buf instanceof ArrayBuffer) || buf.byteLength < 7) return;
         const view = new DataView(buf);
         const codec = view.getUint8(0);
         const fullW = view.getUint16(1, true);
@@ -374,60 +427,42 @@ export default function App() {
         let dh = fullH;
         let jpegOffset = 5;
         if (codec === 2) {
-          if (buf.byteLength < 15) {
-            decodeNext(tabKey);
-            return;
-          }
+          if (buf.byteLength < 15) return;
           dx = view.getUint16(5, true);
           dy = view.getUint16(7, true);
           dw = view.getUint16(9, true);
           dh = view.getUint16(11, true);
           jpegOffset = 13;
         }
-        const jpegSlice = new Uint8Array(buf, jpegOffset);
-        const blob = new Blob([jpegSlice], { type: "image/jpeg" });
-        decodingRef.current.set(tabKey, true);
-        createImageBitmap(blob)
-          .then((bitmap) => {
-            if (canvas.width !== fullW || canvas.height !== fullH) {
-              canvas.width = fullW;
-              canvas.height = fullH;
-              canvas.dispatchEvent(new Event("myl-resize"));
-            }
-            const ctx = canvas.getContext("2d", { alpha: false });
-            if (ctx) {
-              ctx.imageSmoothingEnabled = true;
-              ctx.imageSmoothingQuality = "high";
-              ctx.drawImage(bitmap, dx, dy, dw, dh);
-            }
-            bitmap.close();
-          })
-          .catch(() => {})
-          .finally(() => decodeNext(tabKey));
-      };
-
-      const channel = new Channel<ArrayBuffer>();
-      channel.onmessage = (buf) => {
-        if (!(buf instanceof ArrayBuffer) || buf.byteLength < 7) return;
-        const codec = new DataView(buf).getUint8(0);
-        let q = frameQueueRef.current.get(tabId);
+        // Start decoding immediately in Chromium's worker pool so 4 parallel strips decode concurrently!
+        const blob = new Blob([new Uint8Array(buf, jpegOffset)], { type: "image/jpeg" });
+        const job = {
+          fullW,
+          fullH,
+          dx,
+          dy,
+          dw,
+          dh,
+          promise: createImageBitmap(blob).catch(() => null),
+          cancelled: false,
+        };
+        let q = decodeQueueRef.current.get(tabId);
         if (!q) {
           q = [];
-          frameQueueRef.current.set(tabId, q);
+          decodeQueueRef.current.set(tabId, q);
         }
         if (codec === 1) {
-          // A fresh full frame supersedes all older pending frames/rects.
+          for (const old of q) old.cancelled = true;
           q.length = 0;
-          q.push(buf);
+          q.push(job);
         } else {
           if (q.length >= 48) {
-            q.shift();
+            const dropped = q.shift();
+            if (dropped) dropped.cancelled = true;
           }
-          q.push(buf);
+          q.push(job);
         }
-        if (!decodingRef.current.get(tabId)) {
-          decodeNext(tabId);
-        }
+        void drainPaintQueue(tabId);
       };
 
       try {

@@ -9,9 +9,10 @@ use crate::{
 };
 
 const MONITOR_CACHE_TTL: Duration = Duration::from_secs(3);
+const PARALLEL_PIXEL_THRESHOLD: usize = 240_000;
 
 pub struct MacosCapturer {
-    rgb_buf: Vec<u8>,
+    rect_rgba: Vec<u8>,
     prev_rgba: Vec<u8>,
     prev_w: usize,
     prev_h: usize,
@@ -23,7 +24,7 @@ pub struct MacosCapturer {
 impl MacosCapturer {
     pub fn new() -> Self {
         Self {
-            rgb_buf: Vec::new(),
+            rect_rgba: Vec::new(),
             prev_rgba: Vec::new(),
             prev_w: 0,
             prev_h: 0,
@@ -89,7 +90,6 @@ impl Default for MacosCapturer {
     }
 }
 
-/// Exact row-by-row RGBA diff returning the tightest 8-pixel-aligned dirty rectangle.
 fn find_dirty_rect_rgba(cur: &[u8], prev: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
     let row_bytes = w * 4;
     if prev.len() != cur.len() || cur.len() < row_bytes * h || w == 0 || h == 0 {
@@ -137,11 +137,38 @@ fn find_dirty_rect_rgba(cur: &[u8], prev: &[u8], w: usize, h: usize) -> Option<(
     Some((x, y, x2.saturating_sub(x).max(1), y2.saturating_sub(y).max(1)))
 }
 
-fn rgba_scale_if_needed(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
+fn rgba_scale_if_needed(src: Vec<u8>, src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
     if dst_w == src_w && dst_h == src_h {
-        return src.to_vec();
+        return src;
     }
     let mut dst = vec![0u8; dst_w * dst_h * 4];
+    // Fast exact 2x box filter for Retina MacBook displays (~6x faster than float bilinear).
+    if src_w == dst_w * 2 && src_h == dst_h * 2 {
+        let srow = src_w * 4;
+        for y in 0..dst_h {
+            let r0 = y * 2 * srow;
+            let r1 = r0 + srow;
+            let dr = y * dst_w * 4;
+            for x in 0..dst_w {
+                let i00 = r0 + x * 8;
+                let i10 = i00 + 4;
+                let i01 = r1 + x * 8;
+                let i11 = i01 + 4;
+                let di = dr + x * 4;
+                for c in 0..3 {
+                    let sum = src[i00 + c] as u16
+                        + src[i10 + c] as u16
+                        + src[i01 + c] as u16
+                        + src[i11 + c] as u16
+                        + 2;
+                    dst[di + c] = (sum >> 2) as u8;
+                }
+                dst[di + 3] = 255;
+            }
+        }
+        return dst;
+    }
+
     let max_sx = src_w.saturating_sub(1);
     let max_sy = src_h.saturating_sub(1);
     let x_scale = (src_w as f32) / (dst_w as f32);
@@ -186,7 +213,7 @@ fn rgba_scale_if_needed(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, ds
     dst
 }
 
-fn rgba_rect_to_rgb(
+fn copy_rgba_rect(
     rgba: &[u8],
     src_w: usize,
     rx: usize,
@@ -195,18 +222,121 @@ fn rgba_rect_to_rgb(
     rh: usize,
     dst: &mut Vec<u8>,
 ) {
-    dst.resize(rw * rh * 3, 0);
+    let row_bytes = rw * 4;
+    dst.resize(row_bytes * rh, 0);
     for row in 0..rh {
         let src_off = ((ry + row) * src_w + rx) * 4;
-        let dst_off = row * rw * 3;
-        let s = &rgba[src_off..src_off + rw * 4];
-        let d = &mut dst[dst_off..dst_off + rw * 3];
-        for (px, out) in s.chunks_exact(4).zip(d.chunks_exact_mut(3)) {
-            out[0] = px[0];
-            out[1] = px[1];
-            out[2] = px[2];
-        }
+        let dst_off = row * row_bytes;
+        dst[dst_off..dst_off + row_bytes].copy_from_slice(&rgba[src_off..src_off + row_bytes]);
     }
+}
+
+fn encode_one_rgba_jpeg(
+    slice: &[u8],
+    w: u16,
+    h: u16,
+    quality: u8,
+    sampling: SamplingFactor,
+    max_chunk_bytes: usize,
+) -> Result<Vec<u8>, CaptureError> {
+    let mut jpeg_bytes = Vec::with_capacity(if max_chunk_bytes > 0 {
+        max_chunk_bytes.min(96 * 1024)
+    } else {
+        64 * 1024
+    });
+    let mut encoder = Encoder::new(&mut jpeg_bytes, quality);
+    encoder.set_sampling_factor(sampling);
+    encoder
+        .encode(slice, w, h, ColorType::Rgba)
+        .map_err(|e| CaptureError::Encode(e.to_string()))?;
+
+    if max_chunk_bytes > 0 && jpeg_bytes.len() > max_chunk_bytes {
+        jpeg_bytes.clear();
+        let fallback_q = quality.saturating_sub(12).max(50);
+        let mut encoder = Encoder::new(&mut jpeg_bytes, fallback_q);
+        encoder.set_sampling_factor(sampling);
+        encoder
+            .encode(slice, w, h, ColorType::Rgba)
+            .map_err(|e| CaptureError::Encode(e.to_string()))?;
+    }
+    Ok(jpeg_bytes)
+}
+
+fn encode_rgba_strips_parallel(
+    src: &[u8],
+    frame_w: u16,
+    frame_h: u16,
+    base_x: usize,
+    base_y: usize,
+    reg_w: usize,
+    reg_h: usize,
+    strips: usize,
+    quality: u8,
+    sampling: SamplingFactor,
+    max_chunk_bytes: usize,
+    hash: [u8; 32],
+) -> Result<Vec<CapturedFrame>, CaptureError> {
+    let strips = strips.clamp(1, 8);
+    let raw_strip_h = (reg_h + strips - 1) / strips;
+    let strip_h = ((raw_strip_h + 7) & !7).max(8);
+    let row_bytes = reg_w * 4;
+
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(strips);
+    let mut sy = 0usize;
+    while sy < reg_h {
+        let sh = strip_h.min(reg_h - sy);
+        ranges.push((sy, sh));
+        sy += sh;
+    }
+
+    let results: Vec<Result<Vec<u8>, CaptureError>> = if ranges.len() <= 1 {
+        let (ry, rh) = ranges[0];
+        let slice = &src[ry * row_bytes..(ry + rh) * row_bytes];
+        vec![encode_one_rgba_jpeg(slice, reg_w as u16, rh as u16, quality, sampling, max_chunk_bytes)]
+    } else {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = ranges
+                .iter()
+                .map(|&(ry, rh)| {
+                    let slice = &src[ry * row_bytes..(ry + rh) * row_bytes];
+                    s.spawn(move || {
+                        encode_one_rgba_jpeg(
+                            slice,
+                            reg_w as u16,
+                            rh as u16,
+                            quality,
+                            sampling,
+                            max_chunk_bytes,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(CaptureError::Encode("thread panic".into())))
+                })
+                .collect()
+        })
+    };
+
+    let mut out = Vec::with_capacity(ranges.len());
+    for ((ry, rh), res) in ranges.into_iter().zip(results.into_iter()) {
+        out.push(CapturedFrame {
+            width: frame_w,
+            height: frame_h,
+            jpeg_bytes: res?,
+            hash,
+            dirty_rect: Some(DirtyRect {
+                x: base_x as u16,
+                y: (base_y + ry) as u16,
+                width: reg_w as u16,
+                height: rh as u16,
+            }),
+        });
+    }
+    Ok(out)
 }
 
 impl ScreenCapturer for MacosCapturer {
@@ -280,6 +410,17 @@ impl ScreenCapturer for MacosCapturer {
         opts: CaptureOptions,
         last_hash: Option<[u8; 32]>,
     ) -> Result<Option<CapturedFrame>, CaptureError> {
+        let frames = self.capture_tiles_with_options(monitor_index, opts, last_hash, usize::MAX)?;
+        Ok(frames.into_iter().next())
+    }
+
+    fn capture_tiles_with_options(
+        &mut self,
+        monitor_index: usize,
+        opts: CaptureOptions,
+        last_hash: Option<[u8; 32]>,
+        max_chunk_bytes: usize,
+    ) -> Result<Vec<CapturedFrame>, CaptureError> {
         self.refresh_monitors_if_needed()?;
         let monitor = self
             .cached_monitors
@@ -296,7 +437,6 @@ impl ScreenCapturer for MacosCapturer {
         let src_h = img.height() as usize;
         let raw_rgba = img.into_raw();
 
-        // Cap Retina 2x physical dimensions (e.g. 3024x1964) cleanly at 2560px for crisp Ultra/High or 1920px default.
         let cap_w = opts.max_width.unwrap_or(if opts.sharp_chroma_444 { 2560 } else { 1920 });
         let (enc_w, enc_h) = if src_w > cap_w {
             let scale = cap_w as f32 / src_w as f32;
@@ -313,7 +453,7 @@ impl ScreenCapturer for MacosCapturer {
             (src_w, src_h)
         };
 
-        let scaled = rgba_scale_if_needed(&raw_rgba, src_w, src_h, enc_w, enc_h);
+        let scaled = rgba_scale_if_needed(raw_rgba, src_w, src_h, enc_w, enc_h);
 
         let dirty = if self.prev_w == enc_w && self.prev_h == enc_h {
             find_dirty_rect_rgba(&scaled, &self.prev_rgba, enc_w, enc_h)
@@ -322,7 +462,7 @@ impl ScreenCapturer for MacosCapturer {
         };
 
         if dirty.is_none() && last_hash.is_some() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
 
         let use_dirty = if opts.allow_dirty_rect
@@ -335,127 +475,114 @@ impl ScreenCapturer for MacosCapturer {
             None
         };
 
-        let (jpeg_w, jpeg_h, dirty_rect) = if let Some((dx, dy, drw, drh)) = use_dirty {
-            rgba_rect_to_rgb(&scaled, enc_w, dx, dy, drw, drh, &mut self.rgb_buf);
-            (
-                drw,
-                drh,
-                Some(DirtyRect {
-                    x: dx as u16,
-                    y: dy as u16,
-                    width: drw as u16,
-                    height: drh as u16,
-                }),
-            )
-        } else {
-            rgba_rect_to_rgb(&scaled, enc_w, 0, 0, enc_w, enc_h, &mut self.rgb_buf);
-            (enc_w, enc_h, None)
-        };
+        let (base_x, base_y, reg_w, reg_h, dirty_rect, src_slice): (usize, usize, usize, usize, Option<DirtyRect>, &[u8]) =
+            if let Some((dx, dy, drw, drh)) = use_dirty {
+                copy_rgba_rect(&scaled, enc_w, dx, dy, drw, drh, &mut self.rect_rgba);
+                (
+                    dx,
+                    dy,
+                    drw,
+                    drh,
+                    Some(DirtyRect {
+                        x: dx as u16,
+                        y: dy as u16,
+                        width: drw as u16,
+                        height: drh as u16,
+                    }),
+                    &self.rect_rgba,
+                )
+            } else {
+                (0, 0, enc_w, enc_h, None, &scaled)
+            };
 
-        self.prev_rgba = scaled;
-        self.prev_w = enc_w;
-        self.prev_h = enc_h;
-
-        let mut jpeg_bytes = Vec::with_capacity(if dirty_rect.is_some() { 24 * 1024 } else { 96 * 1024 });
-        let mut encoder = Encoder::new(&mut jpeg_bytes, opts.jpeg_quality);
-        encoder.set_sampling_factor(if opts.sharp_chroma_444 {
-            SamplingFactor::F_1_1
-        } else {
-            SamplingFactor::F_2_2
-        });
-        encoder
-            .encode(&self.rgb_buf, jpeg_w as u16, jpeg_h as u16, ColorType::Rgb)
-            .map_err(|e| CaptureError::Encode(e.to_string()))?;
-
-        let mut hash = [0u8; 32];
         if dirty.is_some() {
             self.change_seq = self.change_seq.wrapping_add(1);
         }
+        let mut hash = [0u8; 32];
         hash[..8].copy_from_slice(&self.change_seq.to_le_bytes());
 
-        Ok(Some(CapturedFrame {
-            width: enc_w as u16,
-            height: enc_h as u16,
-            jpeg_bytes,
-            hash,
-            dirty_rect,
-        }))
-    }
-
-    fn capture_tiles_with_options(
-        &mut self,
-        monitor_index: usize,
-        opts: CaptureOptions,
-        last_hash: Option<[u8; 32]>,
-        max_chunk_bytes: usize,
-    ) -> Result<Vec<CapturedFrame>, CaptureError> {
-        let Some(frame) = self.capture_frame_with_options(monitor_index, opts, last_hash)? else {
-            return Ok(Vec::new());
-        };
-        if max_chunk_bytes == 0 || frame.jpeg_bytes.len() <= max_chunk_bytes {
-            return Ok(vec![frame]);
-        }
-
-        let (base_x, base_y, reg_w, reg_h) = match frame.dirty_rect {
-            Some(r) => (r.x as usize, r.y as usize, r.width as usize, r.height as usize),
-            None => (0usize, 0usize, frame.width as usize, frame.height as usize),
-        };
-        if reg_w == 0 || reg_h == 0 || self.rgb_buf.len() < reg_w * reg_h * 3 {
-            return Ok(vec![frame]);
-        }
-
-        let strips = ((frame.jpeg_bytes.len().saturating_mul(13) / 10 + max_chunk_bytes - 1)
-            / max_chunk_bytes)
-            .clamp(2, 8);
-        let raw_strip_h = (reg_h + strips - 1) / strips;
-        let strip_h = ((raw_strip_h + 7) & !7).max(8);
-        let row_bytes = reg_w * 3;
         let sampling = if opts.sharp_chroma_444 {
             SamplingFactor::F_1_1
         } else {
             SamplingFactor::F_2_2
         };
 
-        let mut tiles = Vec::with_capacity(strips);
-        let mut sy = 0usize;
-        while sy < reg_h {
-            let sh = strip_h.min(reg_h - sy);
-            let start = sy * row_bytes;
-            let end = (sy + sh) * row_bytes;
-            let slice = &self.rgb_buf[start..end];
-
-            let mut jpeg_bytes = Vec::with_capacity(max_chunk_bytes.min(96 * 1024));
-            let mut encoder = Encoder::new(&mut jpeg_bytes, opts.jpeg_quality);
-            encoder.set_sampling_factor(sampling);
-            encoder
-                .encode(slice, reg_w as u16, sh as u16, ColorType::Rgb)
-                .map_err(|e| CaptureError::Encode(e.to_string()))?;
-
-            if jpeg_bytes.len() > max_chunk_bytes {
-                jpeg_bytes.clear();
-                let fallback_q = opts.jpeg_quality.saturating_sub(12).max(50);
-                let mut encoder = Encoder::new(&mut jpeg_bytes, fallback_q);
-                encoder.set_sampling_factor(sampling);
-                encoder
-                    .encode(slice, reg_w as u16, sh as u16, ColorType::Rgb)
-                    .map_err(|e| CaptureError::Encode(e.to_string()))?;
+        let large_enough = reg_w * reg_h >= PARALLEL_PIXEL_THRESHOLD && reg_h >= 192;
+        let out = if max_chunk_bytes == 0 {
+            if large_enough {
+                encode_rgba_strips_parallel(
+                    src_slice,
+                    enc_w as u16,
+                    enc_h as u16,
+                    base_x,
+                    base_y,
+                    reg_w,
+                    reg_h,
+                    4,
+                    opts.jpeg_quality,
+                    sampling,
+                    0,
+                    hash,
+                )?
+            } else {
+                let jpeg_bytes = encode_one_rgba_jpeg(
+                    src_slice,
+                    reg_w as u16,
+                    reg_h as u16,
+                    opts.jpeg_quality,
+                    sampling,
+                    0,
+                )?;
+                vec![CapturedFrame {
+                    width: enc_w as u16,
+                    height: enc_h as u16,
+                    jpeg_bytes,
+                    hash,
+                    dirty_rect,
+                }]
             }
+        } else {
+            let single = encode_one_rgba_jpeg(
+                src_slice,
+                reg_w as u16,
+                reg_h as u16,
+                opts.jpeg_quality,
+                sampling,
+                0,
+            )?;
+            if single.len() <= max_chunk_bytes {
+                vec![CapturedFrame {
+                    width: enc_w as u16,
+                    height: enc_h as u16,
+                    jpeg_bytes: single,
+                    hash,
+                    dirty_rect,
+                }]
+            } else {
+                let strips = ((single.len().saturating_mul(13) / 10 + max_chunk_bytes - 1)
+                    / max_chunk_bytes)
+                    .clamp(2, 8);
+                encode_rgba_strips_parallel(
+                    src_slice,
+                    enc_w as u16,
+                    enc_h as u16,
+                    base_x,
+                    base_y,
+                    reg_w,
+                    reg_h,
+                    strips,
+                    opts.jpeg_quality,
+                    sampling,
+                    max_chunk_bytes,
+                    hash,
+                )?
+            }
+        };
 
-            tiles.push(CapturedFrame {
-                width: frame.width,
-                height: frame.height,
-                jpeg_bytes,
-                hash: frame.hash,
-                dirty_rect: Some(DirtyRect {
-                    x: base_x as u16,
-                    y: (base_y + sy) as u16,
-                    width: reg_w as u16,
-                    height: sh as u16,
-                }),
-            });
-            sy += sh;
-        }
-        Ok(tiles)
+        self.prev_rgba = scaled;
+        self.prev_w = enc_w;
+        self.prev_h = enc_h;
+        Ok(out)
     }
 }
 
@@ -475,5 +602,14 @@ mod tests {
         cur[idx] = 250;
         let rect = find_dirty_rect_rgba(&cur, &prev, w, h).expect("dirty rect");
         assert_eq!(rect, (16, 16, 8, 8));
+    }
+
+    #[test]
+    fn retina_2x_box_filter_scales_cleanly() {
+        let src = vec![200u8; 4 * 4 * 4];
+        let out = rgba_scale_if_needed(src, 4, 4, 2, 2);
+        assert_eq!(out.len(), 2 * 2 * 4);
+        assert_eq!(out[0], 200);
+        assert_eq!(out[3], 255);
     }
 }

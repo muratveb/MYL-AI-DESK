@@ -303,7 +303,7 @@ async fn handle_incoming_connection(
     let mouse_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let (frame_tx, mut frame_rx) =
-        watch::channel::<Option<Arc<desk_capture::CapturedFrame>>>(None);
+        watch::channel::<Option<Arc<Vec<desk_capture::CapturedFrame>>>>(None);
     let mut video_send = conn
         .open_uni()
         .await
@@ -357,9 +357,12 @@ async fn handle_incoming_connection(
             // Slow relay detected when measured throughput is below 150 KB/s (e.g. n0 relay ~45 KB/s).
             let slow_relay = bps > 0 && bps < 150_000;
 
-            // Allow 2 in-flight frames ONLY on fast links with small dirty rects;
-            // otherwise strict stop-and-wait (max 1 in-flight) makes multi-second relay bufferbloat impossible!
-            let max_in_flight = if !slow_relay && rtt_now > 0 && rtt_now <= 120 && bytes_now <= 40_000 {
+            // Allow 8 in-flight chunks (2 full 4-strip frames) on fast LAN/P2P links for true 60 FPS!
+            // On slow public relays (~45 KB/s), strict stop-and-wait (max 1) prevents bufferbloat.
+            let fast_link = !slow_relay && (rtt_now == 0 || rtt_now <= 80);
+            let max_in_flight = if fast_link {
+                8u64
+            } else if !slow_relay && rtt_now <= 160 && bytes_now <= 60_000 {
                 2u64
             } else {
                 1u64
@@ -385,7 +388,7 @@ async fn handle_incoming_connection(
 
             let mon_idx = *vid_monitor.read().await;
             let quality = *vid_quality.read().await;
-            let frame_interval = Duration::from_millis((1000 / quality.target_fps()).max(20));
+            let frame_interval = Duration::from_millis((1000 / quality.target_fps()).max(16));
             // NO periodic full-screen heartbeat! Control Ping (1s) keeps QUIC alive;
             // sending pointless 150 KB full frames on idle screens saturates 45 KB/s relays for 4+ seconds!
             let idle_since_input =
@@ -482,7 +485,7 @@ async fn handle_incoming_connection(
                 } else {
                     None
                 };
-                let res = cap.capture_frame_with_options(mon_idx, opts, hash_arg);
+                let res = cap.capture_tiles_with_options(mon_idx, opts, hash_arg, 0);
                 (cap, mons, cursor_shape, res)
             })
             .await;
@@ -515,22 +518,23 @@ async fn handle_incoming_connection(
             }
 
             match res {
-                Ok(Some(frame)) => {
+                Ok(tiles) if !tiles.is_empty() => {
+                    let first_hash = tiles[0].hash;
                     last_sent_was_native = opts.max_width.is_none();
                     if need_refine {
                         refined_sent = true;
                     } else {
-                        if last_hash != Some(frame.hash) {
+                        if last_hash != Some(first_hash) {
                             last_change_at = Instant::now();
                             refined_sent = false;
                         }
-                        last_hash = Some(frame.hash);
+                        last_hash = Some(first_hash);
                     }
-                    if frame_tx.send(Some(Arc::new(frame))).is_err() {
+                    if frame_tx.send(Some(Arc::new(tiles))).is_err() {
                         break;
                     }
                 }
-                Ok(None) => {}
+                Ok(_) => {}
                 Err(e) => {
                     warn!("Screen capture error: {e}");
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -580,76 +584,83 @@ async fn handle_incoming_connection(
                     break;
                 }
             };
-            let Some(frame) = frame_opt else {
+            let Some(tiles) = frame_opt else {
                 continue;
             };
-            seq += 1;
-            let payload_bytes = frame.jpeg_bytes.len() as u64;
-            let is_full_frame = frame.dirty_rect.is_none();
-            let write_started = Instant::now();
-            let write_res = if let Some(r) = frame.dirty_rect {
-                let mut payload = Vec::with_capacity(8 + frame.jpeg_bytes.len());
-                payload.extend_from_slice(&r.x.to_le_bytes());
-                payload.extend_from_slice(&r.y.to_le_bytes());
-                payload.extend_from_slice(&r.width.to_le_bytes());
-                payload.extend_from_slice(&r.height.to_le_bytes());
-                payload.extend_from_slice(&frame.jpeg_bytes);
-                write_frame_codec(
-                    &mut video_send,
-                    FRAME_CODEC_JPEG_RECT,
-                    frame.width,
-                    frame.height,
-                    seq,
-                    &payload,
-                )
-                .await
-            } else {
-                write_frame_codec(
-                    &mut video_send,
-                    FRAME_CODEC_JPEG,
-                    frame.width,
-                    frame.height,
-                    seq,
-                    &frame.jpeg_bytes,
-                )
-                .await
-            };
-            if write_res.is_err() {
-                break;
-            }
-            let write_ms = write_started.elapsed().as_millis() as u64;
-            let sent_ts = now_ms();
-            send_last_bytes.store(payload_bytes, Ordering::Relaxed);
-            send_write_ms.store(write_ms, Ordering::Relaxed);
-            send_last_ms_ref.store(sent_ts, Ordering::Relaxed);
-            send_seq_ref.store(seq, Ordering::Relaxed);
+            let mut failed = false;
+            for frame in tiles.iter() {
+                seq += 1;
+                let payload_bytes = frame.jpeg_bytes.len() as u64;
+                let is_full_frame = frame.dirty_rect.is_none();
+                let write_started = Instant::now();
+                let write_res = if let Some(r) = frame.dirty_rect {
+                    let mut payload = Vec::with_capacity(8 + frame.jpeg_bytes.len());
+                    payload.extend_from_slice(&r.x.to_le_bytes());
+                    payload.extend_from_slice(&r.y.to_le_bytes());
+                    payload.extend_from_slice(&r.width.to_le_bytes());
+                    payload.extend_from_slice(&r.height.to_le_bytes());
+                    payload.extend_from_slice(&frame.jpeg_bytes);
+                    write_frame_codec(
+                        &mut video_send,
+                        FRAME_CODEC_JPEG_RECT,
+                        frame.width,
+                        frame.height,
+                        seq,
+                        &payload,
+                    )
+                    .await
+                } else {
+                    write_frame_codec(
+                        &mut video_send,
+                        FRAME_CODEC_JPEG,
+                        frame.width,
+                        frame.height,
+                        seq,
+                        &frame.jpeg_bytes,
+                    )
+                    .await
+                };
+                if write_res.is_err() {
+                    failed = true;
+                    break;
+                }
+                let write_ms = write_started.elapsed().as_millis() as u64;
+                let sent_ts = now_ms();
+                send_last_bytes.store(payload_bytes, Ordering::Relaxed);
+                send_write_ms.store(write_ms, Ordering::Relaxed);
+                send_last_ms_ref.store(sent_ts, Ordering::Relaxed);
+                send_seq_ref.store(seq, Ordering::Relaxed);
 
-            if is_full_frame
-                && payload_bytes > 120_000
-                && send_last_rtt.load(Ordering::Relaxed) > 180
-            {
-                let cur = send_adapt.load(Ordering::Relaxed);
-                if cur < 3 {
-                    send_adapt.store(cur + 1, Ordering::Relaxed);
+                if is_full_frame
+                    && payload_bytes > 120_000
+                    && send_last_rtt.load(Ordering::Relaxed) > 180
+                {
+                    let cur = send_adapt.load(Ordering::Relaxed);
+                    if cur < 3 {
+                        send_adapt.store(cur + 1, Ordering::Relaxed);
+                        send_streak.store(0, Ordering::Relaxed);
+                    }
+                }
+
+                let prev_probe = send_probe_seq.load(Ordering::Relaxed);
+                if prev_probe == 0 || send_acked_ref.load(Ordering::Relaxed) >= prev_probe {
+                    send_probe_ms.store(sent_ts, Ordering::Relaxed);
+                    send_probe_bytes.store(payload_bytes, Ordering::Relaxed);
+                    send_probe_seq.store(seq, Ordering::Relaxed);
+                }
+
+                if write_ms > 350 {
+                    let cur = send_adapt.load(Ordering::Relaxed);
+                    send_adapt.store(cur.saturating_add(2).min(4), Ordering::Relaxed);
+                    send_streak.store(0, Ordering::Relaxed);
+                } else if write_ms > 180 {
+                    let cur = send_adapt.load(Ordering::Relaxed);
+                    send_adapt.store(cur.saturating_add(1).min(4), Ordering::Relaxed);
                     send_streak.store(0, Ordering::Relaxed);
                 }
             }
-
-            let prev_probe = send_probe_seq.load(Ordering::Relaxed);
-            if prev_probe == 0 || send_acked_ref.load(Ordering::Relaxed) >= prev_probe {
-                send_probe_ms.store(sent_ts, Ordering::Relaxed);
-                send_probe_bytes.store(payload_bytes, Ordering::Relaxed);
-                send_probe_seq.store(seq, Ordering::Relaxed);
-            }
-
-            if write_ms > 350 {
-                let cur = send_adapt.load(Ordering::Relaxed);
-                send_adapt.store(cur.saturating_add(2).min(4), Ordering::Relaxed);
-                send_streak.store(0, Ordering::Relaxed);
-            } else if write_ms > 180 {
-                let cur = send_adapt.load(Ordering::Relaxed);
-                send_adapt.store(cur.saturating_add(1).min(4), Ordering::Relaxed);
-                send_streak.store(0, Ordering::Relaxed);
+            if failed {
+                break;
             }
         }
     });

@@ -81,7 +81,8 @@ export const RemoteView: React.FC<Props> = ({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const now = performance.now();
-    const minDelta = e.buttons !== 0 ? 16 : 32;
+    const isDirect = tab.transport !== "relay";
+    const minDelta = isDirect ? (e.buttons !== 0 ? 6 : 10) : e.buttons !== 0 ? 16 : 32;
     if (now - lastMoveRef.current < minDelta) return;
     lastMoveRef.current = now;
     const pos = toNormalized(e);

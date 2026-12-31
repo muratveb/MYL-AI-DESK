@@ -502,10 +502,10 @@ pub async fn write_control_message(
         return Err(NetError::Protocol("Kontrol mesajı çok büyük".into()));
     }
     let len = (data.len() as u32).to_le_bytes();
-    send.write_all(&len)
-        .await
-        .map_err(|e| NetError::Stream(e.to_string()))?;
-    send.write_all(&data)
+    let mut pkt = Vec::with_capacity(4 + data.len());
+    pkt.extend_from_slice(&len);
+    pkt.extend_from_slice(&data);
+    send.write_all(&pkt)
         .await
         .map_err(|e| NetError::Stream(e.to_string()))?;
     Ok(())
@@ -545,10 +545,10 @@ pub async fn write_frame_codec(
         ts_ms,
         payload_len: payload.len() as u32,
     };
-    send.write_all(&header.encode())
-        .await
-        .map_err(|e| NetError::Stream(e.to_string()))?;
-    send.write_all(payload)
+    let mut pkt = Vec::with_capacity(FrameHeader::SIZE + payload.len());
+    pkt.extend_from_slice(&header.encode());
+    pkt.extend_from_slice(payload);
+    send.write_all(&pkt)
         .await
         .map_err(|e| NetError::Stream(e.to_string()))?;
     Ok(())

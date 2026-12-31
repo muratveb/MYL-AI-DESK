@@ -57,11 +57,9 @@ impl QualityPreset {
 
     pub fn target_fps(self) -> u64 {
         match self {
-            Self::Ultra => 30,
-            Self::High => 30,
-            Self::Auto => 30,
-            Self::Balanced => 24,
-            Self::LowBandwidth => 18,
+            Self::Ultra | Self::High | Self::Auto => 60,
+            Self::Balanced => 45,
+            Self::LowBandwidth => 24,
         }
     }
 }
