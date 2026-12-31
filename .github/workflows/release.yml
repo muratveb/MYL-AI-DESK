@@ -44,7 +44,7 @@ jobs:
           path: dist-release/MYL-AI-DESK.exe
 
   build-macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
