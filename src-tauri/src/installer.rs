@@ -780,14 +780,15 @@ mod mac {
         };
         let agent_exists = launch_agent_plist().is_file();
 
+        let is_installed = installed_path.is_some();
         InstallStatus {
-            is_installed: installed_path.is_some(),
+            is_installed,
             running_from_installed,
             install_path: installed_path.map(|p| p.display().to_string()),
             current_exe,
             autostart_enabled: agent_exists,
             service_installed: agent_exists,
-            scope: if installed_path.is_some() {
+            scope: if is_installed {
                 scope.to_string()
             } else {
                 "portable".to_string()
