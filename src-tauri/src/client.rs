@@ -307,6 +307,7 @@ pub async fn connect_to_peer(
             new_fingerprint: None,
             new_endpoint_id: None,
         })?;
+    let _ = ctrl_send.set_priority(10);
 
     let (caller_id, caller_alias, caller_hostname) = {
         let id = state.identity.read().unwrap();

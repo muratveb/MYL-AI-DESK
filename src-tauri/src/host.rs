@@ -63,6 +63,7 @@ async fn handle_incoming_connection(
         .accept_bi()
         .await
         .map_err(|e| format!("Control bi-stream accept failed: {e}"))?;
+    let _ = ctrl_send.set_priority(10);
 
     let first_msg = read_control_message(&mut ctrl_recv)
         .await
@@ -275,44 +276,76 @@ async fn handle_incoming_connection(
     let quality_notify = Arc::new(tokio::sync::Notify::new());
     let send_lock = Arc::new(tokio::sync::Mutex::new(ctrl_send));
 
-    // Credit-based QUIC flow control: at most 2 in-flight frames (zero bufferbloat, instant input!)
+    // Credit-based QUIC flow control with latest-frame-wins queue and adaptive pacing.
+    // Control stream runs at priority 10, video at -10 so input/ack ALWAYS preempts video.
     let sent_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let acked_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_sent_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_input_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let probe_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let probe_sent_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_write_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let adapt_level = Arc::new(std::sync::atomic::AtomicU8::new(1));
+    let good_streak = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let ack_notify = Arc::new(tokio::sync::Notify::new());
+    let input_wake = Arc::new(tokio::sync::Notify::new());
 
-    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<desk_capture::CapturedFrame>(2);
+    let (frame_tx, mut frame_rx) =
+        watch::channel::<Option<Arc<desk_capture::CapturedFrame>>>(None);
     let mut video_send = conn
         .open_uni()
         .await
         .map_err(|e| format!("Video uni-stream open failed: {e}"))?;
+    let _ = video_send.set_priority(-10);
+
     let mut cap_stop = stop_rx.clone();
     let vid_monitor = Arc::clone(&active_monitor);
     let vid_quality = Arc::clone(&active_quality);
     let vid_bounds = Arc::clone(&active_bounds);
     let cap_notify = Arc::clone(&quality_notify);
+    let cap_input_wake = Arc::clone(&input_wake);
     let cap_sent = Arc::clone(&sent_seq);
     let cap_acked = Arc::clone(&acked_seq);
+    let cap_last_sent_ms = Arc::clone(&last_sent_at_ms);
+    let cap_last_input_ms = Arc::clone(&last_input_at_ms);
+    let cap_adapt = Arc::clone(&adapt_level);
     let cap_ack_notify = Arc::clone(&ack_notify);
 
     let capture_task = tokio::spawn(async move {
+        use std::sync::atomic::Ordering;
         let mut cap = capturer;
         let mut last_hash: Option<[u8; 32]> = None;
         let mut last_change_at = Instant::now();
         let mut refined_sent = false;
         let mut last_sent = Instant::now() - Duration::from_secs(10);
         let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
+        const AUTO_LEVELS: [(Option<usize>, u8); 5] = [
+            (None, 62),
+            (Some(1600), 54),
+            (Some(1280), 46),
+            (Some(1024), 38),
+            (Some(800), 32),
+        ];
 
         loop {
             if *cap_stop.borrow() {
                 break;
             }
-            // Wait until fewer than 2 frames are in flight (1.0s safety fallback for older clients without FrameAck).
-            let s = cap_sent.load(std::sync::atomic::Ordering::Relaxed);
-            let a = cap_acked.load(std::sync::atomic::Ordering::Relaxed);
-            if s.saturating_sub(a) >= 2 {
+            let level = cap_adapt.load(Ordering::Relaxed).min(4);
+            let max_in_flight = if level <= 1 { 2u64 } else { 1u64 };
+
+            // Wait until fewer than max_in_flight frames are in flight.
+            // 650 ms safety timeout prevents deadlocks with older clients or dropped FrameAcks.
+            let s = cap_sent.load(Ordering::Relaxed);
+            let a = cap_acked.load(Ordering::Relaxed);
+            let last_ms = cap_last_sent_ms.load(Ordering::Relaxed);
+            if s.saturating_sub(a) >= max_in_flight
+                && last_ms > 0
+                && now_ms().saturating_sub(last_ms) < 650
+            {
                 tokio::select! {
                     _ = cap_ack_notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(40)) => {}
                     _ = cap_stop.changed() => { break; }
                 }
                 continue;
@@ -322,25 +355,29 @@ async fn handle_incoming_connection(
             let quality = *vid_quality.read().await;
             let frame_interval = Duration::from_millis((1000 / quality.target_fps()).max(20));
             let need_heartbeat = last_sent.elapsed() > Duration::from_millis(2500);
+            let idle_since_input =
+                now_ms().saturating_sub(cap_last_input_ms.load(Ordering::Relaxed));
             let need_refine = matches!(quality, QualityPreset::Auto | QualityPreset::Balanced)
+                && level <= 2
                 && !refined_sent
                 && last_hash.is_some()
-                && last_change_at.elapsed() >= Duration::from_millis(180);
+                && last_change_at.elapsed() >= Duration::from_millis(450)
+                && idle_since_input >= 600;
 
             let (opts, hash_arg) = match quality {
                 QualityPreset::High => (
                     desk_capture::CaptureOptions {
-                        jpeg_quality: 90,
-                        max_width: None,
-                        sharp_chroma_444: true,
+                        jpeg_quality: 84,
+                        max_width: if level >= 3 { Some(1600) } else { None },
+                        sharp_chroma_444: level == 0,
                         allow_dirty_rect: !need_heartbeat,
                     },
                     if need_heartbeat { None } else { last_hash },
                 ),
                 QualityPreset::LowBandwidth => (
                     desk_capture::CaptureOptions {
-                        jpeg_quality: 52,
-                        max_width: Some(1280),
+                        jpeg_quality: 42,
+                        max_width: Some(1024),
                         sharp_chroma_444: false,
                         allow_dirty_rect: false,
                     },
@@ -348,20 +385,26 @@ async fn handle_incoming_connection(
                 ),
                 QualityPreset::Auto | QualityPreset::Balanced => {
                     if need_refine {
+                        let (rq, rmw) = match level {
+                            0 => (82, None),
+                            1 => (76, Some(1600)),
+                            _ => (70, Some(1280)),
+                        };
                         (
                             desk_capture::CaptureOptions {
-                                jpeg_quality: 90,
-                                max_width: None,
-                                sharp_chroma_444: true,
+                                jpeg_quality: rq,
+                                max_width: rmw,
+                                sharp_chroma_444: false,
                                 allow_dirty_rect: false,
                             },
                             None,
                         )
                     } else {
+                        let (mw, jq) = AUTO_LEVELS[level as usize];
                         (
                             desk_capture::CaptureOptions {
-                                jpeg_quality: 64,
-                                max_width: None,
+                                jpeg_quality: jq,
+                                max_width: mw,
                                 sharp_chroma_444: false,
                                 allow_dirty_rect: !need_heartbeat,
                             },
@@ -410,7 +453,7 @@ async fn handle_incoming_connection(
                         last_hash = Some(frame.hash);
                     }
                     last_sent = Instant::now();
-                    if frame_tx.send(frame).await.is_err() {
+                    if frame_tx.send(Some(Arc::new(frame))).is_err() {
                         break;
                     }
                 }
@@ -425,6 +468,7 @@ async fn handle_incoming_connection(
             if elapsed < frame_interval {
                 tokio::select! {
                     _ = tokio::time::sleep(frame_interval - elapsed) => {}
+                    _ = cap_input_wake.notified() => {}
                     _ = cap_notify.notified() => {
                         last_hash = None;
                         refined_sent = false;
@@ -437,21 +481,33 @@ async fn handle_incoming_connection(
 
     let mut send_stop = stop_rx.clone();
     let send_seq_ref = Arc::clone(&sent_seq);
+    let send_last_ms_ref = Arc::clone(&last_sent_at_ms);
+    let send_probe_seq = Arc::clone(&probe_seq);
+    let send_probe_ms = Arc::clone(&probe_sent_ms);
+    let send_write_ms = Arc::clone(&last_write_ms);
+    let send_adapt = Arc::clone(&adapt_level);
+    let send_streak = Arc::clone(&good_streak);
+    let send_acked_ref = Arc::clone(&acked_seq);
     let video_send_task = tokio::spawn(async move {
+        use std::sync::atomic::Ordering;
         let mut seq = 0u64;
         loop {
-            let frame = tokio::select! {
-                res = frame_rx.recv() => {
-                    match res {
-                        Some(f) => f,
-                        None => break,
+            let frame_opt = tokio::select! {
+                res = frame_rx.changed() => {
+                    if res.is_err() {
+                        break;
                     }
+                    frame_rx.borrow_and_update().clone()
                 }
                 _ = send_stop.changed() => {
                     break;
                 }
             };
+            let Some(frame) = frame_opt else {
+                continue;
+            };
             seq += 1;
+            let write_started = Instant::now();
             let write_res = if let Some(r) = frame.dirty_rect {
                 let mut payload = Vec::with_capacity(8 + frame.jpeg_bytes.len());
                 payload.extend_from_slice(&r.x.to_le_bytes());
@@ -482,7 +538,27 @@ async fn handle_incoming_connection(
             if write_res.is_err() {
                 break;
             }
-            send_seq_ref.store(seq, std::sync::atomic::Ordering::Relaxed);
+            let write_ms = write_started.elapsed().as_millis() as u64;
+            let sent_ts = now_ms();
+            send_write_ms.store(write_ms, Ordering::Relaxed);
+            send_last_ms_ref.store(sent_ts, Ordering::Relaxed);
+            send_seq_ref.store(seq, Ordering::Relaxed);
+
+            let prev_probe = send_probe_seq.load(Ordering::Relaxed);
+            if prev_probe == 0 || send_acked_ref.load(Ordering::Relaxed) >= prev_probe {
+                send_probe_ms.store(sent_ts, Ordering::Relaxed);
+                send_probe_seq.store(seq, Ordering::Relaxed);
+            }
+
+            if write_ms > 350 {
+                let cur = send_adapt.load(Ordering::Relaxed);
+                send_adapt.store(cur.saturating_add(2).min(4), Ordering::Relaxed);
+                send_streak.store(0, Ordering::Relaxed);
+            } else if write_ms > 180 {
+                let cur = send_adapt.load(Ordering::Relaxed);
+                send_adapt.store(cur.saturating_add(1).min(4), Ordering::Relaxed);
+                send_streak.store(0, Ordering::Relaxed);
+            }
         }
     });
 
@@ -490,6 +566,7 @@ async fn handle_incoming_connection(
     let mut injector = create_injector();
     let mut ctrl_stop = stop_rx.clone();
     loop {
+        use std::sync::atomic::Ordering;
         let msg = tokio::select! {
             res = read_control_message(&mut ctrl_recv) => {
                 match res {
@@ -510,15 +587,27 @@ async fn handle_incoming_connection(
         match msg {
             ControlMessage::Input(ev) => {
                 if permissions.allow_input {
+                    last_input_at_ms.store(now_ms(), Ordering::Relaxed);
+                    let wake = matches!(
+                        ev,
+                        desk_core::InputEvent::MouseButton { .. }
+                            | desk_core::InputEvent::Key { .. }
+                            | desk_core::InputEvent::MouseWheel { .. }
+                    );
                     let bounds = *active_bounds.read().await;
                     let _ = injector.inject(&ev, bounds);
+                    if wake {
+                        input_wake.notify_one();
+                    }
                 }
             }
             ControlMessage::ClipboardSync { text } => {
-                if permissions.allow_clipboard
-                    && let Ok(mut cb) = arboard::Clipboard::new()
-                {
-                    let _ = cb.set_text(text);
+                if permissions.allow_clipboard {
+                    tokio::task::spawn_blocking(move || {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(text);
+                        }
+                    });
                 }
             }
             ControlMessage::SelectMonitor { index } => {
@@ -534,7 +623,37 @@ async fn handle_incoming_connection(
                 let _ = write_control_message(&mut s, &ControlMessage::Pong { ts_ms }).await;
             }
             ControlMessage::FrameAck { seq } => {
-                acked_seq.fetch_max(seq, std::sync::atomic::Ordering::Relaxed);
+                acked_seq.fetch_max(seq, Ordering::Relaxed);
+                let p_seq = probe_seq.load(Ordering::Relaxed);
+                if p_seq > 0 && seq >= p_seq {
+                    let p_ms = probe_sent_ms.load(Ordering::Relaxed);
+                    if probe_seq
+                        .compare_exchange(p_seq, 0, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                        && p_ms > 0
+                    {
+                        let ack_delay_ms = now_ms().saturating_sub(p_ms);
+                        let w_ms = last_write_ms.load(Ordering::Relaxed);
+                        if ack_delay_ms > 500 || w_ms > 350 {
+                            let cur = adapt_level.load(Ordering::Relaxed);
+                            adapt_level.store(cur.saturating_add(2).min(4), Ordering::Relaxed);
+                            good_streak.store(0, Ordering::Relaxed);
+                        } else if ack_delay_ms > 280 || w_ms > 180 {
+                            let cur = adapt_level.load(Ordering::Relaxed);
+                            adapt_level.store(cur.saturating_add(1).min(4), Ordering::Relaxed);
+                            good_streak.store(0, Ordering::Relaxed);
+                        } else if ack_delay_ms < 90 && w_ms < 45 {
+                            let streak = good_streak.fetch_add(1, Ordering::Relaxed) + 1;
+                            if streak >= 6 {
+                                good_streak.store(0, Ordering::Relaxed);
+                                let cur = adapt_level.load(Ordering::Relaxed);
+                                adapt_level.store(cur.saturating_sub(1), Ordering::Relaxed);
+                            }
+                        } else {
+                            good_streak.store(0, Ordering::Relaxed);
+                        }
+                    }
+                }
                 ack_notify.notify_one();
             }
             ControlMessage::Disconnect { .. } => break,

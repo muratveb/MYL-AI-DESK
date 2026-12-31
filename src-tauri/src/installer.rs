@@ -78,6 +78,63 @@ mod win {
         s.replace('\'', "''")
     }
 
+    pub(super) fn base64_encode(input: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TBL[((n >> 18) & 63) as usize] as char);
+            out.push(TBL[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TBL[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TBL[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    pub(super) fn ps_encode_command(script: &str) -> String {
+        let utf16: Vec<u8> = script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        base64_encode(&utf16)
+    }
+
+    pub(super) fn ps_utf8_output(script: &str) -> Result<String, String> {
+        let wrapped = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {script}"
+        );
+        let encoded = ps_encode_command(&wrapped);
+        let out = hidden_cmd("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .output()
+            .map_err(|e| format!("PowerShell çalıştırılamadı: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .trim_start_matches('\u{feff}')
+            .trim()
+            .to_string())
+    }
+
     fn is_elevated() -> bool {
         hidden_cmd("net")
             .arg("session")
@@ -189,15 +246,23 @@ mod win {
              $s.TargetPath = '{}'; \
              $s.WorkingDirectory = '{}'; \
              $s.IconLocation = '{},0'; \
-             $s.Description = 'MYL AI DESK — Güvenli Uzak Masaüstü'; \
+             $s.Description = 'MYL AI DESK - Güvenli Uzak Masaüstü'; \
              $s.Save()",
             ps_escape(&lnk_path.to_string_lossy()),
             ps_escape(&target_exe.to_string_lossy()),
             ps_escape(&work_dir.to_string_lossy()),
             ps_escape(&target_exe.to_string_lossy()),
         );
+        let encoded = ps_encode_command(&script);
         let out = hidden_cmd("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded,
+            ])
             .output()
             .map_err(|e| format!("Kısayol oluşturulamadı: {e}"))?;
         if !out.status.success() {
@@ -206,30 +271,58 @@ mod win {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
+        if !lnk_path.exists() {
+            return Err(format!(
+                "Kısayol dosyası doğrulanamadı: {}",
+                lnk_path.display()
+            ));
+        }
         Ok(())
     }
 
-    fn resolve_desktop_dir() -> PathBuf {
-        if let Ok(out) = hidden_cmd("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                "[Environment]::GetFolderPath('Desktop')",
-            ])
-            .output()
-            && out.status.success()
+    pub(super) fn resolve_desktop_dir() -> PathBuf {
+        if let Ok(text) = ps_utf8_output("[Environment]::GetFolderPath('Desktop')")
+            && !text.is_empty()
         {
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !text.is_empty() {
-                return PathBuf::from(text);
-            }
+            return PathBuf::from(text);
         }
         std::env::var_os("USERPROFILE")
             .map(|h| PathBuf::from(h).join("Desktop"))
             .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn resolve_common_desktop_dir() -> Option<PathBuf> {
+        let text = ps_utf8_output("[Environment]::GetFolderPath('CommonDesktopDirectory')").ok()?;
+        if text.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(text))
+        }
+    }
+
+    fn create_desktop_shortcut_with_fallback(
+        target_exe: &Path,
+        work_dir: &Path,
+        allow_common_fallback: bool,
+    ) {
+        let user_lnk = resolve_desktop_dir().join(SHORTCUT_NAME);
+        match create_shortcut(&user_lnk, target_exe, work_dir) {
+            Ok(()) => {}
+            Err(err) => {
+                tracing::warn!("Kullanıcı masaüstü kısayolu oluşturulamadı ({}): {err}", user_lnk.display());
+                if allow_common_fallback
+                    && let Some(common_dir) = resolve_common_desktop_dir()
+                {
+                    let common_lnk = common_dir.join(SHORTCUT_NAME);
+                    if let Err(err2) = create_shortcut(&common_lnk, target_exe, work_dir) {
+                        tracing::warn!(
+                            "Ortak masaüstü kısayolu da oluşturulamadı ({}): {err2}",
+                            common_lnk.display()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn start_menu_shortcut_path(system_scope: bool) -> PathBuf {
@@ -384,11 +477,12 @@ mod win {
         }
 
         let start_lnk = start_menu_shortcut_path(system_scope);
-        let _ = create_shortcut(&start_lnk, &target, work_dir);
+        if let Err(e) = create_shortcut(&start_lnk, &target, work_dir) {
+            tracing::warn!("Başlat menüsü kısayolu oluşturulamadı ({}): {e}", start_lnk.display());
+        }
 
         if opts.desktop_shortcut {
-            let desktop_lnk = resolve_desktop_dir().join(SHORTCUT_NAME);
-            let _ = create_shortcut(&desktop_lnk, &target, work_dir);
+            create_desktop_shortcut_with_fallback(&target, work_dir, system_scope);
         }
 
         register_uninstall_entry(system_scope, &target);
@@ -428,12 +522,12 @@ mod win {
             let current = std::env::current_exe()
                 .map_err(|e| format!("Çalışan dosya yolu alınamadı: {e}"))?;
             let autostart_flag = if opts.autostart { "1" } else { "0" };
-            let shortcut_flag = if opts.desktop_shortcut { "1" } else { "0" };
+            // Always pass --shortcut=0 to the elevated child so we create the desktop shortcut
+            // in the interactive non-elevated user's own Desktop context after elevation finishes.
             let script = format!(
-                "$p = Start-Process -FilePath '{}' -ArgumentList @('--install-system','--autostart={}','--shortcut={}','--relaunch=0') -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+                "$p = Start-Process -FilePath '{}' -ArgumentList @('--install-system','--autostart={}','--shortcut=0','--relaunch=0') -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
                 ps_escape(&current.to_string_lossy()),
                 autostart_flag,
-                shortcut_flag,
             );
             let out = hidden_cmd("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
@@ -446,6 +540,11 @@ mod win {
                     "Yönetici izni onaylanmadı veya kurulum iptal edildi. Yönetici olmadan kurmak için 'Yönetici servisi ile kur' seçeneğini kapatıp tekrar deneyin."
                         .to_string(),
                 );
+            }
+
+            if opts.desktop_shortcut {
+                let work_dir = target.parent().unwrap_or_else(|| Path::new("."));
+                create_desktop_shortcut_with_fallback(&target, work_dir, true);
             }
 
             let service_installed = task_exists(TASK_NAME);
@@ -518,6 +617,9 @@ mod win {
         let _ = fs::remove_file(start_menu_shortcut_path(true));
         let desktop_lnk = resolve_desktop_dir().join(SHORTCUT_NAME);
         let _ = fs::remove_file(desktop_lnk);
+        if let Some(common_dir) = resolve_common_desktop_dir() {
+            let _ = fs::remove_file(common_dir.join(SHORTCUT_NAME));
+        }
 
         let running_from_sys = current_norm == normalize_path_cmp(&sys_path);
         let running_from_usr = current_norm == normalize_path_cmp(&usr_path);
@@ -628,4 +730,26 @@ pub fn uninstall_app() -> Result<String, String> {
 #[cfg(not(windows))]
 pub fn handle_cli_flags_if_any() -> Option<i32> {
     None
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::win::*;
+
+    #[test]
+    fn utf16_encoded_command_preserves_turkish_chars() {
+        let encoded = ps_encode_command("Write-Output 'Masaüstü'");
+        assert!(!encoded.is_empty());
+        assert_eq!(base64_encode(b"MYL"), "TVlM");
+        assert_eq!(base64_encode(b"a"), "YQ==");
+        assert_eq!(base64_encode(b"ab"), "YWI=");
+        let echoed = ps_utf8_output("Write-Output 'Masaüstü'").expect("ps_utf8_output");
+        assert_eq!(echoed, "Masaüstü");
+    }
+
+    #[test]
+    fn resolve_desktop_dir_returns_existing_dir() {
+        let dir = resolve_desktop_dir();
+        assert!(dir.is_dir(), "expected desktop dir to exist: {}", dir.display());
+    }
 }
