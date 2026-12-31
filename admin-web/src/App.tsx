@@ -1136,55 +1136,70 @@ export default function App() {
           {tab === "deploy" && (
             <div className="space-y-5 text-xs">
               <div className="card rounded-2xl p-5 sm:p-6 space-y-3">
-                <h2 className="text-base font-bold text-slate-100">
-                  Supabase + E-posta + mylaidesk.muratyalcin.com.tr Yayın Rehberi
-                </h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-base font-bold text-slate-100">
+                    Supabase Bağlantı Durumu
+                  </h2>
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-mono border ${
+                      overview?.db_mode === "supabase_postgres"
+                        ? "bg-emerald-950/60 border-emerald-600/40 text-emerald-300"
+                        : "bg-amber-950/60 border-amber-600/40 text-amber-300"
+                    }`}
+                  >
+                    {overview?.db_mode === "supabase_postgres"
+                      ? "Aktif: Supabase PostgreSQL"
+                      : "Aktif: cPanel SQLite (Yedek)"}
+                  </span>
+                </div>
                 <p className="text-slate-400 leading-relaxed">
-                  Sunucu yerel testte SQLite ve <code>local_outbox</code> ile çalışır. Canlıya
-                  geçerken ücretsiz <strong className="text-emerald-300">Supabase</strong> +{" "}
-                  <strong className="text-sky-300">Resend</strong> (ayda 3.000 ücretsiz mail)
-                  veya <strong className="text-sky-300">Brevo</strong> bağlamak için aşağıdaki
-                  ortam değişkenlerini tanımlamanız yeterlidir.
+                  <strong className="text-emerald-300">myl-ai-desk</strong> Supabase projesi (
+                  <code>eu-central-1</code> Frankfurt) oluşturuldu ve tüm 10 tablo + RLS + indeksler +
+                  varsayılan <code>admin</code> hesabı yüklendi.
                 </p>
                 <div className="bg-[#060a11] border border-white/[0.08] rounded-xl p-4 font-mono text-[11px] text-slate-300 space-y-1 relative overflow-x-auto">
                   <button
                     onClick={() =>
                       void copy(
                         "env",
-                        `BIND_HOST=0.0.0.0\nPORT=8787\nADMIN_PASSWORD=GucluYoneticiSifresi!\nSUPABASE_URL=https://PROJE_ID.supabase.co\nSUPABASE_SERVICE_ROLE_KEY=eyJhbGci...\n# Seçenek A: Doğrudan Resend (ücretsiz 3000 mail/ay)\nRESEND_API_KEY=re_...\nMAIL_FROM="MYL AI DESK <noreply@mylaidesk.muratyalcin.com.tr>"\n# Seçenek B: Supabase Edge Function (supabase/functions/send-email)\n# SUPABASE_EMAIL_FUNCTION_URL=https://PROJE_ID.supabase.co/functions/v1/send-email`,
+                        `MYL_SUPABASE_URL = 'https://ntjgrmuuezjrlbmsmmuw.supabase.co'\nMYL_SUPABASE_SERVICE_ROLE_KEY = 'BURAYA_SERVICE_ROLE_ANAHTARINI_YAPISTIRIN'`,
                       )
                     }
                     className="sm:absolute sm:top-3 sm:right-3 mb-2 sm:mb-0 px-2.5 py-1 rounded bg-sky-500/15 text-sky-300 cursor-pointer"
                   >
                     {copied === "env" ? "Kopyalandı!" : "Kopyala"}
                   </button>
-                  <div>BIND_HOST=0.0.0.0</div>
-                  <div>PORT=8787</div>
-                  <div>ADMIN_PASSWORD=GucluYoneticiSifresi!</div>
-                  <div>SUPABASE_URL=https://PROJE_ID.supabase.co</div>
-                  <div>SUPABASE_SERVICE_ROLE_KEY=eyJhbGci...</div>
-                  <div className="text-slate-500"># E-posta gönderimi (Resend veya Supabase Edge Function):</div>
-                  <div>RESEND_API_KEY=re_...</div>
-                  <div>MAIL_FROM="MYL AI DESK &lt;noreply@mylaidesk.muratyalcin.com.tr&gt;"</div>
+                  <div className="text-emerald-300">
+                    MYL_SUPABASE_URL = &apos;https://ntjgrmuuezjrlbmsmmuw.supabase.co&apos;
+                  </div>
+                  <div className="text-slate-400">
+                    MYL_SUPABASE_SERVICE_ROLE_KEY = &apos;Supabase API Keys → service_role&apos;
+                  </div>
                 </div>
+                <p className="text-[11px] text-slate-500 leading-relaxed">
+                  Supabase Dashboard → <strong>Project Settings → API Keys</strong> bölümündeki{" "}
+                  <code>service_role</code> (gizli) anahtarını cPanel&apos;deki <code>config.php</code>{" "}
+                  dosyasında <code>MYL_SUPABASE_SERVICE_ROLE_KEY</code> alanına yapıştırmanız yeterlidir;
+                  API otomatik olarak Supabase PostgreSQL&apos;e geçer.
+                </p>
               </div>
 
               <div className="card rounded-2xl p-5 sm:p-6 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-semibold text-slate-100">
-                    Supabase SQL Şeması (001_init.sql)
+                    Kurulum Bilgisi
                   </h3>
                   {schema && (
                     <button
                       onClick={() => void copy("sql", schema.sql)}
                       className="px-3 py-1 rounded bg-sky-500/15 text-sky-300 cursor-pointer"
                     >
-                      {copied === "sql" ? "Kopyalandı!" : "SQL Kopyala"}
+                      {copied === "sql" ? "Kopyalandı!" : "Bilgiyi Kopyala"}
                     </button>
                   )}
                 </div>
-                <pre className="bg-[#060a11] border border-white/[0.08] rounded-xl p-4 overflow-x-auto text-[11px] font-mono text-emerald-200/90 max-h-80">
-                  {schema?.sql || "Şema yükleniyor..."}
+                <pre className="bg-[#060a11] border border-white/[0.08] rounded-xl p-4 overflow-x-auto text-[11px] font-mono text-emerald-200/90 max-h-60">
+                  {schema?.sql || "Bilgi yükleniyor..."}
                 </pre>
               </div>
             </div>
