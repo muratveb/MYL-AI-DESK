@@ -604,3 +604,47 @@ pub async fn disconnect_host_session(
     }
     Ok(())
 }
+
+#[tauri::command]
+pub async fn save_recovery_key_file(
+    alias: String,
+    device_id_formatted: String,
+    recovery_key: String,
+) -> Result<String, String> {
+    let local_part = alias.split('@').next().unwrap_or("myldesk");
+    let safe_name: String = local_part
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    let safe_name = if safe_name.is_empty() {
+        "myldesk".to_string()
+    } else {
+        safe_name
+    };
+    let filename = format!("myl-ai-desk-kurtarma-{safe_name}.pdf");
+
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| "Kullanıcı klasörü bulunamadı.".to_string())?;
+
+    let target_dir = if home.join("Downloads").is_dir() {
+        home.join("Downloads")
+    } else if home.join("Desktop").is_dir() {
+        home.join("Desktop")
+    } else {
+        home
+    };
+
+    let full_path = target_dir.join(filename);
+    let pdf_bytes = crate::recovery_pdf::build_recovery_pdf(
+        &alias,
+        &device_id_formatted,
+        &recovery_key,
+    );
+
+    std::fs::write(&full_path, pdf_bytes)
+        .map_err(|e| format!("PDF dosyası kaydedilemedi: {e}"))?;
+
+    Ok(full_path.display().to_string())
+}

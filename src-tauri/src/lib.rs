@@ -1,6 +1,7 @@
 pub mod client;
 pub mod commands;
 pub mod host;
+pub mod recovery_pdf;
 pub mod registry;
 pub mod state;
 
@@ -119,6 +120,7 @@ pub fn run() {
             commands::sync_clipboard,
             commands::respond_incoming,
             commands::disconnect_host_session,
+            commands::save_recovery_key_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MYL AI DESK");

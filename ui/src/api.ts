@@ -85,4 +85,14 @@ export const api = {
     }),
   disconnectHostSession: (sessionId: string) =>
     invoke<void>("disconnect_host_session", { sessionId }),
+  saveRecoveryKeyFile: (
+    alias: string,
+    deviceIdFormatted: string,
+    recoveryKey: string,
+  ) =>
+    invoke<string>("save_recovery_key_file", {
+      alias,
+      deviceIdFormatted,
+      recoveryKey,
+    }),
 };

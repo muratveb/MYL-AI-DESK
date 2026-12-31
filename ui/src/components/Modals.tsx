@@ -49,6 +49,7 @@ export const AliasModal: React.FC<{
     identity: IdentityView;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
+  const [savedFileMsg, setSavedFileMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Recovery state
   const [recAlias, setRecAlias] = useState("");
@@ -105,28 +106,19 @@ export const AliasModal: React.FC<{
     }
   };
 
-  const handleDownloadTxt = () => {
+  const handleDownloadTxt = async () => {
     if (!claimedKey) return;
-    const grouped = formatKey64(claimedKey.key).join("-");
-    const content = [
-      "MYL AI DESK — 64 HANELİ KURTARMA ANAHTARI",
-      "==========================================",
-      `Takma Ad     : ${claimedKey.alias}`,
-      `16 Haneli ID : ${claimedKey.identity.device_id_formatted}`,
-      `Kurtarma Kodu: ${grouped}`,
-      "",
-      "ÖNEMLİ: Bilgisayarınıza format attığınızda veya başka bir cihaza",
-      "geçtiğinizde bu 64 haneli kodu 'Format Sonrası Kurtar' sekmesine",
-      "girerek aynı @myldesk isminizi geri alabilirsiniz.",
-      "Bu dosyayı güvenli bir yerde saklayın ve kimseyle paylaşmayın.",
-    ].join("\r\n");
-    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `myl-ai-desk-kurtarma-${claimedKey.alias.split("@")[0]}.txt`;
-    a.click();
-    URL.revokeObjectURL(url);
+    setSavedFileMsg(null);
+    try {
+      const savedPath = await api.saveRecoveryKeyFile(
+        claimedKey.alias,
+        claimedKey.identity.device_id_formatted,
+        claimedKey.key,
+      );
+      setSavedFileMsg({ ok: true, text: `Kaydedildi: ${savedPath}` });
+    } catch (err) {
+      setSavedFileMsg({ ok: false, text: String(err) });
+    }
   };
 
   const handleRecover = async (e: React.FormEvent) => {
@@ -186,6 +178,18 @@ export const AliasModal: React.FC<{
             </div>
           </div>
 
+          {savedFileMsg && (
+            <div
+              className={`rounded-lg px-3 py-2 text-[11px] font-mono break-all ${
+                savedFileMsg.ok
+                  ? "bg-emerald-950/60 border border-emerald-600/40 text-emerald-300"
+                  : "bg-red-950/60 border border-red-600/40 text-red-300"
+              }`}
+            >
+              {savedFileMsg.ok ? `✓ ${savedFileMsg.text}` : `✕ ${savedFileMsg.text}`}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <div className="flex items-center gap-2">
               <button
@@ -205,7 +209,7 @@ export const AliasModal: React.FC<{
                 onClick={handleDownloadTxt}
                 className="px-3.5 py-2 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/30 text-sky-300 text-xs font-medium cursor-pointer"
               >
-                .txt İndir
+                .pdf İndir
               </button>
             </div>
             <button
