@@ -2,9 +2,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+const USER_AGENT: &str = "MYL-AI-DESK/0.1 (Windows NT 10.0; Win64; x64)";
+
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(6))
+        .user_agent(USER_AGENT)
         .build()
         .unwrap_or_default()
 }
@@ -54,6 +57,8 @@ pub struct RegistryResolvedPeer {
     pub alias: Option<String>,
     pub endpoint_id: String,
     #[serde(default)]
+    pub relay_url: Option<String>,
+    #[serde(default)]
     pub banned: bool,
 }
 
@@ -61,6 +66,8 @@ pub struct RegistryResolvedPeer {
 pub struct HeartbeatPayload {
     pub device_id: String,
     pub endpoint_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
     pub hostname: String,
     pub alias: Option<String>,
     pub os: String,
@@ -305,4 +312,51 @@ pub async fn report_session_event(registry_url: String, payload: SessionEventPay
         .json(&payload)
         .send()
         .await;
+}
+
+pub async fn check_health(registry_url: &str) -> desk_net::RelayDiagResult {
+    let b = base(registry_url);
+    let url = format!("{b}/api/v1/health");
+    let name = "MYL AI DESK Sunucusu".to_string();
+    if b.is_empty() {
+        return desk_net::RelayDiagResult {
+            name,
+            url,
+            ok: false,
+            status: None,
+            latency_ms: 0,
+            error: Some("Sunucu adresi boş".into()),
+        };
+    }
+    let start = std::time::Instant::now();
+    match http_client().get(&url).send().await {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let ok = resp.status().is_success();
+            desk_net::RelayDiagResult {
+                name,
+                url,
+                ok,
+                status: Some(code),
+                latency_ms: start.elapsed().as_millis() as u64,
+                error: if ok {
+                    None
+                } else {
+                    Some(format!("HTTP {code}"))
+                },
+            }
+        }
+        Err(e) => desk_net::RelayDiagResult {
+            name,
+            url,
+            ok: false,
+            status: None,
+            latency_ms: start.elapsed().as_millis() as u64,
+            error: Some(if e.is_timeout() {
+                "Zaman aşımı".into()
+            } else {
+                e.to_string()
+            }),
+        },
+    }
 }

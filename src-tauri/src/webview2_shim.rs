@@ -71,7 +71,7 @@ mod imp {
     }
 
     pub fn ensure_linked() {
-        std::hint::black_box(myl_webview2_get_proc as usize);
+        std::hint::black_box(myl_webview2_get_proc as *const () as usize);
     }
 }
 

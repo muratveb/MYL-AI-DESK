@@ -49,6 +49,9 @@ pub struct NetworkStatus {
     pub dht_published: bool,
     pub lan_ready: bool,
     pub endpoint_id: String,
+    pub relay_url: Option<String>,
+    pub proxy_detected: Option<String>,
+    pub last_error: Option<String>,
     pub status_text: String,
 }
 
@@ -118,6 +121,15 @@ pub struct AppState {
     pub auth_limiter: Mutex<AuthRateLimiter>,
 }
 
+fn migrate_legacy_registry_url(data: &mut VaultData) -> bool {
+    let cur = data.settings.registry_url.trim().trim_end_matches('/');
+    if cur.is_empty() || cur == "http://127.0.0.1:8787" || cur == "http://localhost:8787" {
+        data.settings.registry_url = "https://muratyalcin.com.tr/mylaidesk".to_string();
+        return true;
+    }
+    false
+}
+
 fn cleanup_legacy_empty_folders(data: &mut VaultData) -> bool {
     let is_legacy_only = data.devices.is_empty()
         && !data.folders.is_empty()
@@ -153,7 +165,8 @@ impl AppState {
                 },
                 Ok(VaultMode::DeviceKey) => match decrypt_vault(&bytes, &device_key) {
                     Ok((mode, mut data)) => {
-                        need_save = cleanup_legacy_empty_folders(&mut data);
+                        need_save = cleanup_legacy_empty_folders(&mut data)
+                            | migrate_legacy_registry_url(&mut data);
                         VaultState {
                             mode,
                             locked: false,
@@ -218,6 +231,9 @@ impl AppState {
                 dht_published: false,
                 lan_ready: false,
                 endpoint_id,
+                relay_url: None,
+                proxy_detected: desk_net::detect_system_proxy_url(),
+                last_error: None,
                 status_text: "Ağ başlatılıyor...".to_string(),
             }),
             client_sessions: Mutex::new(HashMap::new()),
@@ -392,7 +408,16 @@ impl AppState {
                 info!("Published identity to global Pkarr HTTPS/DHT directory (relay={relay_url:?})");
                 if let Ok(mut st) = self.network_status.write() {
                     st.dht_published = true;
-                    st.status_text = "Çevrimiçi · P2P/DHT Yayınlandı".to_string();
+                    st.last_error = None;
+                    if relay_url.is_some() {
+                        st.online = true;
+                        st.relay_url = relay_url;
+                    }
+                    st.status_text = if st.online {
+                        "Çevrimiçi · P2P/DHT Yayınlandı".to_string()
+                    } else {
+                        "Dizin yayınlandı · Relay bekleniyor".to_string()
+                    };
                 }
                 if let Some(handle) = app {
                     self.emit_network_status(handle);
@@ -401,10 +426,12 @@ impl AppState {
             }
             Err(e) => {
                 warn!("Pkarr directory publish warning: {e}");
+                let short_err: String = e.chars().take(180).collect();
                 if let Ok(mut st) = self.network_status.write()
                     && !st.dht_published
                 {
-                    st.status_text = "P2P hazır · Dizin tekrar deneniyor...".to_string();
+                    st.last_error = Some(short_err);
+                    st.status_text = "P2P/Dizin yayınlanamadı · Tekrar deneniyor...".to_string();
                 }
                 if let Some(handle) = app {
                     self.emit_network_status(handle);
@@ -478,19 +505,68 @@ impl AppState {
             host::run_host_loop(host_ep, host_state, host_app).await;
         });
 
-        // Wait briefly for relay / network online report.
-        desk_ep.wait_online(8).await;
+        // Wait briefly for relay / network online report and verify we actually got a relay URL.
+        let initial_relay = desk_ep.wait_online(10).await;
         {
             let mut st = self.network_status.write().unwrap();
-            st.online = true;
-            st.status_text = "Çevrimiçi · P2P/Relay hazır".to_string();
+            st.online = initial_relay.is_some();
+            st.relay_url = initial_relay.clone();
+            if initial_relay.is_some() {
+                st.last_error = None;
+                st.status_text = "Çevrimiçi · P2P/Relay hazır".to_string();
+            } else {
+                st.last_error = Some(
+                    "iroh relay sunucusuna bağlanılamadı (simplewall / güvenlik duvarı / proxy kontrol edin)."
+                        .to_string(),
+                );
+                st.status_text = "Ağ bekleniyor · Relay bağlanamadı".to_string();
+            }
         }
         self.emit_network_status(&app);
 
-        // 3. Lightweight 30s heartbeat loop to registry server (supports remote session termination).
-        let hb_state = Arc::clone(&self);
+        // Watch for relay coming online later (e.g. after allowing in simplewall / firewall).
+        let relay_watch_state = Arc::clone(&self);
+        let relay_watch_app = app.clone();
+        let relay_watch_ep = desk_ep.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            loop {
+                let current_relay = relay_watch_ep.active_relay_url();
+                let mut changed_to_online = false;
+                let mut changed = false;
+                if let Ok(mut st) = relay_watch_state.network_status.write() {
+                    if st.relay_url != current_relay {
+                        changed_to_online = st.relay_url.is_none() && current_relay.is_some();
+                        st.relay_url = current_relay.clone();
+                        st.online = current_relay.is_some();
+                        if st.online {
+                            st.last_error = None;
+                            st.status_text = if st.dht_published {
+                                "Çevrimiçi · P2P/DHT Yayınlandı".to_string()
+                            } else {
+                                "Çevrimiçi · P2P/Relay hazır".to_string()
+                            };
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    relay_watch_state.emit_network_status(&relay_watch_app);
+                    if changed_to_online {
+                        let _ = relay_watch_state
+                            .publish_directory_now(Some(&relay_watch_app))
+                            .await;
+                    }
+                }
+                let sleep_secs = if current_relay.is_some() { 60 } else { 5 };
+                tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+            }
+        });
+
+        // 3. Lightweight 30s heartbeat loop to live cPanel/registry server (also serves as HTTPS directory!).
+        let hb_state = Arc::clone(&self);
+        let hb_app = app.clone();
+        let hb_ep = desk_ep.clone();
+        tokio::spawn(async move {
             loop {
                 let settings = hb_state.current_settings();
                 if !settings.registry_url.trim().is_empty() {
@@ -519,12 +595,14 @@ impl AppState {
                         .collect();
                     let mut all_ids = host_ids.clone();
                     all_ids.extend(client_ids.clone());
+                    let relay_url = hb_ep.active_relay_url();
 
                     if let Some(reply) = crate::registry::send_heartbeat(
                         &settings.registry_url,
                         crate::registry::HeartbeatPayload {
                             device_id,
                             endpoint_id: eid,
+                            relay_url: relay_url.clone(),
                             hostname,
                             alias,
                             os: crate::registry::current_os_name().to_string(),
@@ -536,6 +614,22 @@ impl AppState {
                     )
                     .await
                     {
+                        let mut emit = false;
+                        if let Ok(mut st) = hb_state.network_status.write() {
+                            if !st.dht_published || st.last_error.is_some() {
+                                st.dht_published = true;
+                                st.last_error = None;
+                                st.status_text = if st.online {
+                                    "Çevrimiçi · Sunucu & P2P Hazır".to_string()
+                                } else {
+                                    "Sunucu bağlı · Relay bekleniyor".to_string()
+                                };
+                                emit = true;
+                            }
+                        }
+                        if emit {
+                            hb_state.emit_network_status(&hb_app);
+                        }
                         for sid in reply.terminate_sessions {
                             if let Some(tx) = hb_state.host_sessions.lock().await.remove(&sid) {
                                 let _ = tx.send(true);

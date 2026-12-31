@@ -18,7 +18,30 @@ export interface NetworkStatus {
   dht_published: boolean;
   lan_ready: boolean;
   endpoint_id: string;
+  relay_url: string | null;
+  proxy_detected: string | null;
+  last_error: string | null;
   status_text: string;
+}
+
+export interface RelayDiagResult {
+  name: string;
+  url: string;
+  ok: boolean;
+  status: number | null;
+  latency_ms: number;
+  error: string | null;
+}
+
+export interface NetworkDiagnosticsReport {
+  iroh_online: boolean;
+  relay_url: string | null;
+  proxy_detected: string | null;
+  direct_ticket: string;
+  internet_ok: boolean;
+  any_relay_ok: boolean;
+  checks: RelayDiagResult[];
+  summary_tr: string;
 }
 
 export interface InstallStatus {

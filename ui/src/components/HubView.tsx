@@ -40,6 +40,7 @@ interface Props {
   onConnect: (target: string, label: string, tone?: string, password?: string | null) => void;
   onEditAlias: () => void;
   onOpenSettings: () => void;
+  onOpenDiagnostics: () => void;
   onOpenInstall: () => void;
   onLaunchInstalled: () => void;
   onAddDevice: () => void;
@@ -80,6 +81,7 @@ export const HubView: React.FC<Props> = ({
   onConnect,
   onEditAlias,
   onOpenSettings,
+  onOpenDiagnostics,
   onOpenInstall,
   onLaunchInstalled,
   onAddDevice,
@@ -181,10 +183,9 @@ export const HubView: React.FC<Props> = ({
   ];
 
   const showInstallRail = !installStatus.running_from_installed;
-  const networkLabel = network.dht_published
-    ? "P2P/DHT Yayınlandı ✓"
-    : network.online
-      ? "P2P hazır · DHT yayınlanıyor..."
+  const networkLabel =
+    network.dht_published && network.online
+      ? "P2P/DHT Yayınlandı ✓"
       : network.status_text;
   const accessBadgeText = !settings.require_consent
     ? "Otomatik Kabul"
@@ -219,29 +220,66 @@ export const HubView: React.FC<Props> = ({
               <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400 min-w-0">
                 <span
                   className="w-2 h-2 rounded-full lamp shrink-0"
-                  data-level={network.dht_published ? "online" : network.online ? "online" : network.lan_ready ? "service" : "down"}
+                  data-level={
+                    network.dht_published && network.online
+                      ? "online"
+                      : network.online
+                        ? "service"
+                        : "down"
+                  }
                 />
                 <span className="shrink-0">{t.thisDevice}</span>
                 <span
                   className={`font-normal normal-case tracking-normal truncate ${
-                    network.dht_published ? "text-emerald-400" : "text-slate-500"
+                    network.dht_published && network.online
+                      ? "text-emerald-400"
+                      : network.last_error
+                        ? "text-amber-300"
+                        : "text-slate-500"
                   }`}
                 >
                   · {networkLabel}
                 </span>
               </div>
-              <button
-                onClick={onOpenSettings}
-                className={`px-2 py-0.5 rounded-full text-[10px] font-medium flex items-center gap-1 cursor-pointer border transition-colors shrink-0 ${
-                  !settings.require_consent || settings.allow_unattended
-                    ? "bg-emerald-950/60 border-emerald-700/50 text-emerald-300"
-                    : "bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                <IconShield className="w-3 h-3" />
-                {accessBadgeText}
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  onClick={onOpenDiagnostics}
+                  title="Canlı ağ, güvenlik duvarı ve proxy tanılama"
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-medium flex items-center gap-1 cursor-pointer border transition-colors ${
+                    network.last_error
+                      ? "bg-amber-500/15 border-amber-400/40 text-amber-200 hover:bg-amber-500/25"
+                      : "bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-sky-300"
+                  }`}
+                >
+                  <IconWifi className="w-3 h-3" />
+                  Tanıla
+                </button>
+                <button
+                  onClick={onOpenSettings}
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-medium flex items-center gap-1 cursor-pointer border transition-colors ${
+                    !settings.require_consent || settings.allow_unattended
+                      ? "bg-emerald-950/60 border-emerald-700/50 text-emerald-300"
+                      : "bg-white/[0.03] border-white/[0.08] text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  <IconShield className="w-3 h-3" />
+                  {accessBadgeText}
+                </button>
+              </div>
             </div>
+            {network.last_error && !network.dht_published && (
+              <div className="rounded-lg px-2.5 py-1.5 bg-amber-950/55 border border-amber-600/40 flex items-center justify-between gap-2 text-[10.5px] text-amber-200">
+                <span className="truncate" title={network.last_error}>
+                  ⚠ {network.last_error}
+                </span>
+                <button
+                  onClick={onOpenDiagnostics}
+                  className="underline font-semibold text-amber-300 hover:text-amber-100 shrink-0 cursor-pointer"
+                >
+                  Detay
+                </button>
+              </div>
+            )}
 
             <div className="flex items-center gap-2">
               <div className="font-mono text-2xl sm:text-[26px] font-bold tracking-[0.08em] text-slate-100 selectable truncate">

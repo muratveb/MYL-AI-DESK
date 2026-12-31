@@ -116,6 +116,7 @@ pub fn run() {
             commands::launch_installed_app,
             commands::uninstall_app,
             commands::republish_directory,
+            commands::diagnose_network,
             commands::unlock_vault,
             commands::lock_vault,
             commands::set_master_password,

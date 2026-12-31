@@ -125,6 +125,89 @@ pub async fn republish_directory(
     Ok(state.publish_directory_now(Some(&app)).await)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkDiagnosticsReport {
+    pub iroh_online: bool,
+    pub relay_url: Option<String>,
+    pub proxy_detected: Option<String>,
+    pub direct_ticket: String,
+    pub internet_ok: bool,
+    pub any_relay_ok: bool,
+    pub checks: Vec<desk_net::RelayDiagResult>,
+    pub summary_tr: String,
+}
+
+#[tauri::command]
+pub async fn diagnose_network(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<NetworkDiagnosticsReport, String> {
+    let relay_url = state
+        .endpoint
+        .lock()
+        .await
+        .as_ref()
+        .and_then(|ep| ep.active_relay_url());
+    let eid = state.identity.read().unwrap().endpoint_id.clone();
+    let proxy_detected = desk_net::detect_system_proxy_url();
+    let direct_ticket = match &relay_url {
+        Some(r) => format!("myl1:{eid}@{r}"),
+        None => eid,
+    };
+
+    let settings = state.current_settings();
+    let reg_check = crate::registry::check_health(&settings.registry_url).await;
+    let reg_ok = reg_check.ok;
+    let dir = match state.directory.lock().await.clone() {
+        Some(d) => d,
+        None => desk_net::DirectoryService::new()?,
+    };
+    let mut checks = dir.diagnose().await;
+    let insert_pos = usize::from(!checks.is_empty());
+    checks.insert(insert_pos, reg_check);
+    let internet_ok = checks
+        .iter()
+        .find(|c| c.name.starts_with("Genel"))
+        .map(|c| c.ok)
+        .unwrap_or(false);
+    let any_relay_ok = checks
+        .iter()
+        .any(|c| !c.name.starts_with("Genel") && !c.name.starts_with("MYL AI DESK") && c.ok);
+    let iroh_online = relay_url.is_some();
+
+    let summary_tr = if iroh_online && (reg_ok || any_relay_ok) {
+        // Also retry publishing right away so the badge turns green immediately.
+        let _ = state.publish_directory_now(Some(&app)).await;
+        if reg_ok {
+            "Bağlantı sağlıklı! MYL AI DESK sunucusu (muratyalcin.com.tr) ve iroh relay erişilebilir durumda."
+                .to_string()
+        } else {
+            "Bağlantı sağlıklı! Hem iroh relay hem Pkarr HTTPS dizin sunucuları erişilebilir durumda."
+                .to_string()
+        }
+    } else if !internet_ok && !reg_ok {
+        "MYL-AI-DESK.exe internete çıkamıyor. Bilgisayarda simplewall / Windows Güvenlik Duvarı veya kurumsal proxy engeli var — lütfen MYL-AI-DESK.exe'ye izin verin."
+            .to_string()
+    } else if !reg_ok && !any_relay_ok {
+        "Genel internet açık ancak sunucu ve tüm Pkarr dizin sunucuları engellendi/yanıt vermedi. Kurumsal firewall/proxy kısıtlaması olabilir; aşağıdaki 'Direkt Bağlantı Bileti' ile bağlanabilirsiniz."
+            .to_string()
+    } else {
+        "Dizin sunucuları açık ancak iroh relay bağlantısı henüz kurulamadı. Güvenlik duvarında (ör. simplewall) giden HTTPS/UDP bağlantısına izin verip tekrar deneyin."
+            .to_string()
+    };
+
+    Ok(NetworkDiagnosticsReport {
+        iroh_online,
+        relay_url,
+        proxy_detected,
+        direct_ticket,
+        internet_ok,
+        any_relay_ok: reg_ok || any_relay_ok,
+        checks,
+        summary_tr,
+    })
+}
+
 #[tauri::command]
 pub async fn unlock_vault(
     master_password: String,
@@ -132,14 +215,22 @@ pub async fn unlock_vault(
 ) -> Result<BootstrapState, String> {
     let path = state.data_dir.join(crate::state::VAULT_FILE);
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    let (mode, data) =
+    let (mode, mut data) =
         decrypt_vault(&bytes, master_password.as_bytes()).map_err(|e| e.to_string())?;
+    let cur = data.settings.registry_url.trim().trim_end_matches('/');
+    let migrated = cur.is_empty() || cur == "http://127.0.0.1:8787" || cur == "http://localhost:8787";
+    if migrated {
+        data.settings.registry_url = "https://muratyalcin.com.tr/mylaidesk".to_string();
+    }
     {
         let mut v = state.vault.write().unwrap();
         v.mode = mode;
         v.locked = false;
         v.secret = Some(master_password.into_bytes());
         v.data = data;
+    }
+    if migrated {
+        let _ = state.save_vault();
     }
     get_bootstrap_state(state).await
 }

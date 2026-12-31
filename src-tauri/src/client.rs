@@ -114,18 +114,38 @@ pub async fn connect_to_peer(
                     (
                         reg_peer.endpoint_id,
                         Some(reg_peer.device_id),
-                        None,
+                        reg_peer.relay_url,
                         TransportKind::P2p,
                     )
                 } else {
                     DeskEndpoint::resolve_target(&target, &lan, dir.as_ref())
                         .await
-                        .map_err(|e| ConnectErrorPayload {
-                            code: "not_found".into(),
-                            message: e.to_string(),
-                            old_fingerprint: None,
-                            new_fingerprint: None,
-                            new_endpoint_id: None,
+                        .map_err(|e| {
+                            let local_hint = state
+                                .network_status
+                                .read()
+                                .ok()
+                                .and_then(|st| {
+                                    if !st.online {
+                                        Some(
+                                            " (Bu bilgisayarda relay bağlantısı yok — 'Ağ Tanılama'ya bakın)"
+                                                .to_string(),
+                                        )
+                                    } else {
+                                        st.last_error
+                                            .as_ref()
+                                            .filter(|_| !st.dht_published)
+                                            .map(|err| format!(" (Yerel ağ uyarısı: {err})"))
+                                    }
+                                })
+                                .unwrap_or_default();
+                            ConnectErrorPayload {
+                                code: "not_found".into(),
+                                message: format!("{e}{local_hint}"),
+                                old_fingerprint: None,
+                                new_fingerprint: None,
+                                new_endpoint_id: None,
+                            }
                         })?
                 }
             }

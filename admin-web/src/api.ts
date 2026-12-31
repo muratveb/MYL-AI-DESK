@@ -17,6 +17,13 @@ export function setToken(t: string | null) {
   else localStorage.removeItem(TOKEN_KEY);
 }
 
+function apiUrl(path: string): string {
+  const clean = path.replace(/^\/+/, "");
+  const pathname = window.location.pathname;
+  const dir = pathname.endsWith("/") ? pathname : pathname.replace(/\/[^/]*$/, "/");
+  return `${window.location.origin}${dir}${clean}`;
+}
+
 async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = getToken();
   const headers: Record<string, string> = {
@@ -24,7 +31,7 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
     ...(init.headers as Record<string, string> | undefined),
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(path, { ...init, headers });
+  const res = await fetch(apiUrl(path), { ...init, headers });
   if (res.status === 401) {
     throw new Error("UNAUTHORIZED");
   }

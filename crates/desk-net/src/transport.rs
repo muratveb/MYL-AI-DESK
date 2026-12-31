@@ -33,13 +33,103 @@ pub struct DeskEndpoint {
     pub endpoint_id_hex: String,
 }
 
+/// Detects explicit environment proxy or Windows System Proxy (`HKCU\...\Internet Settings`).
+pub fn detect_system_proxy_url() -> Option<String> {
+    for var in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(normalize_proxy_url(trimmed));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        let enabled = std::process::Command::new("reg")
+            .args(["query", key, "/v", "ProxyEnable"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                s.contains("0x1")
+            })
+            .unwrap_or(false);
+
+        if enabled
+            && let Ok(out) = std::process::Command::new("reg")
+                .args(["query", key, "/v", "ProxyServer"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(pos) = line.find("REG_SZ") {
+                    let raw = line[pos + 6..].trim();
+                    if !raw.is_empty() {
+                        // Handle `https=host:port;http=host:port` syntax
+                        if raw.contains('=') {
+                            let mut picked = None;
+                            for part in raw.split(';') {
+                                if let Some((k, v)) = part.split_once('=') {
+                                    if k.trim().eq_ignore_ascii_case("https") {
+                                        picked = Some(v.trim());
+                                        break;
+                                    } else if k.trim().eq_ignore_ascii_case("http") && picked.is_none() {
+                                        picked = Some(v.trim());
+                                    }
+                                }
+                            }
+                            if let Some(p) = picked {
+                                return Some(normalize_proxy_url(p));
+                            }
+                        }
+                        return Some(normalize_proxy_url(raw));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn normalize_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("socks5://")
+    {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
 impl DeskEndpoint {
-    /// Binds an `iroh` QUIC endpoint using the default free `n0` relay & discovery preset.
+    /// Binds an `iroh` QUIC endpoint using the default free `n0` relay & discovery preset,
+    /// automatically respecting Windows System Proxy and environment proxy settings.
     pub async fn bind(secret_key_bytes: [u8; 32]) -> Result<Self, NetError> {
         let sk = SecretKey::from_bytes(&secret_key_bytes);
-        let endpoint = Endpoint::builder(presets::N0)
+        let mut builder = Endpoint::builder(presets::N0)
             .secret_key(sk)
-            .alpns(vec![ALPN.to_vec()])
+            .alpns(vec![ALPN.to_vec()]);
+
+        if let Some(proxy_str) = detect_system_proxy_url()
+            && let Ok(proxy_url) = proxy_str.parse()
+        {
+            builder = builder.proxy_url(proxy_url);
+        } else {
+            builder = builder.proxy_from_env();
+        }
+
+        let endpoint = builder
             .bind()
             .await
             .map_err(|e| NetError::Bind(e.to_string()))?;
@@ -51,12 +141,14 @@ impl DeskEndpoint {
         })
     }
 
-    pub async fn wait_online(&self, timeout_secs: u64) {
+    /// Waits up to `timeout_secs` for an `iroh` relay connection and returns the active relay URL if connected.
+    pub async fn wait_online(&self, timeout_secs: u64) -> Option<String> {
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(timeout_secs),
             self.endpoint.online(),
         )
         .await;
+        self.active_relay_url()
     }
 
     pub async fn accept(&self) -> Option<Connection> {
@@ -81,6 +173,15 @@ impl DeskEndpoint {
     ) -> Result<(String, Option<String>, Option<String>, TransportKind), NetError> {
         match target {
             ConnectTarget::EndpointId(eid) => Ok((eid.clone(), None, None, TransportKind::P2p)),
+            ConnectTarget::EndpointWithRelay {
+                endpoint_id,
+                relay_url,
+            } => Ok((
+                endpoint_id.clone(),
+                None,
+                Some(relay_url.clone()),
+                TransportKind::P2p,
+            )),
             ConnectTarget::DirectAddr(addr) => Err(NetError::Connect(format!(
                 "Doğrudan IP:Port ({addr}) yerine 16 haneli ID veya @myldesk adresi kullanın."
             ))),

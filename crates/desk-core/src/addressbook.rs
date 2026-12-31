@@ -133,7 +133,7 @@ fn default_true() -> bool {
 }
 
 fn default_registry_url() -> String {
-    "http://127.0.0.1:8787".to_string()
+    "https://muratyalcin.com.tr/mylaidesk".to_string()
 }
 
 impl Default for AppSettings {

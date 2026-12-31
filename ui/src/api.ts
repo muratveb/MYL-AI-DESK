@@ -9,6 +9,7 @@ import type {
   InstallOptions,
   InstallResult,
   InstallStatus,
+  NetworkDiagnosticsReport,
   NetworkPeerView,
   QualityPreset,
   RecoveryChallengeResponse,
@@ -25,6 +26,7 @@ export const api = {
   launchInstalledApp: () => invoke<void>("launch_installed_app"),
   uninstallApp: () => invoke<string>("uninstall_app"),
   republishDirectory: () => invoke<boolean>("republish_directory"),
+  diagnoseNetwork: () => invoke<NetworkDiagnosticsReport>("diagnose_network"),
   unlockVault: (masterPassword: string) =>
     invoke<BootstrapState>("unlock_vault", { masterPassword }),
   lockVault: () => invoke<void>("lock_vault"),

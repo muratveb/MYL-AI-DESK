@@ -48,7 +48,7 @@ zeroize = { version = "1", features = ["derive"] }
 iroh = "1.7"
 pkarr = { version = "9.0", default-features = false, features = ["full-client"] }
 socket2 = "0.6"
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "system-proxy"] }
 
 # Registry / Admin server
 axum = "0.8"

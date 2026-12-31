@@ -127,6 +127,10 @@ pub enum ConnectTarget {
     DeviceId(DeviceId),
     Alias(DeviceAlias),
     EndpointId(String),
+    EndpointWithRelay {
+        endpoint_id: String,
+        relay_url: String,
+    },
     DirectAddr(String),
 }
 
@@ -134,6 +138,25 @@ impl ConnectTarget {
     pub fn parse(input: &str) -> Result<Self, IdentityError> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
+            return Err(IdentityError::InvalidTarget(trimmed.to_string()));
+        }
+
+        // 0. Direct directory-independent ticket: `myl1:<64-hex-eid>@<relay_url>`
+        if let Some(rest) = trimmed.strip_prefix("myl1:") {
+            let (eid_part, relay_part) = rest
+                .split_once('@')
+                .ok_or_else(|| IdentityError::InvalidTarget(trimmed.to_string()))?;
+            let eid = eid_part.trim().to_ascii_lowercase();
+            let relay = relay_part.trim().to_string();
+            if eid.len() == 64
+                && eid.bytes().all(|b| b.is_ascii_hexdigit())
+                && (relay.starts_with("https://") || relay.starts_with("http://"))
+            {
+                return Ok(Self::EndpointWithRelay {
+                    endpoint_id: eid,
+                    relay_url: relay,
+                });
+            }
             return Err(IdentityError::InvalidTarget(trimmed.to_string()));
         }
 
@@ -170,6 +193,7 @@ impl ConnectTarget {
             Self::DeviceId(id) => format!("id:{}", id.as_str()),
             Self::Alias(alias) => format!("alias:{}", alias.as_str()),
             Self::EndpointId(eid) => format!("eid:{eid}"),
+            Self::EndpointWithRelay { endpoint_id, .. } => format!("eid:{endpoint_id}"),
             Self::DirectAddr(addr) => format!("addr:{addr}"),
         }
     }
@@ -179,6 +203,9 @@ impl ConnectTarget {
             Self::DeviceId(id) => id.formatted(),
             Self::Alias(alias) => alias.to_string(),
             Self::EndpointId(eid) => format!("{}…{}", &eid[..8], &eid[eid.len() - 6..]),
+            Self::EndpointWithRelay { endpoint_id, .. } => {
+                format!("{}…{}", &endpoint_id[..8], &endpoint_id[endpoint_id.len() - 6..])
+            }
             Self::DirectAddr(addr) => addr.clone(),
         }
     }

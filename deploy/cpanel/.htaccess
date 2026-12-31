@@ -1,0 +1,17 @@
+Options -Indexes
+RewriteEngine On
+
+# LiteSpeed / cPanel Bearer Authorization header pass-through
+RewriteCond %{HTTP:Authorization} .
+RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+# Hassas dosyalara ve SQLite veritabanına doğrudan erişimi engelle
+RewriteRule ^(config\.php|data/.*)$ - [F,L]
+
+# API isteklerini api.php'ye yönlendir
+RewriteRule ^api/(.*)$ api.php?route=$1 [QSA,L]
+
+# SPA fallback (React Admin Panel)
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule ^ index.html [L]

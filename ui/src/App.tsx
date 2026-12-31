@@ -23,6 +23,7 @@ import { StatusBar } from "./components/StatusBar";
 import {
   AliasModal,
   DeviceModal,
+  DiagnosticsModal,
   IdentityMismatchModal,
   IncomingModal,
   InstallModal,
@@ -40,6 +41,7 @@ export default function App() {
   const [hostSession, setHostSession] = useState<HostSessionEvent | null>(null);
   const [showAliasModal, setShowAliasModal] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
   const [editingDevice, setEditingDevice] = useState<SavedDevice | null | undefined>(undefined);
   const [mismatch, setMismatch] = useState<{
@@ -357,6 +359,7 @@ export default function App() {
             onConnect={(target, label, tone, pw) => void handleConnect(target, label, tone, pw)}
             onEditAlias={() => setShowAliasModal(true)}
             onOpenSettings={() => setShowSettings(true)}
+            onOpenDiagnostics={() => setShowDiagnostics(true)}
             onOpenInstall={() => setShowInstallModal(true)}
             onLaunchInstalled={() => void api.launchInstalledApp()}
             onAddDevice={() => setEditingDevice(null)}
@@ -554,6 +557,10 @@ export default function App() {
           }}
           onClose={() => setShowSettings(false)}
         />
+      )}
+
+      {showDiagnostics && (
+        <DiagnosticsModal onClose={() => setShowDiagnostics(false)} />
       )}
 
       {showInstallModal && (

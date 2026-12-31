@@ -9,6 +9,18 @@ use tracing::{debug, info, warn};
 
 const TXT_NAME: &str = "_myl";
 const RECORD_TTL_SECS: u32 = 1800;
+const USER_AGENT: &str = "MYL-AI-DESK/0.1 (Windows NT 10.0; Win64; x64)";
+
+/// Diagnostic result for a single internet or Pkarr relay probe.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayDiagResult {
+    pub name: String,
+    pub url: String,
+    pub ok: bool,
+    pub status: Option<u16>,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+}
 
 /// Public HTTPS Pkarr relays (standard port 443 — bypasses corporate UDP/DHT blocks).
 pub const PUBLIC_PKARR_RELAYS: &[&str] = &[
@@ -151,6 +163,7 @@ impl DirectoryService {
     pub fn new() -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
+            .user_agent(USER_AGENT)
             .build()
             .map_err(|e| format!("HTTPS dizin istemcisi oluşturulamadı: {e}"))?;
         let relays = PUBLIC_PKARR_RELAYS
@@ -169,6 +182,7 @@ impl DirectoryService {
     pub fn with_relays(relays: Vec<String>, include_dht: bool) -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
+            .user_agent(USER_AGENT)
             .build()
             .map_err(|e| format!("HTTPS dizin istemcisi oluşturulamadı: {e}"))?;
         let dht_client = if include_dht {
@@ -184,6 +198,124 @@ impl DirectoryService {
                 .collect(),
             dht_client,
         })
+    }
+
+    /// Runs live HTTPS internet + Pkarr relay PUT/GET probes to pinpoint firewall, proxy, or relay issues.
+    pub async fn diagnose(&self) -> Vec<RelayDiagResult> {
+        let mut set: JoinSet<RelayDiagResult> = JoinSet::new();
+
+        // 1. General HTTPS internet reachability check (detects simplewall / firewall blocks immediately).
+        let http_inet = self.http.clone();
+        set.spawn(async move {
+            let url = "https://www.google.com/generate_204".to_string();
+            let start = std::time::Instant::now();
+            match http_inet
+                .get(&url)
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    let ok = resp.status().is_success();
+                    RelayDiagResult {
+                        name: "Genel İnternet (HTTPS)".to_string(),
+                        url,
+                        ok,
+                        status: Some(code),
+                        latency_ms: start.elapsed().as_millis() as u64,
+                        error: if ok {
+                            None
+                        } else {
+                            Some(format!("HTTP {code}"))
+                        },
+                    }
+                }
+                Err(e) => RelayDiagResult {
+                    name: "Genel İnternet (HTTPS)".to_string(),
+                    url,
+                    ok: false,
+                    status: None,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    error: Some(format_reqwest_err(&e)),
+                },
+            }
+        });
+
+        // 2. Real tiny signed PUT probe against every configured Pkarr relay.
+        let kp = Keypair::random();
+        let probe_packet = SignedPacket::builder()
+            .txt(
+                TXT_NAME.try_into().unwrap(),
+                "v=1;probe=1".try_into().unwrap(),
+                60,
+            )
+            .sign(&kp);
+
+        if let Ok(packet) = probe_packet {
+            let z32 = packet.public_key().to_z32();
+            let payload = packet.to_relay_payload();
+            for relay in &self.relays {
+                let http = self.http.clone();
+                let relay_url = relay.clone();
+                let put_url = format!("{relay_url}/{z32}");
+                let body = payload.clone();
+                set.spawn(async move {
+                    let start = std::time::Instant::now();
+                    let name = relay_url
+                        .strip_prefix("https://")
+                        .or_else(|| relay_url.strip_prefix("http://"))
+                        .unwrap_or(&relay_url)
+                        .to_string();
+                    match http
+                        .put(&put_url)
+                        .timeout(Duration::from_secs(8))
+                        .body(body)
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => {
+                            let code = resp.status().as_u16();
+                            let ok = resp.status().is_success();
+                            RelayDiagResult {
+                                name,
+                                url: relay_url,
+                                ok,
+                                status: Some(code),
+                                latency_ms: start.elapsed().as_millis() as u64,
+                                error: if ok {
+                                    None
+                                } else {
+                                    Some(format!("HTTP {code}"))
+                                },
+                            }
+                        }
+                        Err(e) => RelayDiagResult {
+                            name,
+                            url: relay_url,
+                            ok: false,
+                            status: None,
+                            latency_ms: start.elapsed().as_millis() as u64,
+                            error: Some(format_reqwest_err(&e)),
+                        },
+                    }
+                });
+            }
+        }
+
+        let mut results = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(r) = joined {
+                results.push(r);
+            }
+        }
+        // Keep General Internet first, then relays sorted by name.
+        results.sort_by(|a, b| {
+            let a_inet = a.name.starts_with("Genel");
+            let b_inet = b.name.starts_with("Genel");
+            b_inet.cmp(&a_inet).then_with(|| a.name.cmp(&b.name))
+        });
+        results
     }
 
     /// Publishes both the 16-digit ID slot and optional `kullanici@myldesk` alias slot concurrently.
@@ -212,8 +344,7 @@ impl DirectoryService {
                     debug!("Published alias slot for {} via {al_relay}", alias.as_str());
                 }
                 Err(e) => {
-                    warn!("Alias slot publish warning for {}: {e}", alias.as_str());
-                    return Err(format!("Takma ad yayınlanamadı: {e}"));
+                    warn!("Alias slot publish warning for {} (ID succeeded): {e}", alias.as_str());
                 }
             }
             Ok(())
@@ -265,7 +396,7 @@ impl DirectoryService {
                             (relay_url, Err(format!("HTTP {}", status.as_u16())))
                         }
                     }
-                    Err(e) => (relay_url, Err(e.to_string())),
+                    Err(e) => (relay_url, Err(format_reqwest_err(&e))),
                 }
             });
         }
@@ -365,6 +496,16 @@ impl DirectoryService {
                 }
             }
         }
+    }
+}
+
+fn format_reqwest_err(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        "Zaman aşımı".to_string()
+    } else if e.is_connect() {
+        format!("Bağlantı engellendi / kurulamadı ({e})")
+    } else {
+        e.to_string()
     }
 }
 
