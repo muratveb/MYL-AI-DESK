@@ -1,6 +1,7 @@
 pub mod client;
 pub mod commands;
 pub mod host;
+pub mod http_tunnel;
 pub mod installer;
 pub mod recovery_pdf;
 pub mod registry;

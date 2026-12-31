@@ -183,10 +183,16 @@ export const HubView: React.FC<Props> = ({
   ];
 
   const showInstallRail = !installStatus.running_from_installed;
-  const networkLabel =
-    network.dht_published && network.online
-      ? "P2P/DHT Yayınlandı ✓"
-      : network.status_text;
+  const isGreenOnline = Boolean(
+    network.server_connected || (network.dht_published && network.online),
+  );
+  const networkLabel = isGreenOnline
+    ? network.server_connected && network.relay_url
+      ? "P2P + HTTPS 443 Hazır ✓"
+      : network.server_connected
+        ? "HTTPS 443 Relay Hazır ✓"
+        : "P2P/DHT Yayınlandı ✓"
+    : network.status_text;
   const accessBadgeText = !settings.require_consent
     ? "Otomatik Kabul"
     : settings.allow_unattended
@@ -221,7 +227,7 @@ export const HubView: React.FC<Props> = ({
                 <span
                   className="w-2 h-2 rounded-full lamp shrink-0"
                   data-level={
-                    network.dht_published && network.online
+                    isGreenOnline
                       ? "online"
                       : network.online
                         ? "service"
@@ -231,7 +237,7 @@ export const HubView: React.FC<Props> = ({
                 <span className="shrink-0">{t.thisDevice}</span>
                 <span
                   className={`font-normal normal-case tracking-normal truncate ${
-                    network.dht_published && network.online
+                    isGreenOnline
                       ? "text-emerald-400"
                       : network.last_error
                         ? "text-amber-300"

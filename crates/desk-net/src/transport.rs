@@ -33,8 +33,14 @@ pub struct DeskEndpoint {
     pub endpoint_id_hex: String,
 }
 
-/// Detects explicit environment proxy or Windows System Proxy (`HKCU\...\Internet Settings`).
+/// Detects explicit env proxy, Windows static proxy, or Windows PAC/WPAD proxy (cached once).
 pub fn detect_system_proxy_url() -> Option<String> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Option<String>> = OnceLock::new();
+    CACHE.get_or_init(detect_system_proxy_url_uncached).clone()
+}
+
+fn detect_system_proxy_url_uncached() -> Option<String> {
     for var in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
         if let Ok(val) = std::env::var(var) {
             let trimmed = val.trim();
@@ -55,10 +61,7 @@ pub fn detect_system_proxy_url() -> Option<String> {
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| {
-                let s = String::from_utf8_lossy(&o.stdout);
-                s.contains("0x1")
-            })
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("0x1"))
             .unwrap_or(false);
 
         if enabled
@@ -73,7 +76,6 @@ pub fn detect_system_proxy_url() -> Option<String> {
                 if let Some(pos) = line.find("REG_SZ") {
                     let raw = line[pos + 6..].trim();
                     if !raw.is_empty() {
-                        // Handle `https=host:port;http=host:port` syntax
                         if raw.contains('=') {
                             let mut picked = None;
                             for part in raw.split(';') {
@@ -93,6 +95,26 @@ pub fn detect_system_proxy_url() -> Option<String> {
                         return Some(normalize_proxy_url(raw));
                     }
                 }
+            }
+        }
+
+        // Resolve Windows PAC / WPAD AutoConfigURL proxy if configured (common in hospitals/gov networks).
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "$p = [System.Net.WebRequest]::GetSystemWebProxy().GetProxy([Uri]'https://muratyalcin.com.tr'); if ($p -and $p.Host -ne 'muratyalcin.com.tr') { $p.AbsoluteUri }",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !text.is_empty() && (text.starts_with("http://") || text.starts_with("https://")) {
+                return Some(text.trim_end_matches('/').to_string());
             }
         }
     }

@@ -1,15 +1,25 @@
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 const USER_AGENT: &str = "MYL-AI-DESK/0.1 (Windows NT 10.0; Win64; x64)";
 
-fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .user_agent(USER_AGENT)
-        .build()
-        .unwrap_or_default()
+pub fn http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let mut b = reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .user_agent(USER_AGENT);
+            if let Some(proxy_str) = desk_net::detect_system_proxy_url()
+                && let Ok(proxy) = reqwest::Proxy::all(&proxy_str)
+            {
+                b = b.proxy(proxy);
+            }
+            b.build().unwrap_or_default()
+        })
+        .clone()
 }
 
 fn base(url: &str) -> String {
@@ -285,21 +295,32 @@ pub async fn resolve_target(registry_url: &str, target: &str) -> Option<Registry
     resp.json::<RegistryResolvedPeer>().await.ok()
 }
 
-pub async fn send_heartbeat(registry_url: &str, payload: HeartbeatPayload) -> Option<HeartbeatReply> {
+pub async fn send_heartbeat(
+    registry_url: &str,
+    payload: HeartbeatPayload,
+) -> Result<HeartbeatReply, String> {
     let b = base(registry_url);
     if b.is_empty() {
-        return None;
+        return Err("Sunucu adresi boş.".into());
     }
     let resp = http_client()
         .post(format!("{b}/api/v1/heartbeat"))
         .json(&payload)
         .send()
         .await
-        .ok()?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                "Sunucu zaman aşımı.".to_string()
+            } else {
+                format!("Sunucu bağlantı hatası: {e}")
+            }
+        })?;
     if !resp.status().is_success() {
-        return None;
+        return Err(format!("Sunucu HTTP {}", resp.status().as_u16()));
     }
-    resp.json::<HeartbeatReply>().await.ok()
+    resp.json::<HeartbeatReply>()
+        .await
+        .map_err(|e| format!("Sunucu yanıtı okunamadı: {e}"))
 }
 
 pub async fn report_session_event(registry_url: String, payload: SessionEventPayload) {

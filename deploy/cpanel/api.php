@@ -943,6 +943,334 @@ try {
         respond(200, ['ok' => true]);
     }
 
+    // ---------- HTTPS-443 Relay Tunnel Endpoints (AnyDesk-style corporate firewall fallback) ----------
+    if (str_starts_with($route, 'v1/tunnel/')) {
+        $tunnelRoot = __DIR__ . '/data/tunnels';
+        if (!is_dir($tunnelRoot)) {
+            @mkdir($tunnelRoot, 0750, true);
+        }
+        $validTid = static function (string $tid): bool {
+            return preg_match('/^[a-f0-9]{16,64}$/', $tid) === 1;
+        };
+        $pruneOldTunnels = static function (string $root): void {
+            if (random_int(1, 50) !== 1) {
+                return;
+            }
+            $cutoff = time() - 300;
+            $items = @scandir($root);
+            if (!is_array($items)) {
+                return;
+            }
+            foreach ($items as $it) {
+                if ($it === '.' || $it === '..') {
+                    continue;
+                }
+                $full = $root . '/' . $it;
+                $mt = @filemtime($full);
+                if ($mt !== false && $mt < $cutoff) {
+                    if (is_dir($full)) {
+                        $sub = @scandir($full);
+                        if (is_array($sub)) {
+                            foreach ($sub as $sf) {
+                                if ($sf !== '.' && $sf !== '..') {
+                                    @unlink($full . '/' . $sf);
+                                }
+                            }
+                        }
+                        @rmdir($full);
+                    } else {
+                        @unlink($full);
+                    }
+                }
+            }
+        };
+        $pruneOldTunnels($tunnelRoot);
+
+        // 1. POST api/v1/tunnel/open
+        if ($method === 'POST' && $route === 'v1/tunnel/open') {
+            $b = json_body();
+            $target = trim((string) ($b['target'] ?? ''));
+            if ($target === '') {
+                respond(400, ['error' => 'Hedef belirtilmedi.']);
+            }
+            $hostDev = null;
+            $id = normalize_device_id($target);
+            if ($id !== null) {
+                $hostDev = db_get_device($id);
+            } else {
+                $norm = normalize_alias($target);
+                if ($norm !== null) {
+                    $al = db_get_alias($norm);
+                    if ($al) {
+                        $hostDev = db_get_device($al['device_id']);
+                        if (!$hostDev) {
+                            $hostDev = ['device_id' => $al['device_id'], 'alias' => $al['alias'], 'banned' => false];
+                        }
+                    }
+                }
+            }
+            if (!$hostDev) {
+                respond(404, ['error' => 'Hedef cihaz sunucuda kayıtlı değil veya çevrimdışı.']);
+            }
+            if ((bool) ($hostDev['banned'] ?? false)) {
+                respond(403, ['error' => 'Bu cihaz yönetici tarafından engellenmiş.']);
+            }
+
+            $hostDeviceId = (string) $hostDev['device_id'];
+            $tid = bin2hex(random_bytes(16));
+            $dir = $tunnelRoot . '/' . $tid;
+            @mkdir($dir, 0750, true);
+            $now = now_ms();
+
+            $meta = [
+                'tunnel_id' => $tid,
+                'status' => 'pending',
+                'host_device_id' => $hostDeviceId,
+                'caller_id' => (string) ($b['caller_id'] ?? ''),
+                'caller_alias' => $b['caller_alias'] ?? null,
+                'caller_hostname' => (string) ($b['caller_hostname'] ?? 'MYL-PC'),
+                'created_at_ms' => $now,
+                'updated_at_ms' => $now,
+            ];
+            file_put_contents($dir . '/meta.json', json_encode($meta, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+
+            $inbox = [
+                'tunnel_id' => $tid,
+                'caller_id' => $meta['caller_id'],
+                'caller_alias' => $meta['caller_alias'],
+                'caller_hostname' => $meta['caller_hostname'],
+                'auth' => $b['auth'] ?? ['kind' => 'interactive'],
+                'created_at_ms' => $now,
+            ];
+            file_put_contents($tunnelRoot . '/inbox_' . $hostDeviceId . '.json', json_encode($inbox, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+            respond(200, ['tunnel_id' => $tid, 'host_device_id' => $hostDeviceId]);
+        }
+
+        // 2. GET api/v1/tunnel/poll?device_id=...
+        if ($method === 'GET' && $route === 'v1/tunnel/poll') {
+            $devId = normalize_device_id((string) ($_GET['device_id'] ?? ''));
+            if ($devId === null) {
+                respond(400, ['error' => 'Geçersiz device_id.']);
+            }
+            $inboxFile = $tunnelRoot . '/inbox_' . $devId . '.json';
+            if (!is_file($inboxFile)) {
+                respond(200, ['pending' => null]);
+            }
+            $raw = @file_get_contents($inboxFile);
+            $data = is_string($raw) ? json_decode($raw, true) : null;
+            if (!is_array($data) || (now_ms() - (int) ($data['created_at_ms'] ?? 0)) > 65000) {
+                @unlink($inboxFile);
+                respond(200, ['pending' => null]);
+            }
+            // Claim & remove immediately so the host doesn't double-prompt.
+            @unlink($inboxFile);
+            respond(200, ['pending' => $data]);
+        }
+
+        // 3. POST api/v1/tunnel/respond
+        if ($method === 'POST' && $route === 'v1/tunnel/respond') {
+            $b = json_body();
+            $tid = (string) ($b['tunnel_id'] ?? '');
+            if (!$validTid($tid)) {
+                respond(400, ['error' => 'Geçersiz tunnel_id.']);
+            }
+            $metaFile = $tunnelRoot . '/' . $tid . '/meta.json';
+            if (!is_file($metaFile)) {
+                respond(404, ['error' => 'Tünel bulunamadı.']);
+            }
+            $meta = json_decode((string) file_get_contents($metaFile), true) ?: [];
+            $accepted = !empty($b['accepted']);
+            $meta['status'] = $accepted ? 'active' : 'rejected';
+            $meta['reason'] = $b['reason'] ?? null;
+            $meta['host_id'] = (string) ($b['host_id'] ?? ($meta['host_device_id'] ?? ''));
+            $meta['host_alias'] = $b['host_alias'] ?? null;
+            $meta['host_hostname'] = (string) ($b['host_hostname'] ?? '');
+            $meta['monitors'] = is_array($b['monitors'] ?? null) ? $b['monitors'] : [];
+            $meta['permissions'] = is_array($b['permissions'] ?? null) ? $b['permissions'] : ['allow_input' => true, 'allow_clipboard' => true];
+            $meta['updated_at_ms'] = now_ms();
+            file_put_contents($metaFile, json_encode($meta, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+            if (!empty($meta['host_device_id'])) {
+                @unlink($tunnelRoot . '/inbox_' . $meta['host_device_id'] . '.json');
+            }
+            respond(200, ['ok' => true]);
+        }
+
+        // 4. GET api/v1/tunnel/status?id=...
+        if ($method === 'GET' && $route === 'v1/tunnel/status') {
+            $tid = (string) ($_GET['id'] ?? '');
+            if (!$validTid($tid)) {
+                respond(400, ['error' => 'Geçersiz tunnel_id.']);
+            }
+            $metaFile = $tunnelRoot . '/' . $tid . '/meta.json';
+            if (!is_file($metaFile)) {
+                respond(404, ['error' => 'Tünel bulunamadı.']);
+            }
+            echo (string) file_get_contents($metaFile);
+            exit;
+        }
+
+        // 5. POST / GET api/v1/tunnel/frame
+        if ($route === 'v1/tunnel/frame') {
+            $tid = (string) ($_GET['id'] ?? '');
+            if (!$validTid($tid)) {
+                respond(400, ['error' => 'Geçersiz tunnel_id.']);
+            }
+            $dir = $tunnelRoot . '/' . $tid;
+            $metaFile = $dir . '/meta.json';
+            if (!is_file($metaFile)) {
+                http_response_code(410);
+                exit;
+            }
+            $meta = json_decode((string) file_get_contents($metaFile), true) ?: [];
+            if (($meta['status'] ?? '') === 'closed' || ($meta['status'] ?? '') === 'rejected') {
+                http_response_code(410);
+                exit;
+            }
+
+            if ($method === 'POST') {
+                $seq = (int) ($_GET['seq'] ?? 0);
+                $w = (int) ($_GET['w'] ?? 0);
+                $h = (int) ($_GET['h'] ?? 0);
+                $jpg = file_get_contents('php://input');
+                if ($jpg === false || strlen($jpg) === 0 || strlen($jpg) > 8 * 1024 * 1024) {
+                    http_response_code(400);
+                    exit;
+                }
+                $tmp = $dir . '/frame.jpg.tmp';
+                file_put_contents($tmp, $jpg, LOCK_EX);
+                @rename($tmp, $dir . '/frame.jpg');
+                $fmeta = ['seq' => $seq, 'w' => $w, 'h' => $h, 'ts' => now_ms()];
+                file_put_contents($dir . '/frame.json', json_encode($fmeta), LOCK_EX);
+                http_response_code(204);
+                exit;
+            }
+
+            if ($method === 'GET') {
+                $after = (int) ($_GET['after'] ?? 0);
+                $fmetaFile = $dir . '/frame.json';
+                $jpgFile = $dir . '/frame.jpg';
+                if (!is_file($fmetaFile) || !is_file($jpgFile)) {
+                    http_response_code(204);
+                    exit;
+                }
+                $fmeta = json_decode((string) file_get_contents($fmetaFile), true);
+                if (!is_array($fmeta) || (int) ($fmeta['seq'] ?? 0) <= $after) {
+                    http_response_code(204);
+                    exit;
+                }
+                $bytes = @file_get_contents($jpgFile);
+                if ($bytes === false || $bytes === '') {
+                    http_response_code(204);
+                    exit;
+                }
+                header('Content-Type: image/jpeg');
+                header('Cache-Control: no-store');
+                header('X-Frame-Seq: ' . (int) $fmeta['seq']);
+                header('X-Frame-W: ' . (int) $fmeta['w']);
+                header('X-Frame-H: ' . (int) $fmeta['h']);
+                header('X-Frame-Ts: ' . (int) ($fmeta['ts'] ?? now_ms()));
+                echo $bytes;
+                exit;
+            }
+        }
+
+        // 6. POST / GET api/v1/tunnel/events
+        if ($route === 'v1/tunnel/events') {
+            $tid = (string) ($_GET['id'] ?? '');
+            if (!$validTid($tid)) {
+                respond(400, ['error' => 'Geçersiz tunnel_id.']);
+            }
+            $dir = $tunnelRoot . '/' . $tid;
+            $metaFile = $dir . '/meta.json';
+            if (!is_file($metaFile)) {
+                http_response_code(410);
+                exit;
+            }
+            $meta = json_decode((string) file_get_contents($metaFile), true) ?: [];
+            if (($meta['status'] ?? '') === 'closed' || ($meta['status'] ?? '') === 'rejected') {
+                http_response_code(410);
+                exit;
+            }
+            $evFile = $dir . '/events.jsonl';
+
+            if ($method === 'POST') {
+                $b = json_body();
+                $events = is_array($b['events'] ?? null) ? $b['events'] : [];
+                if (!empty($events)) {
+                    $fp = fopen($evFile, 'c+');
+                    if ($fp && flock($fp, LOCK_EX)) {
+                        $seq = 0;
+                        while (($line = fgets($fp)) !== false) {
+                            $parsed = json_decode($line, true);
+                            if (is_array($parsed) && isset($parsed['seq'])) {
+                                $seq = max($seq, (int) $parsed['seq']);
+                            }
+                        }
+                        $buf = '';
+                        foreach ($events as $ev) {
+                            $seq++;
+                            $buf .= json_encode(['seq' => $seq, 'msg' => $ev], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n";
+                        }
+                        fseek($fp, 0, SEEK_END);
+                        fwrite($fp, $buf);
+                        fflush($fp);
+                        flock($fp, LOCK_UN);
+                    }
+                    if ($fp) {
+                        fclose($fp);
+                    }
+                    // Keep events.jsonl small
+                    if (@filesize($evFile) > 512 * 1024) {
+                        $lines = @file($evFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+                        if (is_array($lines) && count($lines) > 200) {
+                            file_put_contents($evFile, implode("\n", array_slice($lines, -150)) . "\n", LOCK_EX);
+                        }
+                    }
+                }
+                respond(200, ['ok' => true]);
+            }
+
+            if ($method === 'GET') {
+                $after = (int) ($_GET['after'] ?? 0);
+                if (!is_file($evFile)) {
+                    respond(200, ['seq' => $after, 'events' => []]);
+                }
+                $lines = @file($evFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+                $maxSeq = $after;
+                $out = [];
+                foreach ($lines as $line) {
+                    $row = json_decode($line, true);
+                    if (is_array($row) && isset($row['seq'], $row['msg']) && (int) $row['seq'] > $after) {
+                        $maxSeq = max($maxSeq, (int) $row['seq']);
+                        $out[] = $row['msg'];
+                    }
+                }
+                respond(200, ['seq' => $maxSeq, 'events' => $out]);
+            }
+        }
+
+        // 7. POST api/v1/tunnel/close?id=...
+        if ($method === 'POST' && $route === 'v1/tunnel/close') {
+            $tid = (string) ($_GET['id'] ?? '');
+            if (!$validTid($tid)) {
+                respond(400, ['error' => 'Geçersiz tunnel_id.']);
+            }
+            $metaFile = $tunnelRoot . '/' . $tid . '/meta.json';
+            if (is_file($metaFile)) {
+                $b = json_body();
+                $meta = json_decode((string) file_get_contents($metaFile), true) ?: [];
+                $meta['status'] = 'closed';
+                $meta['reason'] = (string) ($b['reason'] ?? 'Oturum kapatıldı.');
+                $meta['updated_at_ms'] = now_ms();
+                file_put_contents($metaFile, json_encode($meta, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+                if (!empty($meta['host_device_id'])) {
+                    @unlink($tunnelRoot . '/inbox_' . $meta['host_device_id'] . '.json');
+                }
+            }
+            respond(200, ['ok' => true]);
+        }
+    }
+
     // ---------- Admin Auth ----------
     if ($method === 'POST' && $route === 'admin/login') {
         $b = json_body();

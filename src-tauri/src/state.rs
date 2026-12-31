@@ -45,6 +45,7 @@ pub struct IncomingDecision {
 #[derive(Debug, Clone, Serialize)]
 pub struct NetworkStatus {
     pub online: bool,
+    pub server_connected: bool,
     pub dht_ready: bool,
     pub dht_published: bool,
     pub lan_ready: bool,
@@ -227,6 +228,7 @@ impl AppState {
             lan: Mutex::new(None),
             network_status: RwLock::new(NetworkStatus {
                 online: false,
+                server_connected: false,
                 dht_ready: false,
                 dht_published: false,
                 lan_ready: false,
@@ -413,7 +415,11 @@ impl AppState {
                         st.online = true;
                         st.relay_url = relay_url;
                     }
-                    st.status_text = if st.online {
+                    st.status_text = if st.server_connected && st.relay_url.is_some() {
+                        "Çevrimiçi · P2P + HTTPS 443 Hazır".to_string()
+                    } else if st.server_connected {
+                        "Çevrimiçi · HTTPS 443 Relay Hazır".to_string()
+                    } else if st.online {
                         "Çevrimiçi · P2P/DHT Yayınlandı".to_string()
                     } else {
                         "Dizin yayınlandı · Relay bekleniyor".to_string()
@@ -429,6 +435,7 @@ impl AppState {
                 let short_err: String = e.chars().take(180).collect();
                 if let Ok(mut st) = self.network_status.write()
                     && !st.dht_published
+                    && !st.server_connected
                 {
                     st.last_error = Some(short_err);
                     st.status_text = "P2P/Dizin yayınlanamadı · Tekrar deneniyor...".to_string();
@@ -483,89 +490,15 @@ impl AppState {
         }
         self.emit_network_status(&app);
 
-        // 2. Bind iroh QUIC endpoint (free n0 relays + UDP hole-punching + TLS 1.3 E2EE).
-        let desk_ep = match DeskEndpoint::bind(sk_bytes).await {
-            Ok(ep) => ep,
-            Err(e) => {
-                error!("Failed to bind iroh endpoint: {e}");
-                let mut st = self.network_status.write().unwrap();
-                st.status_text = format!("P2P hatası: {e}");
-                self.emit_network_status(&app);
-                return;
-            }
-        };
-
-        *self.endpoint.lock().await = Some(desk_ep.clone());
-
-        // Start incoming host loop right away.
-        let host_state = Arc::clone(&self);
-        let host_app = app.clone();
-        let host_ep = desk_ep.clone();
+        // 2. Start HTTPS-443 tunnel host listener & heartbeat IMMEDIATELY (AnyDesk-style corporate firewall support!).
+        let tun_state = Arc::clone(&self);
+        let tun_app = app.clone();
         tokio::spawn(async move {
-            host::run_host_loop(host_ep, host_state, host_app).await;
+            crate::http_tunnel::run_tunnel_host_loop(tun_state, tun_app).await;
         });
 
-        // Wait briefly for relay / network online report and verify we actually got a relay URL.
-        let initial_relay = desk_ep.wait_online(10).await;
-        {
-            let mut st = self.network_status.write().unwrap();
-            st.online = initial_relay.is_some();
-            st.relay_url = initial_relay.clone();
-            if initial_relay.is_some() {
-                st.last_error = None;
-                st.status_text = "Çevrimiçi · P2P/Relay hazır".to_string();
-            } else {
-                st.last_error = Some(
-                    "iroh relay sunucusuna bağlanılamadı (simplewall / güvenlik duvarı / proxy kontrol edin)."
-                        .to_string(),
-                );
-                st.status_text = "Ağ bekleniyor · Relay bağlanamadı".to_string();
-            }
-        }
-        self.emit_network_status(&app);
-
-        // Watch for relay coming online later (e.g. after allowing in simplewall / firewall).
-        let relay_watch_state = Arc::clone(&self);
-        let relay_watch_app = app.clone();
-        let relay_watch_ep = desk_ep.clone();
-        tokio::spawn(async move {
-            loop {
-                let current_relay = relay_watch_ep.active_relay_url();
-                let mut changed_to_online = false;
-                let mut changed = false;
-                if let Ok(mut st) = relay_watch_state.network_status.write() {
-                    if st.relay_url != current_relay {
-                        changed_to_online = st.relay_url.is_none() && current_relay.is_some();
-                        st.relay_url = current_relay.clone();
-                        st.online = current_relay.is_some();
-                        if st.online {
-                            st.last_error = None;
-                            st.status_text = if st.dht_published {
-                                "Çevrimiçi · P2P/DHT Yayınlandı".to_string()
-                            } else {
-                                "Çevrimiçi · P2P/Relay hazır".to_string()
-                            };
-                        }
-                        changed = true;
-                    }
-                }
-                if changed {
-                    relay_watch_state.emit_network_status(&relay_watch_app);
-                    if changed_to_online {
-                        let _ = relay_watch_state
-                            .publish_directory_now(Some(&relay_watch_app))
-                            .await;
-                    }
-                }
-                let sleep_secs = if current_relay.is_some() { 60 } else { 5 };
-                tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
-            }
-        });
-
-        // 3. Lightweight 30s heartbeat loop to live cPanel/registry server (also serves as HTTPS directory!).
         let hb_state = Arc::clone(&self);
         let hb_app = app.clone();
-        let hb_ep = desk_ep.clone();
         tokio::spawn(async move {
             loop {
                 let settings = hb_state.current_settings();
@@ -595,9 +528,14 @@ impl AppState {
                         .collect();
                     let mut all_ids = host_ids.clone();
                     all_ids.extend(client_ids.clone());
-                    let relay_url = hb_ep.active_relay_url();
+                    let relay_url = hb_state
+                        .endpoint
+                        .lock()
+                        .await
+                        .as_ref()
+                        .and_then(|ep| ep.active_relay_url());
 
-                    if let Some(reply) = crate::registry::send_heartbeat(
+                    match crate::registry::send_heartbeat(
                         &settings.registry_url,
                         crate::registry::HeartbeatPayload {
                             device_id,
@@ -614,36 +552,138 @@ impl AppState {
                     )
                     .await
                     {
-                        let mut emit = false;
-                        if let Ok(mut st) = hb_state.network_status.write() {
-                            if !st.dht_published || st.last_error.is_some() {
-                                st.dht_published = true;
-                                st.last_error = None;
-                                st.status_text = if st.online {
-                                    "Çevrimiçi · Sunucu & P2P Hazır".to_string()
+                        Ok(reply) => {
+                            let mut emit = false;
+                            if let Ok(mut st) = hb_state.network_status.write() {
+                                let desired = if st.relay_url.is_some() {
+                                    "Çevrimiçi · P2P + HTTPS 443 Hazır"
                                 } else {
-                                    "Sunucu bağlı · Relay bekleniyor".to_string()
+                                    "Çevrimiçi · HTTPS 443 Relay Hazır"
                                 };
-                                emit = true;
+                                if !st.server_connected || !st.online || st.last_error.is_some() || st.status_text != desired {
+                                    st.server_connected = true;
+                                    st.online = true;
+                                    st.dht_published = true;
+                                    st.last_error = None;
+                                    st.status_text = desired.to_string();
+                                    emit = true;
+                                }
+                            }
+                            if emit {
+                                hb_state.emit_network_status(&hb_app);
+                            }
+                            for sid in reply.terminate_sessions {
+                                if let Some(tx) = hb_state.host_sessions.lock().await.remove(&sid) {
+                                    let _ = tx.send(true);
+                                }
+                                if let Some(cs) = hb_state.client_sessions.lock().await.remove(&sid) {
+                                    let _ = cs.control_tx.try_send(desk_core::ControlMessage::Disconnect {
+                                        reason: "Oturum yönetici tarafından sonlandırıldı.".into(),
+                                    });
+                                    cs.abort_handle.abort();
+                                }
                             }
                         }
-                        if emit {
+                        Err(err) => {
+                            warn!("Registry heartbeat failed: {err}");
+                            if let Ok(mut st) = hb_state.network_status.write()
+                                && !st.online
+                            {
+                                st.last_error = Some(err);
+                                st.status_text = "Sunucuya ulaşılamıyor · Tekrar deneniyor...".to_string();
+                            }
                             hb_state.emit_network_status(&hb_app);
-                        }
-                        for sid in reply.terminate_sessions {
-                            if let Some(tx) = hb_state.host_sessions.lock().await.remove(&sid) {
-                                let _ = tx.send(true);
-                            }
-                            if let Some(cs) = hb_state.client_sessions.lock().await.remove(&sid) {
-                                let _ = cs.control_tx.try_send(desk_core::ControlMessage::Disconnect {
-                                    reason: "Oturum yönetici tarafından sonlandırıldı.".into(),
-                                });
-                                cs.abort_handle.abort();
-                            }
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+        });
+
+        // 3. Bind iroh QUIC endpoint (direct P2P + UDP hole-punching + free n0 relays + TLS 1.3 E2EE).
+        let desk_ep = match DeskEndpoint::bind(sk_bytes).await {
+            Ok(ep) => ep,
+            Err(e) => {
+                error!("Failed to bind iroh endpoint: {e}");
+                return;
+            }
+        };
+
+        *self.endpoint.lock().await = Some(desk_ep.clone());
+
+        // Start incoming P2P host loop right away.
+        let host_state = Arc::clone(&self);
+        let host_app = app.clone();
+        let host_ep = desk_ep.clone();
+        tokio::spawn(async move {
+            host::run_host_loop(host_ep, host_state, host_app).await;
+        });
+
+        // Wait briefly for relay / network online report and verify we actually got a relay URL.
+        let initial_relay = desk_ep.wait_online(10).await;
+        {
+            let mut st = self.network_status.write().unwrap();
+            st.relay_url = initial_relay.clone();
+            if initial_relay.is_some() {
+                st.online = true;
+                st.last_error = None;
+                st.status_text = if st.server_connected {
+                    "Çevrimiçi · P2P + HTTPS 443 Hazır".to_string()
+                } else {
+                    "Çevrimiçi · P2P/Relay hazır".to_string()
+                };
+            } else if st.server_connected {
+                st.online = true;
+                st.last_error = None;
+                st.status_text = "Çevrimiçi · HTTPS 443 Relay Hazır".to_string();
+            } else {
+                st.online = false;
+                st.last_error = Some(
+                    "Hem sunucu hem iroh relay bağlantısı kurulamadı (simplewall / güvenlik duvarı / proxy kontrol edin)."
+                        .to_string(),
+                );
+                st.status_text = "Ağ bekleniyor · Bağlanamadı".to_string();
+            }
+        }
+        self.emit_network_status(&app);
+
+        // Watch for relay coming online later (e.g. after allowing in simplewall / firewall).
+        let relay_watch_state = Arc::clone(&self);
+        let relay_watch_app = app.clone();
+        let relay_watch_ep = desk_ep.clone();
+        tokio::spawn(async move {
+            loop {
+                let current_relay = relay_watch_ep.active_relay_url();
+                let mut changed_to_online = false;
+                let mut changed = false;
+                if let Ok(mut st) = relay_watch_state.network_status.write() {
+                    if st.relay_url != current_relay {
+                        changed_to_online = st.relay_url.is_none() && current_relay.is_some();
+                        st.relay_url = current_relay.clone();
+                        st.online = current_relay.is_some() || st.server_connected;
+                        if current_relay.is_some() {
+                            st.last_error = None;
+                            st.status_text = if st.server_connected {
+                                "Çevrimiçi · P2P + HTTPS 443 Hazır".to_string()
+                            } else if st.dht_published {
+                                "Çevrimiçi · P2P/DHT Yayınlandı".to_string()
+                            } else {
+                                "Çevrimiçi · P2P/Relay hazır".to_string()
+                            };
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    relay_watch_state.emit_network_status(&relay_watch_app);
+                    if changed_to_online {
+                        let _ = relay_watch_state
+                            .publish_directory_now(Some(&relay_watch_app))
+                            .await;
+                    }
+                }
+                let sleep_secs = if current_relay.is_some() { 60 } else { 5 };
+                tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
             }
         });
 

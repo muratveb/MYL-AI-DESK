@@ -14,6 +14,7 @@ export interface IdentityView {
 
 export interface NetworkStatus {
   online: boolean;
+  server_connected?: boolean;
   dht_ready: boolean;
   dht_published: boolean;
   lan_ready: boolean;

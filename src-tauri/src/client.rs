@@ -178,16 +178,74 @@ pub async fn connect_to_peer(
         }
     }
 
-    let conn = ep
-        .connect_hex_with_relay(&endpoint_id_hex, relay_url.as_deref())
-        .await
-        .map_err(|e| ConnectErrorPayload {
-            code: "connect_failed".into(),
-            message: e.to_string(),
-            old_fingerprint: None,
-            new_fingerprint: None,
-            new_endpoint_id: None,
-        })?;
+    let is_direct_ticket = matches!(
+        target,
+        ConnectTarget::EndpointId(_) | ConnectTarget::EndpointWithRelay { .. }
+    );
+    let can_try_tunnel = !registry_url.trim().is_empty()
+        && !is_direct_ticket
+        && transport != TransportKind::Lan;
+    let both_have_iroh_relay = ep.active_relay_url().is_some() && relay_url.is_some();
+
+    // AnyDesk-style fallback: if either side is behind a strict hospital/gov firewall (no iroh relay),
+    // skip the slow P2P timeout and connect immediately over standard TCP 443 HTTPS tunnel!
+    if can_try_tunnel && !both_have_iroh_relay {
+        return crate::http_tunnel::connect_via_https_tunnel(
+            state,
+            app,
+            target_input,
+            password,
+            frame_channel,
+        )
+        .await;
+    }
+
+    let conn = match tokio::time::timeout(
+        Duration::from_secs(7),
+        ep.connect_hex_with_relay(&endpoint_id_hex, relay_url.as_deref()),
+    )
+    .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            if can_try_tunnel {
+                return crate::http_tunnel::connect_via_https_tunnel(
+                    state,
+                    app,
+                    target_input,
+                    password,
+                    frame_channel,
+                )
+                .await;
+            }
+            return Err(ConnectErrorPayload {
+                code: "connect_failed".into(),
+                message: e.to_string(),
+                old_fingerprint: None,
+                new_fingerprint: None,
+                new_endpoint_id: None,
+            });
+        }
+        Err(_) => {
+            if can_try_tunnel {
+                return crate::http_tunnel::connect_via_https_tunnel(
+                    state,
+                    app,
+                    target_input,
+                    password,
+                    frame_channel,
+                )
+                .await;
+            }
+            return Err(ConnectErrorPayload {
+                code: "connect_timeout".into(),
+                message: "P2P bağlantı zaman aşımına uğradı.".into(),
+                old_fingerprint: None,
+                new_fingerprint: None,
+                new_endpoint_id: None,
+            });
+        }
+    };
 
     // Check if connection uses direct IP vs relay (heuristic via iroh conn paths if available)
     if transport != TransportKind::Lan {
