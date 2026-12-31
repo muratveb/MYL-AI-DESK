@@ -1,4 +1,5 @@
 import type {
+  AdminUserRecord,
   AliasRecord,
   AuditLogRecord,
   DeviceRecord,
@@ -43,11 +44,43 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const adminApi = {
-  login: (password: string) =>
-    req<{ token: string; db_mode: string; mail_mode: string }>("/api/admin/login", {
+  login: (username: string, password: string) =>
+    req<{
+      token: string;
+      user?: { id: number; username: string; display_name: string; email: string; role: string };
+      db_mode: string;
+      mail_mode: string;
+    }>("/api/admin/login", {
       method: "POST",
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ username, password }),
     }),
+  users: () => req<AdminUserRecord[]>("/api/admin/users"),
+  createUser: (payload: {
+    username: string;
+    display_name: string;
+    email: string;
+    role: string;
+    password: string;
+  }) =>
+    req<AdminUserRecord>("/api/admin/users", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateUserPassword: (id: number, new_password: string) =>
+    req(`/api/admin/users/${id}/password`, {
+      method: "POST",
+      body: JSON.stringify({ new_password }),
+    }),
+  updateUser: (
+    id: number,
+    patch: { display_name?: string; email?: string; role?: string; active?: boolean },
+  ) =>
+    req(`/api/admin/users/${id}/update`, {
+      method: "POST",
+      body: JSON.stringify(patch),
+    }),
+  deleteUser: (id: number) =>
+    req(`/api/admin/users/${id}`, { method: "DELETE" }),
   overview: () => req<OverviewStats>("/api/admin/overview"),
   devices: () => req<DeviceRecord[]>("/api/admin/devices"),
   banDevice: (id: string, reason: string) =>

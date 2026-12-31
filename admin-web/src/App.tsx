@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { adminApi, getToken, setToken } from "./api";
 import type {
+  AdminUserRecord,
   AliasRecord,
   AuditLogRecord,
   DeviceRecord,
@@ -9,7 +10,7 @@ import type {
   SessionRecord,
 } from "./types";
 
-type Tab = "overview" | "sessions" | "devices" | "aliases" | "mails" | "logs" | "deploy";
+type Tab = "overview" | "sessions" | "devices" | "aliases" | "users" | "mails" | "logs" | "deploy";
 
 function fmtDate(ms: number) {
   return new Date(ms).toLocaleString("tr-TR", {
@@ -33,6 +34,7 @@ function fmtDur(secs: number) {
 
 export default function App() {
   const [authed, setAuthed] = useState(Boolean(getToken()));
+  const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const [loginErr, setLoginErr] = useState<string | null>(null);
 
@@ -41,6 +43,7 @@ export default function App() {
   const [overview, setOverview] = useState<OverviewStats | null>(null);
   const [devices, setDevices] = useState<DeviceRecord[]>([]);
   const [aliases, setAliases] = useState<AliasRecord[]>([]);
+  const [users, setUsers] = useState<AdminUserRecord[]>([]);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [mails, setMails] = useState<MailLogRecord[]>([]);
   const [logs, setLogs] = useState<AuditLogRecord[]>([]);
@@ -49,12 +52,26 @@ export default function App() {
   const [copied, setCopied] = useState<string | null>(null);
   const [openMailId, setOpenMailId] = useState<number | null>(null);
 
+  // Admin Users management state
+  const [showNewUser, setShowNewUser] = useState(false);
+  const [newUser, setNewUser] = useState({
+    username: "",
+    display_name: "",
+    email: "",
+    role: "admin",
+    password: "",
+  });
+  const [resetPwUserId, setResetPwUserId] = useState<number | null>(null);
+  const [resetPwValue, setResetPwValue] = useState("");
+  const [userFeedback, setUserFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
   const refreshAll = useCallback(async () => {
     try {
-      const [ov, dv, al, ss, ml, lg] = await Promise.all([
+      const [ov, dv, al, us, ss, ml, lg] = await Promise.all([
         adminApi.overview(),
         adminApi.devices(),
         adminApi.aliases(),
+        adminApi.users().catch(() => [] as AdminUserRecord[]),
         adminApi.sessions(),
         adminApi.mails(),
         adminApi.logs(),
@@ -62,6 +79,7 @@ export default function App() {
       setOverview(ov);
       setDevices(dv);
       setAliases(al);
+      setUsers(us);
       setSessions(ss);
       setMails(ml);
       setLogs(lg);
@@ -141,7 +159,7 @@ export default function App() {
             e.preventDefault();
             setLoginErr(null);
             try {
-              const res = await adminApi.login(password);
+              const res = await adminApi.login(username.trim() || "admin", password);
               setToken(res.token);
               setAuthed(true);
             } catch (err) {
@@ -158,19 +176,33 @@ export default function App() {
               Geliştirici Admin Paneli
             </h1>
             <p className="text-xs text-slate-400 mt-1">
-              Canlı cihazlar, bağlantılar, takma adlar, e-posta OTP kayıtları ve Supabase yönetimi.
+              Canlı cihazlar, bağlantılar, takma adlar, kullanıcılar ve veritabanı yönetimi.
             </p>
           </div>
-          <div className="space-y-2">
-            <label className="text-xs text-slate-300">Yönetici Şifresi</label>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Şifrenizi girin..."
-              autoFocus
-              className="w-full px-3.5 py-2.5 rounded-lg bg-[#060a11] border border-white/10 text-sm text-slate-100 focus:outline-none focus:border-sky-400"
-            />
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <label className="text-xs text-slate-300">Kullanıcı Adı</label>
+              <input
+                type="text"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="admin"
+                autoComplete="username"
+                className="w-full px-3.5 py-2.5 rounded-lg bg-[#060a11] border border-white/10 text-sm text-slate-100 focus:outline-none focus:border-sky-400"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs text-slate-300">Şifre</label>
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Şifrenizi girin..."
+                autoComplete="current-password"
+                autoFocus
+                className="w-full px-3.5 py-2.5 rounded-lg bg-[#060a11] border border-white/10 text-sm text-slate-100 focus:outline-none focus:border-sky-400"
+              />
+            </div>
             {loginErr && <div className="text-xs text-red-400">{loginErr}</div>}
           </div>
           <button
@@ -179,10 +211,6 @@ export default function App() {
           >
             Panele Giriş Yap
           </button>
-          <div className="text-[11px] text-slate-500 text-center">
-            Yerel şifre: <code className="text-slate-300">myladmin2026</code>{" "}
-            (<code className="text-slate-400">ADMIN_PASSWORD</code>)
-          </div>
         </form>
       </div>
     );
@@ -195,6 +223,7 @@ export default function App() {
     { id: "sessions", label: "Bağlantılar", badge: overview?.active_sessions },
     { id: "devices", label: "Cihazlar", badge: overview?.online_devices },
     { id: "aliases", label: "Takma Adlar", badge: overview?.total_aliases },
+    { id: "users", label: "Kullanıcılar", badge: users.length },
     { id: "mails", label: "E-posta Kayıtları", badge: overview?.total_mails },
     { id: "logs", label: "Denetim Kayıtları" },
     { id: "deploy", label: "Supabase & Yayın" },
@@ -802,6 +831,272 @@ export default function App() {
                       </div>
                     );
                   })
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* ADMIN USERS MANAGEMENT */}
+          {tab === "users" && (
+            <div className="space-y-4 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-100">Admin Kullanıcıları</h2>
+                  <p className="text-slate-400">
+                    Panel yöneticilerini listeleyin, yeni kullanıcı ekleyin, rol/durum veya şifre güncelleyin.
+                  </p>
+                </div>
+                <button
+                  onClick={() => {
+                    setShowNewUser((s) => !s);
+                    setUserFeedback(null);
+                  }}
+                  className="px-3.5 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold cursor-pointer"
+                >
+                  {showNewUser ? "Formu Kapat" : "+ Yeni Yönetici Ekle"}
+                </button>
+              </div>
+
+              {userFeedback && (
+                <div
+                  className={`rounded-xl px-4 py-2.5 border ${
+                    userFeedback.ok
+                      ? "bg-emerald-950/50 border-emerald-600/40 text-emerald-300"
+                      : "bg-red-950/50 border-red-600/40 text-red-300"
+                  }`}
+                >
+                  {userFeedback.text}
+                </div>
+              )}
+
+              {showNewUser && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setUserFeedback(null);
+                    try {
+                      await adminApi.createUser(newUser);
+                      setNewUser({
+                        username: "",
+                        display_name: "",
+                        email: "",
+                        role: "admin",
+                        password: "",
+                      });
+                      setShowNewUser(false);
+                      setUserFeedback({ ok: true, text: "Yeni yönetici hesabı oluşturuldu." });
+                      await refreshAll();
+                    } catch (err) {
+                      setUserFeedback({ ok: false, text: (err as Error).message });
+                    }
+                  }}
+                  className="card rounded-2xl p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3"
+                >
+                  <input
+                    value={newUser.username}
+                    onChange={(e) => setNewUser({ ...newUser, username: e.target.value })}
+                    placeholder="Kullanıcı adı (ör. murat)"
+                    required
+                    className="px-3 py-2 rounded-lg bg-[#060a11] border border-white/10 text-slate-100 focus:outline-none focus:border-sky-400"
+                  />
+                  <input
+                    value={newUser.display_name}
+                    onChange={(e) => setNewUser({ ...newUser, display_name: e.target.value })}
+                    placeholder="Ad Soyad"
+                    className="px-3 py-2 rounded-lg bg-[#060a11] border border-white/10 text-slate-100 focus:outline-none focus:border-sky-400"
+                  />
+                  <input
+                    type="email"
+                    value={newUser.email}
+                    onChange={(e) => setNewUser({ ...newUser, email: e.target.value })}
+                    placeholder="E-posta (opsiyonel)"
+                    className="px-3 py-2 rounded-lg bg-[#060a11] border border-white/10 text-slate-100 focus:outline-none focus:border-sky-400"
+                  />
+                  <select
+                    value={newUser.role}
+                    onChange={(e) => setNewUser({ ...newUser, role: e.target.value })}
+                    className="px-3 py-2 rounded-lg bg-[#060a11] border border-white/10 text-slate-100 focus:outline-none focus:border-sky-400"
+                  >
+                    <option value="admin">Yönetici (admin)</option>
+                    <option value="superadmin">Süper Yönetici (superadmin)</option>
+                    <option value="viewer">İzleyici (viewer)</option>
+                  </select>
+                  <input
+                    type="password"
+                    value={newUser.password}
+                    onChange={(e) => setNewUser({ ...newUser, password: e.target.value })}
+                    placeholder="Şifre (en az 4 karakter)"
+                    required
+                    minLength={4}
+                    className="px-3 py-2 rounded-lg bg-[#060a11] border border-white/10 text-slate-100 focus:outline-none focus:border-sky-400"
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+                  >
+                    Yöneticiyi Kaydet
+                  </button>
+                </form>
+              )}
+
+              <div className="card rounded-2xl divide-y divide-white/[0.06]">
+                {users.length === 0 ? (
+                  <div className="p-8 text-center text-slate-500">
+                    Kayıtlı admin kullanıcısı bulunamadı.
+                  </div>
+                ) : (
+                  users.map((u) => (
+                    <div key={u.id} className="p-4 space-y-3">
+                      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-bold text-slate-100 text-sm">
+                              {u.username}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-mono ${
+                                u.role === "superadmin"
+                                  ? "bg-amber-500/15 text-amber-300 border border-amber-400/30"
+                                  : u.role === "admin"
+                                    ? "bg-sky-500/15 text-sky-300 border border-sky-400/30"
+                                    : "bg-white/[0.06] text-slate-300"
+                              }`}
+                            >
+                              {u.role}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] ${
+                                u.active
+                                  ? "bg-emerald-500/15 text-emerald-300"
+                                  : "bg-red-500/15 text-red-300"
+                              }`}
+                            >
+                              {u.active ? "Aktif" : "Pasif"}
+                            </span>
+                          </div>
+                          <div className="text-slate-400 flex flex-wrap gap-x-3 gap-y-0.5">
+                            {u.display_name && <span>{u.display_name}</span>}
+                            {u.email && <span className="font-mono">{u.email}</span>}
+                            <span className="text-slate-500">
+                              Son giriş:{" "}
+                              {u.last_login_ms ? fmtDate(u.last_login_ms) : "Henüz yok"}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <select
+                            value={u.role}
+                            onChange={async (e) => {
+                              setUserFeedback(null);
+                              try {
+                                await adminApi.updateUser(u.id, { role: e.target.value });
+                                setUserFeedback({
+                                  ok: true,
+                                  text: `${u.username} rolü güncellendi.`,
+                                });
+                                await refreshAll();
+                              } catch (err) {
+                                setUserFeedback({ ok: false, text: (err as Error).message });
+                              }
+                            }}
+                            className="px-2 py-1.5 rounded-lg bg-[#060a11] border border-white/10 text-slate-200"
+                          >
+                            <option value="superadmin">superadmin</option>
+                            <option value="admin">admin</option>
+                            <option value="viewer">viewer</option>
+                          </select>
+                          <button
+                            onClick={() => {
+                              setResetPwUserId(resetPwUserId === u.id ? null : u.id);
+                              setResetPwValue("");
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/25 text-sky-300 font-medium cursor-pointer"
+                          >
+                            Şifre Güncelle
+                          </button>
+                          <button
+                            onClick={async () => {
+                              setUserFeedback(null);
+                              try {
+                                await adminApi.updateUser(u.id, { active: !u.active });
+                                setUserFeedback({
+                                  ok: true,
+                                  text: `${u.username} ${u.active ? "pasifleştirildi" : "aktifleştirildi"}.`,
+                                });
+                                await refreshAll();
+                              } catch (err) {
+                                setUserFeedback({ ok: false, text: (err as Error).message });
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 font-medium cursor-pointer"
+                          >
+                            {u.active ? "Pasifleştir" : "Aktifleştir"}
+                          </button>
+                          <button
+                            onClick={async () => {
+                              setUserFeedback(null);
+                              try {
+                                await adminApi.deleteUser(u.id);
+                                setUserFeedback({ ok: true, text: `${u.username} silindi.` });
+                                await refreshAll();
+                              } catch (err) {
+                                setUserFeedback({ ok: false, text: (err as Error).message });
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-red-900/50 hover:bg-red-700 text-red-100 font-medium cursor-pointer"
+                          >
+                            Sil
+                          </button>
+                        </div>
+                      </div>
+
+                      {resetPwUserId === u.id && (
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            setUserFeedback(null);
+                            try {
+                              await adminApi.updateUserPassword(u.id, resetPwValue);
+                              setResetPwUserId(null);
+                              setResetPwValue("");
+                              setUserFeedback({
+                                ok: true,
+                                text: `${u.username} kullanıcısının şifresi güncellendi.`,
+                              });
+                            } catch (err) {
+                              setUserFeedback({ ok: false, text: (err as Error).message });
+                            }
+                          }}
+                          className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/[0.05]"
+                        >
+                          <input
+                            type="password"
+                            value={resetPwValue}
+                            onChange={(e) => setResetPwValue(e.target.value)}
+                            placeholder="Yeni şifre (en az 4 karakter)"
+                            required
+                            minLength={4}
+                            autoFocus
+                            className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg bg-[#060a11] border border-sky-400/50 text-slate-100 focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+                          >
+                            Kaydet
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setResetPwUserId(null)}
+                            className="px-3 py-1.5 rounded-lg text-slate-400 hover:text-slate-100 cursor-pointer"
+                          >
+                            İptal
+                          </button>
+                        </form>
+                      )}
+                    </div>
+                  ))
                 )}
               </div>
             </div>

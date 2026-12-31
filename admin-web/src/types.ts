@@ -48,6 +48,17 @@ export interface SessionRecord {
   duration_secs: number;
 }
 
+export interface AdminUserRecord {
+  id: number;
+  username: string;
+  display_name: string;
+  email: string;
+  role: "superadmin" | "admin" | "viewer" | string;
+  active: boolean;
+  created_at_ms: number;
+  last_login_ms: number | null;
+}
+
 export interface AuditLogRecord {
   id: number;
   event_type: string;

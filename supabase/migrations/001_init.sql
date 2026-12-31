@@ -5,6 +5,7 @@
 CREATE TABLE IF NOT EXISTS devices (
     device_id       TEXT PRIMARY KEY,
     endpoint_id     TEXT NOT NULL,
+    relay_url       TEXT,
     hostname        TEXT NOT NULL,
     alias           TEXT,
     os              TEXT NOT NULL DEFAULT 'windows',
@@ -82,6 +83,37 @@ CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions (status);
 CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions (started_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs (created_at_ms DESC);
 
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS relay_url TEXT;
+
+CREATE TABLE IF NOT EXISTS admin_users (
+    id              BIGSERIAL PRIMARY KEY,
+    username        TEXT UNIQUE NOT NULL,
+    display_name    TEXT NOT NULL DEFAULT '',
+    email           TEXT NOT NULL DEFAULT '',
+    role            TEXT NOT NULL DEFAULT 'admin',
+    password_hash   TEXT NOT NULL,
+    active          BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at_ms   BIGINT NOT NULL,
+    last_login_ms   BIGINT
+);
+
+CREATE TABLE IF NOT EXISTS admin_tokens (
+    token           TEXT PRIMARY KEY,
+    user_id         BIGINT REFERENCES admin_users(id) ON DELETE CASCADE,
+    created_at_ms   BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS terminate_queue (
+    session_id      TEXT PRIMARY KEY,
+    created_at_ms   BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recovery_attempts (
+    alias           TEXT PRIMARY KEY,
+    failures        INTEGER NOT NULL DEFAULT 0,
+    locked_until_ms BIGINT NOT NULL DEFAULT 0
+);
+
 -- Enable Row Level Security (only the MYL AI DESK server using service_role accesses these tables).
 ALTER TABLE devices ENABLE ROW LEVEL SECURITY;
 ALTER TABLE aliases ENABLE ROW LEVEL SECURITY;
@@ -89,3 +121,7 @@ ALTER TABLE recovery_otps ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mail_outbox ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE admin_users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE admin_tokens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE terminate_queue ENABLE ROW LEVEL SECURITY;
+ALTER TABLE recovery_attempts ENABLE ROW LEVEL SECURITY;

@@ -144,16 +144,38 @@ function add_log(PDO $db, string $eventType, string $actor, string $target, stri
     $stmt->execute([$eventType, $actor, $target, $details, now_ms()]);
 }
 
-function require_admin(PDO $db): void {
+function require_admin(PDO $db): array {
     $token = get_bearer_token();
     if ($token === null || $token === '') {
         respond(401, ['error' => 'Yetkisiz erişim.']);
     }
-    $stmt = $db->prepare('SELECT token FROM admin_tokens WHERE token = ?');
+    $stmt = $db->prepare('
+        SELECT u.id, u.username, u.display_name, u.email, u.role, u.active
+        FROM admin_tokens t
+        JOIN admin_users u ON u.id = t.user_id
+        WHERE t.token = ? AND u.active = 1
+    ');
     $stmt->execute([$token]);
-    if (!$stmt->fetch()) {
+    $user = $stmt->fetch();
+    if (!$user) {
         respond(401, ['error' => 'Oturum süresi dolmuş veya geçersiz.']);
     }
+    return $user;
+}
+
+function normalize_username(string $input): ?string {
+    $s = strtolower(trim($input));
+    if (strlen($s) < 3 || strlen($s) > 32) {
+        return null;
+    }
+    if (!preg_match('/^[a-z0-9._-]+$/', $s)) {
+        return null;
+    }
+    return $s;
+}
+
+function count_active_superadmins(PDO $db): int {
+    return (int) $db->query("SELECT COUNT(*) FROM admin_users WHERE role = 'superadmin' AND active = 1")->fetchColumn();
 }
 
 // ---------- Database Init ----------
@@ -235,8 +257,20 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     details TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS admin_users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'admin',
+    password_hash TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at_ms INTEGER NOT NULL,
+    last_login_ms INTEGER
+);
 CREATE TABLE IF NOT EXISTS admin_tokens (
     token TEXT PRIMARY KEY,
+    user_id INTEGER,
     created_at_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS terminate_queue (
@@ -249,6 +283,35 @@ CREATE TABLE IF NOT EXISTS recovery_attempts (
     locked_until_ms INTEGER NOT NULL DEFAULT 0
 );
 ");
+
+// Migrate existing SQLite databases created before admin_users support.
+$tokenCols = $db->query('PRAGMA table_info(admin_tokens)')->fetchAll();
+$hasUserId = false;
+foreach ($tokenCols as $col) {
+    if (($col['name'] ?? '') === 'user_id') {
+        $hasUserId = true;
+        break;
+    }
+}
+if (!$hasUserId) {
+    $db->exec('ALTER TABLE admin_tokens ADD COLUMN user_id INTEGER');
+}
+
+// Seed default admin/admin account when admin_users table is empty.
+$adminCount = (int) $db->query('SELECT COUNT(*) FROM admin_users')->fetchColumn();
+if ($adminCount === 0) {
+    $db->prepare('
+        INSERT INTO admin_users (username, display_name, email, role, password_hash, active, created_at_ms, last_login_ms)
+        VALUES (?, ?, ?, ?, ?, 1, ?, NULL)
+    ')->execute([
+        MYL_DEFAULT_ADMIN_USER,
+        'Sistem Yöneticisi',
+        'admin@muratyalcin.com.tr',
+        'superadmin',
+        password_hash(MYL_DEFAULT_ADMIN_PASS, PASSWORD_DEFAULT),
+        now_ms(),
+    ]);
+}
 
 // ---------- Router ----------
 
@@ -672,22 +735,180 @@ if ($method === 'POST' && $route === 'v1/sessions/event') {
 
 if ($method === 'POST' && $route === 'admin/login') {
     $b = json_body();
-    if (!hash_equals(MYL_ADMIN_PASSWORD, (string) ($b['password'] ?? ''))) {
-        respond(401, ['error' => 'Yönetici şifresi hatalı.']);
+    $username = strtolower(trim((string) ($b['username'] ?? MYL_DEFAULT_ADMIN_USER)));
+    if ($username === '') {
+        $username = MYL_DEFAULT_ADMIN_USER;
     }
+    $pass = (string) ($b['password'] ?? '');
+
+    $st = $db->prepare('SELECT * FROM admin_users WHERE username = ? LIMIT 1');
+    $st->execute([$username]);
+    $user = $st->fetch();
+    if (!$user || (int) $user['active'] !== 1 || !password_verify($pass, (string) $user['password_hash'])) {
+        respond(401, ['error' => 'Kullanıcı adı veya şifre hatalı.']);
+    }
+
+    $now = now_ms();
     $token = bin2hex(random_bytes(24));
-    $db->prepare('INSERT INTO admin_tokens (token, created_at_ms) VALUES (?, ?)')->execute([$token, now_ms()]);
-    add_log($db, 'admin_login', 'admin', 'panel', 'Geliştirici admin paneline giriş yapıldı.');
+    $db->prepare('INSERT INTO admin_tokens (token, user_id, created_at_ms) VALUES (?, ?, ?)')->execute([$token, (int) $user['id'], $now]);
+    $db->prepare('UPDATE admin_users SET last_login_ms = ? WHERE id = ?')->execute([$now, (int) $user['id']]);
+    add_log($db, 'admin_login', $username, 'panel', 'Yönetici paneline giriş yapıldı.');
     respond(200, [
         'token' => $token,
+        'user' => [
+            'id' => (int) $user['id'],
+            'username' => $user['username'],
+            'display_name' => $user['display_name'],
+            'email' => $user['email'],
+            'role' => $user['role'],
+        ],
         'db_mode' => 'cpanel_sqlite',
         'mail_mode' => 'cpanel_php_mail',
     ]);
 }
 
 if (str_starts_with($route, 'admin/')) {
-    require_admin($db);
+    $currentAdmin = require_admin($db);
+    $currentAdminId = (int) $currentAdmin['id'];
+    $currentAdminName = (string) $currentAdmin['username'];
     $now = now_ms();
+
+    // GET api/admin/users
+    if ($method === 'GET' && $route === 'admin/users') {
+        $rows = $db->query('SELECT id, username, display_name, email, role, active, created_at_ms, last_login_ms FROM admin_users ORDER BY id ASC')->fetchAll();
+        respond(200, array_map(static fn ($u) => [
+            'id' => (int) $u['id'],
+            'username' => $u['username'],
+            'display_name' => $u['display_name'],
+            'email' => $u['email'],
+            'role' => $u['role'],
+            'active' => ((int) $u['active']) === 1,
+            'created_at_ms' => (int) $u['created_at_ms'],
+            'last_login_ms' => $u['last_login_ms'] !== null ? (int) $u['last_login_ms'] : null,
+        ], $rows));
+    }
+
+    // POST api/admin/users
+    if ($method === 'POST' && $route === 'admin/users') {
+        $b = json_body();
+        $username = normalize_username((string) ($b['username'] ?? ''));
+        if ($username === null) {
+            respond(400, ['error' => 'Kullanıcı adı 3-32 karakter olmalı (a-z, 0-9, ., _, -).']);
+        }
+        $displayName = trim((string) ($b['display_name'] ?? ''));
+        $email = trim((string) ($b['email'] ?? ''));
+        $role = (string) ($b['role'] ?? 'admin');
+        if (!in_array($role, ['superadmin', 'admin', 'viewer'], true)) {
+            $role = 'admin';
+        }
+        $pw = (string) ($b['password'] ?? '');
+        if (strlen($pw) < 4) {
+            respond(400, ['error' => 'Şifre en az 4 karakter olmalıdır.']);
+        }
+
+        $chk = $db->prepare('SELECT id FROM admin_users WHERE username = ?');
+        $chk->execute([$username]);
+        if ($chk->fetch()) {
+            respond(409, ['error' => 'Bu kullanıcı adı zaten kayıtlı.']);
+        }
+
+        $hash = password_hash($pw, PASSWORD_DEFAULT);
+        $db->prepare('
+            INSERT INTO admin_users (username, display_name, email, role, password_hash, active, created_at_ms, last_login_ms)
+            VALUES (?, ?, ?, ?, ?, 1, ?, NULL)
+        ')->execute([$username, $displayName, $email, $role, $hash, $now]);
+        $newId = (int) $db->lastInsertId();
+        add_log($db, 'admin_user_created', $currentAdminName, $username, "Yeni yönetici eklendi (rol: {$role}).");
+        respond(200, [
+            'id' => $newId,
+            'username' => $username,
+            'display_name' => $displayName,
+            'email' => $email,
+            'role' => $role,
+            'active' => true,
+            'created_at_ms' => $now,
+            'last_login_ms' => null,
+        ]);
+    }
+
+    // POST api/admin/users/{id}/password
+    if ($method === 'POST' && preg_match('#^admin/users/(\d+)/password$#', $route, $m)) {
+        $targetId = (int) $m[1];
+        $b = json_body();
+        $newPw = (string) ($b['new_password'] ?? '');
+        if (strlen($newPw) < 4) {
+            respond(400, ['error' => 'Yeni şifre en az 4 karakter olmalıdır.']);
+        }
+        $st = $db->prepare('SELECT username FROM admin_users WHERE id = ?');
+        $st->execute([$targetId]);
+        $row = $st->fetch();
+        if (!$row) {
+            respond(404, ['error' => 'Kullanıcı bulunamadı.']);
+        }
+        $hash = password_hash($newPw, PASSWORD_DEFAULT);
+        $db->prepare('UPDATE admin_users SET password_hash = ? WHERE id = ?')->execute([$hash, $targetId]);
+        if ($targetId !== $currentAdminId) {
+            $db->prepare('DELETE FROM admin_tokens WHERE user_id = ?')->execute([$targetId]);
+        }
+        add_log($db, 'admin_password_updated', $currentAdminName, (string) $row['username'], 'Kullanıcı şifresi güncellendi.');
+        respond(200, ['ok' => true]);
+    }
+
+    // POST api/admin/users/{id}/update
+    if ($method === 'POST' && preg_match('#^admin/users/(\d+)/update$#', $route, $m)) {
+        $targetId = (int) $m[1];
+        $b = json_body();
+        $st = $db->prepare('SELECT * FROM admin_users WHERE id = ?');
+        $st->execute([$targetId]);
+        $row = $st->fetch();
+        if (!$row) {
+            respond(404, ['error' => 'Kullanıcı bulunamadı.']);
+        }
+
+        $displayName = array_key_exists('display_name', $b) ? trim((string) $b['display_name']) : (string) $row['display_name'];
+        $email = array_key_exists('email', $b) ? trim((string) $b['email']) : (string) $row['email'];
+        $role = array_key_exists('role', $b) ? (string) $b['role'] : (string) $row['role'];
+        if (!in_array($role, ['superadmin', 'admin', 'viewer'], true)) {
+            $role = (string) $row['role'];
+        }
+        $active = array_key_exists('active', $b) ? (!empty($b['active']) ? 1 : 0) : (int) $row['active'];
+
+        // Protect the last active superadmin from being deactivated or demoted.
+        if ($row['role'] === 'superadmin' && (int) $row['active'] === 1 && ($role !== 'superadmin' || $active !== 1)) {
+            if (count_active_superadmins($db) <= 1) {
+                respond(400, ['error' => 'Son aktif süper yönetici pasifleştirilemez veya rolü düşürülemez.']);
+            }
+        }
+
+        $db->prepare('UPDATE admin_users SET display_name = ?, email = ?, role = ?, active = ? WHERE id = ?')
+            ->execute([$displayName, $email, $role, $active, $targetId]);
+        if ($active === 0) {
+            $db->prepare('DELETE FROM admin_tokens WHERE user_id = ?')->execute([$targetId]);
+        }
+        add_log($db, 'admin_user_updated', $currentAdminName, (string) $row['username'], "Rol: {$role}, Durum: " . ($active ? 'aktif' : 'pasif'));
+        respond(200, ['ok' => true]);
+    }
+
+    // DELETE api/admin/users/{id}
+    if ($method === 'DELETE' && preg_match('#^admin/users/(\d+)$#', $route, $m)) {
+        $targetId = (int) $m[1];
+        if ($targetId === $currentAdminId) {
+            respond(400, ['error' => 'Kendi aktif oturum hesabınızı silemezsiniz.']);
+        }
+        $st = $db->prepare('SELECT username, role, active FROM admin_users WHERE id = ?');
+        $st->execute([$targetId]);
+        $row = $st->fetch();
+        if (!$row) {
+            respond(404, ['error' => 'Kullanıcı bulunamadı.']);
+        }
+        if ($row['role'] === 'superadmin' && (int) $row['active'] === 1 && count_active_superadmins($db) <= 1) {
+            respond(400, ['error' => 'Son aktif süper yönetici silinemez.']);
+        }
+        $db->prepare('DELETE FROM admin_tokens WHERE user_id = ?')->execute([$targetId]);
+        $db->prepare('DELETE FROM admin_users WHERE id = ?')->execute([$targetId]);
+        add_log($db, 'admin_user_deleted', $currentAdminName, (string) $row['username'], 'Yönetici hesabı silindi.');
+        respond(200, ['ok' => true]);
+    }
 
     if ($method === 'GET' && $route === 'admin/overview') {
         $devices = $db->query('SELECT * FROM devices ORDER BY last_seen_ms DESC')->fetchAll();
@@ -879,8 +1100,92 @@ if (str_starts_with($route, 'admin/')) {
     }
 
     if ($method === 'GET' && $route === 'admin/schema') {
+        $sql = <<<'SQL'
+-- MYL AI DESK — Supabase PostgreSQL Schema
+CREATE TABLE IF NOT EXISTS devices (
+    device_id TEXT PRIMARY KEY,
+    endpoint_id TEXT NOT NULL,
+    relay_url TEXT,
+    hostname TEXT NOT NULL,
+    alias TEXT,
+    os TEXT NOT NULL DEFAULT 'windows',
+    app_version TEXT NOT NULL DEFAULT '0.1.0',
+    banned BOOLEAN NOT NULL DEFAULT FALSE,
+    ban_reason TEXT,
+    active_in INTEGER NOT NULL DEFAULT 0,
+    active_out INTEGER NOT NULL DEFAULT 0,
+    first_seen_ms BIGINT NOT NULL,
+    last_seen_ms BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS aliases (
+    alias TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    endpoint_id TEXT NOT NULL,
+    email TEXT NOT NULL DEFAULT '',
+    recovery_hash TEXT NOT NULL,
+    recovery_count INTEGER NOT NULL DEFAULT 0,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS admin_users (
+    id BIGSERIAL PRIMARY KEY,
+    username TEXT UNIQUE NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'admin',
+    password_hash TEXT NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at_ms BIGINT NOT NULL,
+    last_login_ms BIGINT
+);
+CREATE TABLE IF NOT EXISTS admin_tokens (
+    token TEXT PRIMARY KEY,
+    user_id BIGINT REFERENCES admin_users(id) ON DELETE CASCADE,
+    created_at_ms BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recovery_otps (
+    challenge_id TEXT PRIMARY KEY,
+    alias TEXT NOT NULL,
+    email TEXT NOT NULL,
+    otp_hash TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    expires_at_ms BIGINT NOT NULL,
+    used BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at_ms BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mail_outbox (
+    id BIGSERIAL PRIMARY KEY,
+    to_email TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body_text TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    delivery_mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at_ms BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    caller_device_id TEXT NOT NULL,
+    caller_alias TEXT,
+    host_device_id TEXT NOT NULL,
+    host_alias TEXT,
+    transport TEXT NOT NULL DEFAULT 'p2p',
+    status TEXT NOT NULL DEFAULT 'active',
+    started_at_ms BIGINT NOT NULL,
+    ended_at_ms BIGINT,
+    duration_secs BIGINT NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id BIGSERIAL PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    target TEXT NOT NULL,
+    details TEXT NOT NULL,
+    created_at_ms BIGINT NOT NULL
+);
+SQL;
         respond(200, [
-            'sql' => '-- cPanel SQLite otomatik oluşturuldu (data/mylaidesk.sqlite) --',
+            'sql' => $sql,
             'subdomain' => MYL_SUBDOMAIN_URL,
         ]);
     }
