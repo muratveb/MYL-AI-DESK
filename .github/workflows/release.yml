@@ -12,6 +12,8 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
     steps:
       - uses: actions/checkout@v4
 
@@ -32,13 +34,8 @@ jobs:
         shell: pwsh
         run: |
           cargo build --release --manifest-path src-tauri/Cargo.toml
-          $targetDir = if (Test-Path "C:/Users/mrtyl/AppData/Local/myl-ai-desk-target/release/myl-ai-desk.exe") {
-            "C:/Users/mrtyl/AppData/Local/myl-ai-desk-target/release/myl-ai-desk.exe"
-          } else {
-            "target/release/myl-ai-desk.exe"
-          }
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
-          Copy-Item -Force $targetDir dist-release/MYL-AI-DESK.exe
+          Copy-Item -Force "$env:CARGO_TARGET_DIR\release\myl-ai-desk.exe" dist-release/MYL-AI-DESK.exe
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

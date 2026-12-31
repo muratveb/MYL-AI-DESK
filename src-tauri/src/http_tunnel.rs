@@ -316,6 +316,10 @@ async fn handle_tunnel_session(
     let active_quality = Arc::new(RwLock::new(QualityPreset::Auto));
     let active_bounds = Arc::new(RwLock::new(initial_bounds));
     let quality_notify = Arc::new(tokio::sync::Notify::new());
+    // Adaptive bandwidth level (0 = best .. 4 = lowest). Raised by the uploader when frame uploads are slow.
+    let adapt_level = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let cap_adapt = Arc::clone(&adapt_level);
+    let up_adapt = Arc::clone(&adapt_level);
 
     // Pipelined capture + concurrent upload via watch channel (latest frame wins, zero lag buildup!)
     let (frame_tx, mut frame_rx) =
@@ -339,36 +343,45 @@ async fn handle_tunnel_session(
             }
             let mon_idx = *cap_mon.read().await;
             let qual = *cap_qual.read().await;
+            // (max_width, jpeg_quality) per adaptive level — degrades automatically on slow uplinks.
+            const LEVELS: [(usize, u8); 5] = [(1920, 66), (1600, 56), (1280, 46), (1024, 38), (800, 32)];
+            let min_level: u8 = if matches!(qual, QualityPreset::LowBandwidth) { 2 } else { 0 };
+            let level = cap_adapt
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .max(min_level)
+                .min(4);
+            let (lvl_w, lvl_q) = LEVELS[level as usize];
             let need_heartbeat = last_sent.elapsed() > Duration::from_millis(1800);
             let need_refine = matches!(qual, QualityPreset::Auto | QualityPreset::Balanced)
+                && level <= 1
                 && !refined_sent
                 && last_hash.is_some()
-                && last_change_at.elapsed() >= Duration::from_millis(250);
+                && last_change_at.elapsed() >= Duration::from_millis(350);
 
             let (opts, min_interval, hash_arg) = match qual {
                 QualityPreset::High => (
                     desk_capture::CaptureOptions {
-                        jpeg_quality: 88,
-                        max_width: Some(1920),
-                        sharp_chroma_444: true,
+                        jpeg_quality: (lvl_q + 20).min(90),
+                        max_width: Some(lvl_w),
+                        sharp_chroma_444: level == 0,
                     },
-                    Duration::from_millis(55),
+                    Duration::from_millis(50),
                     if need_heartbeat { None } else { last_hash },
                 ),
                 QualityPreset::LowBandwidth => (
                     desk_capture::CaptureOptions {
-                        jpeg_quality: 52,
-                        max_width: Some(1280),
+                        jpeg_quality: lvl_q,
+                        max_width: Some(lvl_w.min(1280)),
                         sharp_chroma_444: false,
                     },
-                    Duration::from_millis(110),
+                    Duration::from_millis(90),
                     if need_heartbeat { None } else { last_hash },
                 ),
                 QualityPreset::Auto | QualityPreset::Balanced => {
                     if need_refine {
                         (
                             desk_capture::CaptureOptions {
-                                jpeg_quality: 88,
+                                jpeg_quality: 86,
                                 max_width: Some(1920),
                                 sharp_chroma_444: true,
                             },
@@ -378,11 +391,11 @@ async fn handle_tunnel_session(
                     } else {
                         (
                             desk_capture::CaptureOptions {
-                                jpeg_quality: 68,
-                                max_width: Some(1920),
+                                jpeg_quality: lvl_q,
+                                max_width: Some(lvl_w),
                                 sharp_chroma_444: false,
                             },
-                            Duration::from_millis(60),
+                            Duration::from_millis(50),
                             if need_heartbeat { None } else { last_hash },
                         )
                     }
@@ -450,6 +463,7 @@ async fn handle_tunnel_session(
         let upload_client = desk_net::build_http_client(Duration::from_secs(6))
             .unwrap_or_else(|_| http_client());
         let mut seq = 0u64;
+        let mut good_streak = 0u32;
         loop {
             tokio::select! {
                 res = frame_rx.changed() => {
@@ -469,6 +483,7 @@ async fn handle_tunnel_session(
                 "{f_reg}/api/v1/tunnel/frame?id={f_tid}&w={}&h={}&seq={seq}",
                 frame.width, frame.height
             );
+            let up_started = Instant::now();
             match upload_client
                 .post(&put_url)
                 .header("Content-Type", "application/octet-stream")
@@ -480,7 +495,23 @@ async fn handle_tunnel_session(
                     let _ = stop_tx.send(true);
                     break;
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    // Adaptive bandwidth control: slow uploads => smaller/lighter frames; fast => restore quality.
+                    let dur = up_started.elapsed();
+                    let big_refine = frame.jpeg_bytes.len() > 200_000;
+                    let cur = up_adapt.load(std::sync::atomic::Ordering::Relaxed);
+                    if dur > Duration::from_millis(400) && !big_refine {
+                        let step = if dur > Duration::from_millis(1200) { 2 } else { 1 };
+                        up_adapt.store((cur + step).min(4), std::sync::atomic::Ordering::Relaxed);
+                        good_streak = 0;
+                    } else if dur < Duration::from_millis(260) {
+                        good_streak += 1;
+                        if good_streak >= 12 && cur > 0 {
+                            up_adapt.store(cur - 1, std::sync::atomic::Ordering::Relaxed);
+                            good_streak = 0;
+                        }
+                    }
+                }
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                 }
@@ -596,6 +627,7 @@ pub async fn connect_via_https_tunnel(
     target_input: String,
     password: Option<String>,
     manual_consent: bool,
+    fallback_reason: Option<String>,
     frame_channel: Channel<InvokeResponseBody>,
 ) -> Result<SessionStarted, ConnectErrorPayload> {
     let reg_url = base_url(&state.current_settings().registry_url);
@@ -774,44 +806,44 @@ pub async fn connect_via_https_tunnel(
     let host_alias_end = status.host_alias.clone();
 
     let join = tokio::spawn(async move {
-        // Control sender with 25ms MouseMove coalescing and dedicated keep-alive client.
+        // Control sender: zero-delay, order-preserving batching. The first event is sent immediately;
+        // everything that queued up while the previous POST was in flight goes out in ONE request.
         let send_task = tokio::spawn(async move {
             let ctrl_client = desk_net::build_http_client(Duration::from_secs(6))
                 .unwrap_or_else(|_| http_client());
-            let mut batch: Vec<ControlMessage> = Vec::with_capacity(16);
-            let mut flush_tick = tokio::time::interval(Duration::from_millis(25));
+            let url = format!("{reg_send}/api/v1/tunnel/events?id={tid_send}");
             loop {
-                tokio::select! {
-                    Some(msg) = ctrl_rx.recv() => {
-                        let is_disc = matches!(msg, ControlMessage::Disconnect { .. });
-                        if let ControlMessage::Input(InputEvent::MouseMove { .. }) = &msg {
-                            // Keep only the latest mouse move in the batch.
-                            batch.retain(|m| !matches!(m, ControlMessage::Input(InputEvent::MouseMove { .. })));
-                            batch.push(msg);
-                        } else {
-                            batch.push(msg);
-                            let to_send = std::mem::take(&mut batch);
-                            let _ = ctrl_client
-                                .post(format!("{reg_send}/api/v1/tunnel/events?id={tid_send}"))
-                                .json(&serde_json::json!({ "events": to_send }))
-                                .send()
-                                .await;
-                            if is_disc {
-                                break;
-                            }
-                        }
+                let Some(first) = ctrl_rx.recv().await else {
+                    break;
+                };
+                let mut batch: Vec<ControlMessage> = vec![first];
+                while let Ok(next) = ctrl_rx.try_recv() {
+                    batch.push(next);
+                }
+                // Collapse consecutive mouse-move runs to the latest position (keeps click/key order intact).
+                let mut compact: Vec<ControlMessage> = Vec::with_capacity(batch.len());
+                for msg in batch {
+                    let is_move = matches!(msg, ControlMessage::Input(InputEvent::MouseMove { .. }));
+                    if is_move
+                        && matches!(
+                            compact.last(),
+                            Some(ControlMessage::Input(InputEvent::MouseMove { .. }))
+                        )
+                    {
+                        compact.pop();
                     }
-                    _ = flush_tick.tick() => {
-                        if !batch.is_empty() {
-                            let to_send = std::mem::take(&mut batch);
-                            let _ = ctrl_client
-                                .post(format!("{reg_send}/api/v1/tunnel/events?id={tid_send}"))
-                                .json(&serde_json::json!({ "events": to_send }))
-                                .send()
-                                .await;
-                        }
-                    }
-                    else => break,
+                    compact.push(msg);
+                }
+                let is_disc = compact
+                    .iter()
+                    .any(|m| matches!(m, ControlMessage::Disconnect { .. }));
+                let _ = ctrl_client
+                    .post(&url)
+                    .json(&serde_json::json!({ "events": compact }))
+                    .send()
+                    .await;
+                if is_disc {
+                    break;
                 }
             }
         });
@@ -946,7 +978,13 @@ pub async fn connect_via_https_tunnel(
         host_id: status.host_id,
         host_alias: status.host_alias,
         host_hostname: status.host_hostname,
-        fingerprint: "HTTPS-443".to_string(),
+        fingerprint: match &fallback_reason {
+            Some(r) => {
+                let short: String = r.chars().take(70).collect();
+                format!("HTTPS-443 · {short}")
+            }
+            None => "HTTPS-443".to_string(),
+        },
         monitors: status.monitors,
         permissions: status.permissions,
         transport: TransportKind::Relay,

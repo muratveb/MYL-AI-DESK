@@ -3,12 +3,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 
 use crate::state::AppState;
 
 pub const GITHUB_LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/muratveb/myl-ai-desk/releases/latest";
+    "https://api.github.com/repos/muratveb/MYL-AI-DESK/releases/latest";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateProgress {
+    pub stage: String,
+    pub percent: u8,
+    pub message: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateInfo {
@@ -168,9 +175,17 @@ pub async fn download_and_apply_update(
     if !trimmed.starts_with("https://") {
         return Err("Güvenlik nedeniyle yalnızca HTTPS güncelleme bağlantıları kabul edilir.".into());
     }
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgress {
+            stage: "downloading".into(),
+            percent: 0,
+            message: "Güncelleme indiriliyor...".into(),
+        },
+    );
     let client = desk_net::build_http_client(Duration::from_secs(180))
         .map_err(|e| format!("İndirme istemcisi oluşturulamadı: {e}"))?;
-    let resp = client
+    let mut resp = client
         .get(trimmed)
         .send()
         .await
@@ -178,13 +193,45 @@ pub async fn download_and_apply_update(
     if !resp.status().is_success() {
         return Err(format!("Güncelleme indirilemedi (HTTP {})", resp.status().as_u16()));
     }
-    let bytes = resp
-        .bytes()
+    let total_len = resp.content_length().unwrap_or(0);
+    let mut bytes: Vec<u8> = Vec::with_capacity(if total_len > 0 {
+        total_len as usize
+    } else {
+        11 * 1024 * 1024
+    });
+    let mut last_pct: u8 = 0;
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("Güncelleme verisi okunamadı: {e}"))?;
+        .map_err(|e| format!("Güncelleme verisi okunamadı: {e}"))?
+    {
+        bytes.extend_from_slice(&chunk);
+        if total_len > 0 {
+            let pct = ((bytes.len() as u64 * 95) / total_len).min(95) as u8;
+            if pct >= last_pct.saturating_add(2) {
+                last_pct = pct;
+                let _ = app.emit(
+                    "update-progress",
+                    UpdateProgress {
+                        stage: "downloading".into(),
+                        percent: pct,
+                        message: format!("Güncelleme indiriliyor... %{pct}"),
+                    },
+                );
+            }
+        }
+    }
     if bytes.len() < 1_000_000 || &bytes[..2] != b"MZ" {
         return Err("İndirilen dosya geçerli bir MYL AI DESK çalıştırılabilir dosyası değil.".into());
     }
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgress {
+            stage: "installing".into(),
+            percent: 98,
+            message: "Kuruluyor ve yeniden başlatılıyor...".into(),
+        },
+    );
 
     let safe_ver: String = version
         .chars()

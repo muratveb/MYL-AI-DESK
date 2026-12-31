@@ -18,6 +18,7 @@ import type {
   SessionClosedEvent,
   SessionStatsEvent,
   UpdateInfo,
+  UpdateProgress,
 } from "./types";
 import { TitleTabBar } from "./components/TitleTabBar";
 import { HubView } from "./components/HubView";
@@ -54,6 +55,7 @@ export default function App() {
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [updatingApp, setUpdatingApp] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [passwordPrompt, setPasswordPrompt] = useState<{
     target: string;
@@ -99,6 +101,24 @@ export default function App() {
       }
     });
   }, [refreshBootstrap]);
+
+  const triggerAppUpdate = useCallback(async (info: UpdateInfo) => {
+    if (!info.download_url || updatingApp) return;
+    setUpdatingApp(true);
+    setUpdateError(null);
+    setUpdateProgress({
+      stage: "downloading",
+      percent: 0,
+      message: "Güncelleme başlatılıyor...",
+    });
+    try {
+      await api.installAppUpdate(info.download_url, info.latest_version);
+    } catch (e) {
+      setUpdateError(String(e));
+      setUpdatingApp(false);
+      setUpdateProgress(null);
+    }
+  }, [updatingApp]);
 
   // Auto-check GitHub / server releases 4s after launch.
   useEffect(() => {
@@ -242,6 +262,15 @@ export default function App() {
             : tab,
         ),
       );
+    }).then((u) => unsubs.push(u));
+
+    void listen<UpdateInfo>("update-available", (ev) => {
+      setUpdateInfo(ev.payload);
+      setUpdateDismissed(false);
+    }).then((u) => unsubs.push(u));
+
+    void listen<UpdateProgress>("update-progress", (ev) => {
+      setUpdateProgress(ev.payload);
     }).then((u) => unsubs.push(u));
 
     void listen("tray-new-connection", () => {
@@ -483,20 +512,12 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             <button
               disabled={updatingApp || !updateInfo.download_url}
-              onClick={async () => {
-                if (!updateInfo.download_url) return;
-                setUpdatingApp(true);
-                setUpdateError(null);
-                try {
-                  await api.installAppUpdate(updateInfo.download_url, updateInfo.latest_version);
-                } catch (e) {
-                  setUpdateError(String(e));
-                  setUpdatingApp(false);
-                }
-              }}
+              onClick={() => void triggerAppUpdate(updateInfo)}
               className="px-3 py-1 rounded bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold cursor-pointer disabled:opacity-60"
             >
-              {updatingApp ? "İndiriliyor ve kuruluyor..." : "Şimdi Güncelle"}
+              {updatingApp
+                ? updateProgress?.message || "İndiriliyor ve kuruluyor..."
+                : "Şimdi Güncelle"}
             </button>
             <button
               onClick={() => setUpdateDismissed(true)}
@@ -708,8 +729,7 @@ export default function App() {
             return info;
           }}
           onInstallUpdate={async (info) => {
-            if (!info.download_url) return;
-            await api.installAppUpdate(info.download_url, info.latest_version);
+            await triggerAppUpdate(info);
           }}
           onUpdateSettings={async (s: AppSettings) => {
             const saved = await api.updateSettings(s);
@@ -831,6 +851,60 @@ export default function App() {
           }}
           onClose={() => setShowAdminChat(false)}
         />
+      )}
+
+      {/* Clickable Floating Update Notification Toast */}
+      {updateInfo?.update_available && !updateDismissed && (
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => void triggerAppUpdate(updateInfo)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              void triggerAppUpdate(updateInfo);
+            }
+          }}
+          className="fixed bottom-10 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-2xl bg-slate-900/95 border border-sky-400/50 shadow-2xl p-4 space-y-2.5 cursor-pointer hover:border-sky-300 transition-colors"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-xs font-bold text-sky-300">
+                <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse shrink-0" />
+                <span>Güncelleme Var — v{updateInfo.latest_version}</span>
+              </div>
+              <p className="text-[11px] text-slate-300 mt-1 leading-relaxed">
+                {updatingApp
+                  ? updateProgress?.message || "Arka planda indiriliyor..."
+                  : "Tıklayın: arka planda indirilip otomatik yeniden başlatılacak."}
+              </p>
+            </div>
+            {!updatingApp && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setUpdateDismissed(true);
+                }}
+                className="text-slate-500 hover:text-white text-xs px-1 cursor-pointer"
+                aria-label="Kapat"
+              >
+                ✕
+              </button>
+            )}
+          </div>
+          {updatingApp && (
+            <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+              <div
+                className="h-full bg-sky-400 transition-all duration-200"
+                style={{ width: `${Math.max(4, updateProgress?.percent ?? 4)}%` }}
+              />
+            </div>
+          )}
+          {updateError && (
+            <div className="text-[10.5px] text-red-400 break-words">{updateError}</div>
+          )}
+        </div>
       )}
     </div>
   );

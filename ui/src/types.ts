@@ -184,6 +184,12 @@ export interface UpdateInfo {
   source: string;
 }
 
+export interface UpdateProgress {
+  stage: string;
+  percent: number;
+  message: string;
+}
+
 export interface BootstrapState {
   identity: IdentityView;
   network: NetworkStatus;

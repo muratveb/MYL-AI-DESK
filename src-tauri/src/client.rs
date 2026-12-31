@@ -221,12 +221,18 @@ pub async fn connect_to_peer(
     // AnyDesk-style fallback: if either side is behind a strict hospital/gov firewall (no iroh relay),
     // skip the slow P2P timeout and connect immediately over standard TCP 443 HTTPS tunnel!
     if can_try_tunnel && !both_have_iroh_relay {
+        let reason = if ep.active_relay_url().is_none() {
+            "bu PC'de iroh relay yok".to_string()
+        } else {
+            "karşı PC relay bilgisi yok".to_string()
+        };
         return crate::http_tunnel::connect_via_https_tunnel(
             state,
             app,
             target_input,
             effective_password,
             manual_consent,
+            Some(reason),
             frame_channel,
         )
         .await;
@@ -248,6 +254,7 @@ pub async fn connect_to_peer(
                     target_input,
                     effective_password,
                     manual_consent,
+                    Some(format!("P2P hata: {e}")),
                     frame_channel,
                 )
                 .await;
@@ -269,6 +276,7 @@ pub async fn connect_to_peer(
                     target_input,
                     effective_password,
                     manual_consent,
+                    Some("P2P 8 sn zaman aşımı".to_string()),
                     frame_channel,
                 )
                 .await;

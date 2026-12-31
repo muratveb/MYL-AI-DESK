@@ -1190,7 +1190,7 @@ try {
                 respond(200, $cached);
             }
         }
-        $ch = curl_init('https://api.github.com/repos/muratveb/myl-ai-desk/releases/latest');
+        $ch = curl_init('https://api.github.com/repos/muratveb/MYL-AI-DESK/releases/latest');
         if ($ch !== false) {
             curl_setopt_array($ch, [
                 CURLOPT_RETURNTRANSFER => true,

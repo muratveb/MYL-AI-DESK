@@ -21,7 +21,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::state::AppState;
 
-pub(crate) struct QuitFlag(pub(crate) Arc<AtomicBool>);
+pub struct QuitFlag(pub Arc<AtomicBool>);
+
+pub struct PendingUpdateState(pub Arc<tokio::sync::RwLock<Option<updater::UpdateInfo>>>);
 
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -101,12 +103,15 @@ pub fn run() {
 
     let app_state = Arc::new(AppState::init(data_dir).expect("Failed to initialize AppState"));
     let quit_flag = Arc::new(AtomicBool::new(false));
+    let pending_update = Arc::new(tokio::sync::RwLock::new(None::<updater::UpdateInfo>));
     let tray_quit_flag = Arc::clone(&quit_flag);
     let tray_state = Arc::clone(&app_state);
+    let tray_pending = Arc::clone(&pending_update);
 
     tauri::Builder::default()
         .manage(Arc::clone(&app_state))
         .manage(QuitFlag(Arc::clone(&quit_flag)))
+        .manage(PendingUpdateState(Arc::clone(&pending_update)))
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let allow_quit = window
@@ -131,6 +136,13 @@ pub fn run() {
             let m_open = MenuItem::with_id(app, "tray_open", "MYL AI DESK'i Aç", true, None::<&str>)?;
             let m_new =
                 MenuItem::with_id(app, "tray_new_connect", "Yeni Bağlantı...", true, None::<&str>)?;
+            let m_update = MenuItem::with_id(
+                app,
+                "tray_update",
+                "Güncellemeleri Kontrol Et",
+                true,
+                None::<&str>,
+            )?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let m_disc = MenuItem::with_id(
                 app,
@@ -142,8 +154,10 @@ pub fn run() {
             let sep2 = PredefinedMenuItem::separator(app)?;
             let m_quit =
                 MenuItem::with_id(app, "tray_quit", "Programı Sonlandır", true, None::<&str>)?;
-            let tray_menu =
-                Menu::with_items(app, &[&m_open, &m_new, &sep1, &m_disc, &sep2, &m_quit])?;
+            let tray_menu = Menu::with_items(
+                app,
+                &[&m_open, &m_new, &m_update, &sep1, &m_disc, &sep2, &m_quit],
+            )?;
 
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .tooltip("MYL AI DESK — Arka planda çalışıyor")
@@ -166,6 +180,7 @@ pub fn run() {
                 .on_menu_event({
                     let flag = Arc::clone(&tray_quit_flag);
                     let st = Arc::clone(&tray_state);
+                    let pend = Arc::clone(&tray_pending);
                     move |app, event| match event.id().as_ref() {
                         "tray_open" => {
                             show_main_window(app);
@@ -173,6 +188,37 @@ pub fn run() {
                         "tray_new_connect" => {
                             show_main_window(app);
                             let _ = app.emit("tray-new-connection", ());
+                        }
+                        "tray_update" => {
+                            let app_c = app.clone();
+                            let st_c = Arc::clone(&st);
+                            let flag_c = Arc::clone(&flag);
+                            let pend_c = Arc::clone(&pend);
+                            tauri::async_runtime::spawn(async move {
+                                let cached = pend_c.read().await.clone();
+                                if let Some(info) = cached
+                                    && info.update_available
+                                    && let Some(url) = info.download_url
+                                {
+                                    let _ = updater::download_and_apply_update(
+                                        url,
+                                        info.latest_version,
+                                        app_c,
+                                        st_c,
+                                        flag_c,
+                                    )
+                                    .await;
+                                } else {
+                                    let reg_url = st_c.current_settings().registry_url;
+                                    if let Ok(info) = updater::check_for_update(&reg_url).await {
+                                        if info.update_available {
+                                            *pend_c.write().await = Some(info.clone());
+                                            let _ = app_c.emit("update-available", &info);
+                                        }
+                                        show_main_window(&app_c);
+                                    }
+                                }
+                            });
                         }
                         "tray_disconnect_all" => {
                             let st_c = Arc::clone(&st);
@@ -201,7 +247,43 @@ pub fn run() {
             if let Some(icon) = app.default_window_icon().cloned() {
                 tray_builder = tray_builder.icon(icon);
             }
-            let _tray = tray_builder.build(app)?;
+            let tray_handle = tray_builder.build(app)?;
+
+            // Periodic background update checker (startup + every 3 minutes)
+            let upd_app = app.handle().clone();
+            let upd_state = Arc::clone(&app_state);
+            let upd_pending = Arc::clone(&pending_update);
+            let upd_item = m_update.clone();
+            let upd_tray = tray_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut last_notified: Option<String> = None;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                loop {
+                    let reg_url = upd_state.current_settings().registry_url;
+                    if let Ok(info) = updater::check_for_update(&reg_url).await
+                        && info.update_available
+                        && last_notified.as_deref() != Some(info.latest_version.as_str())
+                    {
+                        last_notified = Some(info.latest_version.clone());
+                        *upd_pending.write().await = Some(info.clone());
+                        let _ = upd_item.set_text(format!(
+                            "Güncelleme Var (v{}) — Şimdi Kur",
+                            info.latest_version
+                        ));
+                        let _ = upd_tray.set_tooltip(Some(format!(
+                            "MYL AI DESK — Yeni güncelleme hazır: v{}",
+                            info.latest_version
+                        )));
+                        let _ = upd_app.emit("update-available", &info);
+                        if let Some(w) = upd_app.get_webview_window("main") {
+                            let _ = w.request_user_attention(Some(
+                                tauri::UserAttentionType::Informational,
+                            ));
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(180)).await;
+                }
+            });
 
             let handle = app.handle().clone();
             let state = Arc::clone(&app_state);
