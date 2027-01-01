@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,12 +14,18 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::state::AppState;
+use crate::state::{AppState, FileClipFeedback};
 
-pub const MAX_SINGLE_FILE_BYTES: u64 = 250 * 1024 * 1024;
-pub const MAX_FILES_PER_BATCH: u32 = 50;
-pub const MAX_PRESTAGE_BYTES: u64 = 30 * 1024 * 1024;
-pub const CHUNK_BYTES: usize = 64 * 1024; // ~85 KB base64 (safely under WSS-443 limit)
+pub const MAX_FILES_PER_BATCH: u32 = 200;
+pub const RELAY_CHUNK_BYTES: usize = 48 * 1024; // ~64 KB base64 JSON (strictly under Supabase 250 KB broadcast cap)
+pub const DIRECT_CHUNK_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkReceipt {
+    pub next_offset: u64,
+    pub out_of_order: bool,
+    pub completed_file: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncFilesResult {
@@ -402,9 +408,6 @@ impl FileClipReceiver {
         if file_count == 0 || file_count > MAX_FILES_PER_BATCH || file_idx >= file_count {
             return Err("Geçersiz dosya sayısı veya sırası.".into());
         }
-        if total_size > MAX_SINGLE_FILE_BYTES {
-            return Err("Dosya boyutu 250 MB sınırını aşıyor.".into());
-        }
         let safe_batch = sanitize_batch_id(batch_id).ok_or("Geçersiz transfer kimliği.")?;
         let safe_name = sanitize_filename(filename).ok_or("Geçersiz dosya adı.")?;
 
@@ -440,7 +443,7 @@ impl FileClipReceiver {
         file_idx: u32,
         offset: u64,
         data_b64: &str,
-    ) -> Result<(), String> {
+    ) -> Result<ChunkReceipt, String> {
         let safe_batch = sanitize_batch_id(batch_id).ok_or("Geçersiz transfer kimliği.")?;
         let batch = self
             .batches
@@ -450,15 +453,26 @@ impl FileClipReceiver {
             .active_files
             .get_mut(&file_idx)
             .ok_or("Aktif dosya bulunamadı.")?;
-        if offset != af.written {
-            return Err("Dosya parçası sıra hatası.".into());
+        if offset < af.written {
+            // Duplicate / retransmitted chunk: acknowledge current progress cleanly.
+            return Ok(ChunkReceipt {
+                next_offset: af.written,
+                out_of_order: false,
+                completed_file: af.written >= af.expected_size,
+            });
+        }
+        if offset > af.written {
+            // Dropped chunk ahead of us: request retransmit from `af.written` instead of aborting.
+            return Ok(ChunkReceipt {
+                next_offset: af.written,
+                out_of_order: true,
+                completed_file: false,
+            });
         }
         let bytes = B64
             .decode(data_b64)
             .map_err(|_| "Dosya parçası çözümlenemedi.".to_string())?;
-        if af.written.saturating_add(bytes.len() as u64) > MAX_SINGLE_FILE_BYTES
-            || af.written.saturating_add(bytes.len() as u64) > af.expected_size
-        {
+        if af.written.saturating_add(bytes.len() as u64) > af.expected_size {
             return Err("Dosya boyutu beklenenden büyük.".into());
         }
         af.file
@@ -466,7 +480,11 @@ impl FileClipReceiver {
             .map_err(|e| format!("Dosya yazılamadı: {e}"))?;
         af.hasher.update(&bytes);
         af.written = af.written.saturating_add(bytes.len() as u64);
-        Ok(())
+        Ok(ChunkReceipt {
+            next_offset: af.written,
+            out_of_order: false,
+            completed_file: af.written >= af.expected_size,
+        })
     }
 
     pub fn handle_commit(
@@ -490,6 +508,13 @@ impl FileClipReceiver {
             af.file
                 .flush()
                 .map_err(|e| format!("Dosya diske yazılamadı: {e}"))?;
+            if af.written != af.expected_size {
+                let _ = fs::remove_file(&af.path);
+                return Err(format!(
+                    "Dosya eksik alındı ({}/{} bayt).",
+                    af.written, af.expected_size
+                ));
+            }
             let actual = af.hasher.finalize().to_hex().to_string();
             if actual != blake3_hex.to_ascii_lowercase() {
                 let _ = fs::remove_file(&af.path);
@@ -548,10 +573,24 @@ fn compute_files_signature(paths: &[PathBuf]) -> (String, u64) {
     (hasher.finalize().to_hex().to_string(), total)
 }
 
+fn hash_file_blake3(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("Dosya açılamadı: {e}"))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("Dosya okunamadı: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 pub async fn sync_clipboard_files_to_session(
     session_id: String,
     auto_paste: bool,
-    prestage_only: bool,
+    _prestage_only: bool,
     state: Arc<AppState>,
     app: AppHandle,
 ) -> Result<SyncFilesResult, String> {
@@ -581,16 +620,7 @@ pub async fn sync_clipboard_files_to_session(
     let (sig, total_bytes) = compute_files_signature(&paths);
     let file_count = paths.len() as u32;
 
-    if prestage_only && total_bytes > MAX_PRESTAGE_BYTES {
-        return Ok(SyncFilesResult {
-            has_files: true,
-            already_synced: false,
-            file_count,
-            total_bytes,
-            skipped_large: true,
-        });
-    }
-
+    // Only skip if this exact file set previously COMPLETED transfer cleanly!
     let already_synced = state
         .last_clip_sig
         .lock()
@@ -616,19 +646,34 @@ pub async fn sync_clipboard_files_to_session(
         }
     };
 
-    state
-        .last_clip_sig
-        .lock()
-        .await
-        .insert(session_id.clone(), sig);
-
     let batch_id = Uuid::new_v4().simple().to_string();
     let batch_ret = batch_id.clone();
     let is_relay = session_id.starts_with("tun-");
+    let chunk_bytes = if is_relay {
+        RELAY_CHUNK_BYTES
+    } else {
+        DIRECT_CHUNK_BYTES
+    };
+    let window_bytes: u64 = if is_relay {
+        (RELAY_CHUNK_BYTES * 3) as u64
+    } else {
+        (DIRECT_CHUNK_BYTES * 12) as u64
+    };
 
+    let (fb_tx, mut fb_rx) = mpsc::unbounded_channel::<FileClipFeedback>();
+    state
+        .file_clip_feedback
+        .lock()
+        .await
+        .insert(batch_id.clone(), fb_tx);
+
+    let state_task = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut buf = vec![0u8; CHUNK_BYTES];
-        for (idx, path) in paths.iter().enumerate() {
+        let mut buf = vec![0u8; chunk_bytes];
+        let mut all_ok = true;
+        let mut host_rejected = false;
+
+        'batch: for (idx, path) in paths.iter().enumerate() {
             let file_idx = idx as u32;
             let filename = path
                 .file_name()
@@ -637,6 +682,7 @@ pub async fn sync_clipboard_files_to_session(
             let meta = match fs::metadata(path) {
                 Ok(m) => m,
                 Err(e) => {
+                    all_ok = false;
                     let _ = app.emit(
                         "file-transfer-progress",
                         FileTransferProgressEvent {
@@ -651,34 +697,32 @@ pub async fn sync_clipboard_files_to_session(
                             error: Some(format!("Dosya okunamadı: {e}")),
                         },
                     );
-                    return;
+                    break 'batch;
                 }
             };
             let fsize = meta.len();
-            if fsize > MAX_SINGLE_FILE_BYTES {
-                let _ = app.emit(
-                    "file-transfer-progress",
-                    FileTransferProgressEvent {
-                        session_id: session_id.clone(),
-                        batch_id: batch_ret.clone(),
-                        filename,
-                        sent_bytes: 0,
-                        total_bytes: fsize,
-                        file_idx,
-                        file_count,
-                        done: true,
-                        error: Some("Dosya 250 MB sınırını aşıyor.".into()),
-                    },
-                );
-                return;
-            }
             let mut file = match File::open(path) {
                 Ok(f) => f,
                 Err(e) => {
-                    warn!("File open failed for clipboard transfer: {e}");
-                    return;
+                    all_ok = false;
+                    let _ = app.emit(
+                        "file-transfer-progress",
+                        FileTransferProgressEvent {
+                            session_id: session_id.clone(),
+                            batch_id: batch_ret.clone(),
+                            filename,
+                            sent_bytes: 0,
+                            total_bytes: fsize,
+                            file_idx,
+                            file_count,
+                            done: true,
+                            error: Some(format!("Dosya açılamadı: {e}")),
+                        },
+                    );
+                    break 'batch;
                 }
             };
+
             if ctrl_tx
                 .send(ControlMessage::FileClipStart {
                     batch_id: batch_ret.clone(),
@@ -690,18 +734,145 @@ pub async fn sync_clipboard_files_to_session(
                 .await
                 .is_err()
             {
-                return;
+                all_ok = false;
+                break 'batch;
             }
 
             let mut offset = 0u64;
+            let mut acked_offset = 0u64;
+            let mut ack_supported = false;
+            let mut rewound = false;
+            let mut stalls = 0u32;
             let mut hasher = blake3::Hasher::new();
             let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
 
-            loop {
+            while offset < fsize {
+                // Drain host feedback (gap reports, ACKs, rejections).
+                while let Ok(fb) = fb_rx.try_recv() {
+                    match fb {
+                        FileClipFeedback::BatchAck { ok: false, message } => {
+                            all_ok = false;
+                            host_rejected = true;
+                            let _ = app.emit(
+                                "file-transfer-progress",
+                                FileTransferProgressEvent {
+                                    session_id: session_id.clone(),
+                                    batch_id: batch_ret.clone(),
+                                    filename,
+                                    sent_bytes: acked_offset,
+                                    total_bytes: fsize,
+                                    file_idx,
+                                    file_count,
+                                    done: true,
+                                    error: Some(message),
+                                },
+                            );
+                            break 'batch;
+                        }
+                        FileClipFeedback::BatchAck { ok: true, .. } => {}
+                        FileClipFeedback::ChunkAck {
+                            file_idx: f,
+                            next_offset,
+                        } if f == file_idx => {
+                            ack_supported = true;
+                            if next_offset > acked_offset {
+                                acked_offset = next_offset;
+                                stalls = 0;
+                            }
+                            if next_offset < offset {
+                                offset = next_offset;
+                                rewound = true;
+                                if file.seek(SeekFrom::Start(offset)).is_err() {
+                                    all_ok = false;
+                                    break 'batch;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Sliding-window flow control when host sends ChunkAcks.
+                if ack_supported && offset.saturating_sub(acked_offset) >= window_bytes {
+                    match tokio::time::timeout(Duration::from_secs(4), fb_rx.recv()).await {
+                        Ok(Some(FileClipFeedback::BatchAck { ok: false, message })) => {
+                            all_ok = false;
+                            host_rejected = true;
+                            let _ = app.emit(
+                                "file-transfer-progress",
+                                FileTransferProgressEvent {
+                                    session_id: session_id.clone(),
+                                    batch_id: batch_ret.clone(),
+                                    filename,
+                                    sent_bytes: acked_offset,
+                                    total_bytes: fsize,
+                                    file_idx,
+                                    file_count,
+                                    done: true,
+                                    error: Some(message),
+                                },
+                            );
+                            break 'batch;
+                        }
+                        Ok(Some(FileClipFeedback::ChunkAck {
+                            file_idx: f,
+                            next_offset,
+                        })) if f == file_idx => {
+                            if next_offset > acked_offset {
+                                acked_offset = next_offset;
+                                stalls = 0;
+                            }
+                            if next_offset < offset {
+                                offset = next_offset;
+                                rewound = true;
+                                if file.seek(SeekFrom::Start(offset)).is_err() {
+                                    all_ok = false;
+                                    break 'batch;
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(Some(_)) => continue,
+                        Ok(None) | Err(_) => {
+                            stalls += 1;
+                            if stalls >= 6 {
+                                all_ok = false;
+                                let _ = app.emit(
+                                    "file-transfer-progress",
+                                    FileTransferProgressEvent {
+                                        session_id: session_id.clone(),
+                                        batch_id: batch_ret.clone(),
+                                        filename,
+                                        sent_bytes: acked_offset,
+                                        total_bytes: fsize,
+                                        file_idx,
+                                        file_count,
+                                        done: true,
+                                        error: Some(
+                                            "Dosya aktarımı zaman aşımına uğradı (bağlantı koptu)."
+                                                .into(),
+                                        ),
+                                    },
+                                );
+                                break 'batch;
+                            }
+                            // Rewind to last acknowledged byte and retransmit.
+                            offset = acked_offset;
+                            rewound = true;
+                            if file.seek(SeekFrom::Start(offset)).is_err() {
+                                all_ok = false;
+                                break 'batch;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
                 let n = match file.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => n,
                     Err(e) => {
+                        all_ok = false;
                         let _ = app.emit(
                             "file-transfer-progress",
                             FileTransferProgressEvent {
@@ -716,10 +887,12 @@ pub async fn sync_clipboard_files_to_session(
                                 error: Some(format!("Okuma hatası: {e}")),
                             },
                         );
-                        return;
+                        break 'batch;
                     }
                 };
-                hasher.update(&buf[..n]);
+                if !rewound {
+                    hasher.update(&buf[..n]);
+                }
                 let data_b64 = B64.encode(&buf[..n]);
                 if ctrl_tx
                     .send(ControlMessage::FileClipChunk {
@@ -731,7 +904,8 @@ pub async fn sync_clipboard_files_to_session(
                     .await
                     .is_err()
                 {
-                    return;
+                    all_ok = false;
+                    break 'batch;
                 }
                 offset = offset.saturating_add(n as u64);
                 if last_emit.elapsed() >= Duration::from_millis(120) || offset >= fsize {
@@ -742,7 +916,7 @@ pub async fn sync_clipboard_files_to_session(
                             session_id: session_id.clone(),
                             batch_id: batch_ret.clone(),
                             filename: filename.clone(),
-                            sent_bytes: offset,
+                            sent_bytes: if ack_supported { acked_offset.max(offset.saturating_sub(window_bytes)) } else { offset },
                             total_bytes: fsize,
                             file_idx,
                             file_count,
@@ -752,19 +926,153 @@ pub async fn sync_clipboard_files_to_session(
                     );
                 }
                 if is_relay {
-                    tokio::time::sleep(Duration::from_millis(14)).await;
+                    let pace_ms = if ack_supported { 28 } else { 42 };
+                    tokio::time::sleep(Duration::from_millis(pace_ms)).await;
                 }
             }
 
-            let blake3_hex = hasher.finalize().to_hex().to_string();
-            let _ = ctrl_tx
+            // Ensure tail chunks arrived cleanly when host supports ChunkAck.
+            if ack_supported && fsize > 0 {
+                let mut tail_stalls = 0u32;
+                while acked_offset < fsize {
+                    match tokio::time::timeout(Duration::from_secs(4), fb_rx.recv()).await {
+                        Ok(Some(FileClipFeedback::BatchAck { ok: false, message })) => {
+                            all_ok = false;
+                            host_rejected = true;
+                            let _ = app.emit(
+                                "file-transfer-progress",
+                                FileTransferProgressEvent {
+                                    session_id: session_id.clone(),
+                                    batch_id: batch_ret.clone(),
+                                    filename,
+                                    sent_bytes: acked_offset,
+                                    total_bytes: fsize,
+                                    file_idx,
+                                    file_count,
+                                    done: true,
+                                    error: Some(message),
+                                },
+                            );
+                            break 'batch;
+                        }
+                        Ok(Some(FileClipFeedback::ChunkAck {
+                            file_idx: f,
+                            next_offset,
+                        })) if f == file_idx => {
+                            if next_offset > acked_offset {
+                                acked_offset = next_offset;
+                                tail_stalls = 0;
+                            }
+                            if next_offset < fsize {
+                                // Retransmit missing tail chunk(s).
+                                rewound = true;
+                                if file.seek(SeekFrom::Start(next_offset)).is_err() {
+                                    all_ok = false;
+                                    break 'batch;
+                                }
+                                let mut roff = next_offset;
+                                while roff < fsize {
+                                    let rn = match file.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => n,
+                                        Err(_) => {
+                                            all_ok = false;
+                                            break 'batch;
+                                        }
+                                    };
+                                    if ctrl_tx
+                                        .send(ControlMessage::FileClipChunk {
+                                            batch_id: batch_ret.clone(),
+                                            file_idx,
+                                            offset: roff,
+                                            data_b64: B64.encode(&buf[..rn]),
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        all_ok = false;
+                                        break 'batch;
+                                    }
+                                    roff = roff.saturating_add(rn as u64);
+                                    if is_relay {
+                                        tokio::time::sleep(Duration::from_millis(28)).await;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => {
+                            tail_stalls += 1;
+                            if tail_stalls >= 3 {
+                                all_ok = false;
+                                let _ = app.emit(
+                                    "file-transfer-progress",
+                                    FileTransferProgressEvent {
+                                        session_id: session_id.clone(),
+                                        batch_id: batch_ret.clone(),
+                                        filename,
+                                        sent_bytes: acked_offset,
+                                        total_bytes: fsize,
+                                        file_idx,
+                                        file_count,
+                                        done: true,
+                                        error: Some(
+                                            "Son dosya parçası onaylanmadı (zaman aşımı).".into(),
+                                        ),
+                                    },
+                                );
+                                break 'batch;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let blake3_hex = if rewound {
+                let p_hash = path.clone();
+                match tokio::task::spawn_blocking(move || hash_file_blake3(&p_hash)).await {
+                    Ok(Ok(h)) => h,
+                    Ok(Err(e)) => {
+                        all_ok = false;
+                        let _ = app.emit(
+                            "file-transfer-progress",
+                            FileTransferProgressEvent {
+                                session_id: session_id.clone(),
+                                batch_id: batch_ret.clone(),
+                                filename,
+                                sent_bytes: offset,
+                                total_bytes: fsize,
+                                file_idx,
+                                file_count,
+                                done: true,
+                                error: Some(e),
+                            },
+                        );
+                        break 'batch;
+                    }
+                    Err(e) => {
+                        all_ok = false;
+                        warn!("Hash task error: {e}");
+                        break 'batch;
+                    }
+                }
+            } else {
+                hasher.finalize().to_hex().to_string()
+            };
+
+            if ctrl_tx
                 .send(ControlMessage::FileClipCommit {
                     batch_id: batch_ret.clone(),
                     file_idx,
                     blake3_hex,
                     auto_paste,
                 })
-                .await;
+                .await
+                .is_err()
+            {
+                all_ok = false;
+                break 'batch;
+            }
 
             let _ = app.emit(
                 "file-transfer-progress",
@@ -780,6 +1088,33 @@ pub async fn sync_clipboard_files_to_session(
                     error: None,
                 },
             );
+        }
+
+        // Wait briefly for final BatchAck before recording `sig` as completed.
+        if all_ok {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(rem, fb_rx.recv()).await {
+                    Ok(Some(FileClipFeedback::BatchAck { ok: true, .. })) => break,
+                    Ok(Some(FileClipFeedback::BatchAck { ok: false, .. })) => {
+                        all_ok = false;
+                        host_rejected = true;
+                        break;
+                    }
+                    Ok(Some(_)) => continue,
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+
+        state_task.file_clip_feedback.lock().await.remove(&batch_ret);
+        if all_ok && !host_rejected {
+            state_task
+                .last_clip_sig
+                .lock()
+                .await
+                .insert(session_id.clone(), sig);
         }
     });
 
@@ -990,6 +1325,60 @@ mod tests {
         assert!(ready.auto_paste);
         assert_eq!(fs::read(&ready.paths[0]).unwrap(), data);
         let _ = fs::remove_dir_all(staging_root_dir().join(batch));
+    }
+
+    #[test]
+    fn handles_out_of_order_duplicate_and_empty_files() {
+        let mut rx = FileClipReceiver::new();
+        let batch = "test_ooo_456";
+        let part1 = b"Merhaba ";
+        let part2 = b"Dunya!";
+        let mut full = Vec::new();
+        full.extend_from_slice(part1);
+        full.extend_from_slice(part2);
+        let expected_hash = blake3::hash(&full).to_hex().to_string();
+
+        rx.handle_start(batch, 0, 1, "ornek.bin", full.len() as u64)
+            .unwrap();
+        // Out-of-order chunk (gap at offset 0) must NOT error.
+        let r_gap = rx
+            .handle_chunk(batch, 0, part1.len() as u64, &B64.encode(part2))
+            .unwrap();
+        assert!(r_gap.out_of_order);
+        assert_eq!(r_gap.next_offset, 0);
+
+        // Retransmit part 1, then duplicate part 1, then part 2.
+        let r1 = rx.handle_chunk(batch, 0, 0, &B64.encode(part1)).unwrap();
+        assert!(!r1.out_of_order);
+        assert_eq!(r1.next_offset, part1.len() as u64);
+
+        let r_dup = rx.handle_chunk(batch, 0, 0, &B64.encode(part1)).unwrap();
+        assert!(!r_dup.out_of_order);
+        assert_eq!(r_dup.next_offset, part1.len() as u64);
+
+        let r2 = rx
+            .handle_chunk(batch, 0, part1.len() as u64, &B64.encode(part2))
+            .unwrap();
+        assert!(r2.completed_file);
+        assert_eq!(r2.next_offset, full.len() as u64);
+
+        let ready = rx
+            .handle_commit(batch, 0, &expected_hash, true, false)
+            .unwrap()
+            .expect("batch should complete");
+        assert_eq!(fs::read(&ready.paths[0]).unwrap(), full);
+        let _ = fs::remove_dir_all(staging_root_dir().join(batch));
+
+        // 0-byte empty file
+        let empty_batch = "test_empty_789";
+        let empty_hash = blake3::hash(b"").to_hex().to_string();
+        rx.handle_start(empty_batch, 0, 1, "bos.txt", 0).unwrap();
+        let ready_e = rx
+            .handle_commit(empty_batch, 0, &empty_hash, false, false)
+            .unwrap()
+            .expect("empty file should complete");
+        assert_eq!(fs::read(&ready_e.paths[0]).unwrap().len(), 0);
+        let _ = fs::remove_dir_all(staging_root_dir().join(empty_batch));
     }
 
     #[test]

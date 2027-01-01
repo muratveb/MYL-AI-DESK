@@ -652,6 +652,7 @@ pub async fn try_run_ws_host_session(
     // Main control receiver loop (independent WebSocket -> instant clicks & keys!)
     let mut injector = create_injector();
     let mut file_rx = crate::clipboard_files::FileClipReceiver::new();
+    let mut chunks_since_ack = 0u32;
     let mut ctrl_stop = stop_rx.clone();
     loop {
         let ws_item = tokio::select! {
@@ -837,18 +838,40 @@ pub async fn try_run_ws_host_session(
                 } => {
                     if permissions.allow_clipboard
                         && state.current_settings().clipboard_file_transfer
-                        && let Err(e) = file_rx.handle_chunk(&batch_id, file_idx, offset, &data_b64)
                     {
-                        let ack = CtrlBatchPayload {
-                            msgs: vec![ControlMessage::FileClipAck {
-                                batch_id,
-                                ok: false,
-                                message: e,
-                            }],
-                        };
-                        let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "fack");
-                        let mut s = ctrl_sink.lock().await;
-                        let _ = s.send(Message::Text(pkt.into())).await;
+                        match file_rx.handle_chunk(&batch_id, file_idx, offset, &data_b64) {
+                            Ok(receipt) => {
+                                chunks_since_ack += 1;
+                                if receipt.out_of_order
+                                    || receipt.completed_file
+                                    || chunks_since_ack >= 2
+                                {
+                                    chunks_since_ack = 0;
+                                    let ack = CtrlBatchPayload {
+                                        msgs: vec![ControlMessage::FileClipChunkAck {
+                                            batch_id,
+                                            file_idx,
+                                            next_offset: receipt.next_offset,
+                                        }],
+                                    };
+                                    let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "cack");
+                                    let mut s = ctrl_sink.lock().await;
+                                    let _ = s.send(Message::Text(pkt.into())).await;
+                                }
+                            }
+                            Err(e) => {
+                                let ack = CtrlBatchPayload {
+                                    msgs: vec![ControlMessage::FileClipAck {
+                                        batch_id,
+                                        ok: false,
+                                        message: e,
+                                    }],
+                                };
+                                let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "fack");
+                                let mut s = ctrl_sink.lock().await;
+                                let _ = s.send(Message::Text(pkt.into())).await;
+                            }
+                        }
                     }
                 }
                 ControlMessage::FileClipCommit {
@@ -882,6 +905,7 @@ pub async fn try_run_ws_host_session(
                                     let _ = s.send(Message::Text(pkt.into())).await;
                                 }
                                 if ready.auto_paste && permissions.allow_input {
+                                    tokio::time::sleep(Duration::from_millis(60)).await;
                                     let bounds = *active_bounds.read().await;
                                     let mod_key = if cfg!(target_os = "macos") {
                                         "MetaLeft"
@@ -895,6 +919,7 @@ pub async fn try_run_ws_host_session(
                                         },
                                         bounds,
                                     );
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
                                     let _ = injector.inject(
                                         &InputEvent::Key {
                                             code: "KeyV".into(),
@@ -902,6 +927,7 @@ pub async fn try_run_ws_host_session(
                                         },
                                         bounds,
                                     );
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
                                     let _ = injector.inject(
                                         &InputEvent::Key {
                                             code: "KeyV".into(),
@@ -909,6 +935,7 @@ pub async fn try_run_ws_host_session(
                                         },
                                         bounds,
                                     );
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
                                     let _ = injector.inject(
                                         &InputEvent::Key {
                                             code: mod_key.into(),
@@ -1151,15 +1178,67 @@ pub async fn try_connect_ws_client_session(
                         if compact.is_empty() {
                             continue;
                         }
-                        let is_disc = compact.iter().any(|m| matches!(m, ControlMessage::Disconnect { .. }));
-                        seq += 1;
-                        let pkt = phx_broadcast_msg(
-                            &c_topic_send,
-                            "ctrl",
-                            &CtrlBatchPayload { msgs: compact },
-                            &format!("c{seq}"),
-                        );
-                        if ctrl_sink.send(Message::Text(pkt.into())).await.is_err() || is_disc {
+                        // Never merge FileClipStart/Chunk/Commit messages into one Broadcast frame
+                        // so every Supabase Realtime frame stays strictly under the 250 KB limit.
+                        let is_file_clip = |m: &ControlMessage| {
+                            matches!(
+                                m,
+                                ControlMessage::FileClipStart { .. }
+                                    | ControlMessage::FileClipChunk { .. }
+                                    | ControlMessage::FileClipCommit { .. }
+                            )
+                        };
+                        let mut is_disc = false;
+                        let mut normal_buf: Vec<ControlMessage> = Vec::new();
+                        let mut send_failed = false;
+                        for m in compact {
+                            if matches!(m, ControlMessage::Disconnect { .. }) {
+                                is_disc = true;
+                            }
+                            if is_file_clip(&m) {
+                                if !normal_buf.is_empty() {
+                                    seq += 1;
+                                    let pkt = phx_broadcast_msg(
+                                        &c_topic_send,
+                                        "ctrl",
+                                        &CtrlBatchPayload {
+                                            msgs: std::mem::take(&mut normal_buf),
+                                        },
+                                        &format!("c{seq}"),
+                                    );
+                                    if ctrl_sink.send(Message::Text(pkt.into())).await.is_err() {
+                                        send_failed = true;
+                                        break;
+                                    }
+                                }
+                                seq += 1;
+                                let pkt = phx_broadcast_msg(
+                                    &c_topic_send,
+                                    "ctrl",
+                                    &CtrlBatchPayload { msgs: vec![m] },
+                                    &format!("f{seq}"),
+                                );
+                                if ctrl_sink.send(Message::Text(pkt.into())).await.is_err() {
+                                    send_failed = true;
+                                    break;
+                                }
+                            } else {
+                                normal_buf.push(m);
+                            }
+                        }
+                        if !send_failed && !normal_buf.is_empty() {
+                            seq += 1;
+                            let pkt = phx_broadcast_msg(
+                                &c_topic_send,
+                                "ctrl",
+                                &CtrlBatchPayload { msgs: normal_buf },
+                                &format!("c{seq}"),
+                            );
+                            if ctrl_sink.send(Message::Text(pkt.into())).await.is_err() {
+                                send_failed = true;
+                            }
+                        }
+                        if send_failed || is_disc {
                             break;
                         }
                     }
@@ -1211,9 +1290,10 @@ pub async fn try_connect_ws_client_session(
             let _ = ctrl_sink.close().await;
         });
 
-        // Task 2: control reader (Pong + CursorShape + Disconnect)
+        // Task 2: control reader (Pong + CursorShape + FileClipFeedback + Disconnect)
         let app_cursor = app_task.clone();
         let sid_cursor = sid_task.clone();
+        let state_fb = Arc::clone(&state_task);
         let mut ctrl_read_task = tokio::spawn(async move {
             while let Some(Ok(ws_msg)) = ctrl_recv.next().await {
                 let txt = match ws_msg {
@@ -1256,11 +1336,33 @@ pub async fn try_connect_ws_client_session(
                                 },
                             );
                         }
+                        ControlMessage::FileClipChunkAck {
+                            batch_id,
+                            file_idx,
+                            next_offset,
+                        } => {
+                            if let Some(tx) =
+                                state_fb.file_clip_feedback.lock().await.get(&batch_id)
+                            {
+                                let _ = tx.send(crate::state::FileClipFeedback::ChunkAck {
+                                    file_idx,
+                                    next_offset,
+                                });
+                            }
+                        }
                         ControlMessage::FileClipAck {
                             batch_id,
                             ok,
                             message,
                         } => {
+                            if let Some(tx) =
+                                state_fb.file_clip_feedback.lock().await.get(&batch_id)
+                            {
+                                let _ = tx.send(crate::state::FileClipFeedback::BatchAck {
+                                    ok,
+                                    message: message.clone(),
+                                });
+                            }
                             let _ = app_cursor.emit(
                                 "file-transfer-ack",
                                 crate::clipboard_files::FileTransferAckEvent {

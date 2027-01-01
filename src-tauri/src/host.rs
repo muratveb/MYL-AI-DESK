@@ -746,6 +746,7 @@ async fn handle_incoming_connection(
     // Control receiver loop
     let mut injector = create_injector();
     let mut file_rx = crate::clipboard_files::FileClipReceiver::new();
+    let mut chunks_since_ack = 0u32;
     let mut ctrl_stop = stop_rx.clone();
     loop {
         use std::sync::atomic::Ordering;
@@ -907,20 +908,40 @@ async fn handle_incoming_connection(
                 offset,
                 data_b64,
             } => {
-                if permissions.allow_clipboard
-                    && state.current_settings().clipboard_file_transfer
-                    && let Err(e) = file_rx.handle_chunk(&batch_id, file_idx, offset, &data_b64)
-                {
-                    let mut s = send_lock.lock().await;
-                    let _ = write_control_message(
-                        &mut s,
-                        &ControlMessage::FileClipAck {
-                            batch_id,
-                            ok: false,
-                            message: e,
-                        },
-                    )
-                    .await;
+                if permissions.allow_clipboard && state.current_settings().clipboard_file_transfer {
+                    match file_rx.handle_chunk(&batch_id, file_idx, offset, &data_b64) {
+                        Ok(receipt) => {
+                            chunks_since_ack += 1;
+                            if receipt.out_of_order
+                                || receipt.completed_file
+                                || chunks_since_ack >= 8
+                            {
+                                chunks_since_ack = 0;
+                                let mut s = send_lock.lock().await;
+                                let _ = write_control_message(
+                                    &mut s,
+                                    &ControlMessage::FileClipChunkAck {
+                                        batch_id,
+                                        file_idx,
+                                        next_offset: receipt.next_offset,
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                        Err(e) => {
+                            let mut s = send_lock.lock().await;
+                            let _ = write_control_message(
+                                &mut s,
+                                &ControlMessage::FileClipAck {
+                                    batch_id,
+                                    ok: false,
+                                    message: e,
+                                },
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
             ControlMessage::FileClipCommit {
@@ -947,6 +968,7 @@ async fn handle_incoming_connection(
                                 .await;
                             }
                             if ready.auto_paste && permissions.allow_input {
+                                tokio::time::sleep(Duration::from_millis(60)).await;
                                 let bounds =
                                     active_bounds.read().map(|b| *b).unwrap_or(initial_bounds);
                                 let mod_key = if cfg!(target_os = "macos") {
@@ -961,6 +983,7 @@ async fn handle_incoming_connection(
                                     },
                                     bounds,
                                 );
+                                tokio::time::sleep(Duration::from_millis(20)).await;
                                 let _ = injector.inject(
                                     &desk_core::InputEvent::Key {
                                         code: "KeyV".into(),
@@ -968,6 +991,7 @@ async fn handle_incoming_connection(
                                     },
                                     bounds,
                                 );
+                                tokio::time::sleep(Duration::from_millis(20)).await;
                                 let _ = injector.inject(
                                     &desk_core::InputEvent::Key {
                                         code: "KeyV".into(),
@@ -975,6 +999,7 @@ async fn handle_incoming_connection(
                                     },
                                     bounds,
                                 );
+                                tokio::time::sleep(Duration::from_millis(20)).await;
                                 let _ = injector.inject(
                                     &desk_core::InputEvent::Key {
                                         code: mod_key.into(),

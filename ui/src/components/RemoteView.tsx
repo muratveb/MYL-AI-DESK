@@ -94,7 +94,7 @@ export const RemoteView: React.FC<Props> = ({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const actionsMenuRef = useRef<HTMLDivElement | null>(null);
   const lastMoveRef = useRef<number>(0);
-  const lastPrestageRef = useRef<number>(0);
+  const suppressKeyVUpRef = useRef<boolean>(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recIdRef = useRef<string | null>(null);
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -485,26 +485,8 @@ export const RemoteView: React.FC<Props> = ({
     }
   };
 
-  const prestageClipboardFiles = useCallback(() => {
-    if (
-      !clipboardFileTransfer ||
-      !tab.sessionId ||
-      tab.status !== "connected" ||
-      !tab.permissions.allow_clipboard
-    ) {
-      return;
-    }
-    const now = performance.now();
-    if (now - lastPrestageRef.current < 1500) return;
-    lastPrestageRef.current = now;
-    void api.syncClipboardFiles(tab.sessionId, false, true).catch(() => {});
-  }, [clipboardFileTransfer, tab.sessionId, tab.status, tab.permissions.allow_clipboard]);
-
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     canvasRef.current?.focus();
-    if (e.button === 2) {
-      prestageClipboardFiles();
-    }
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -548,15 +530,18 @@ export const RemoteView: React.FC<Props> = ({
       !e.repeat
     ) {
       const sid = tab.sessionId;
+      suppressKeyVUpRef.current = true;
       void api
         .syncClipboardFiles(sid, true, false)
         .then((res) => {
           if (!res.has_files || res.already_synced) {
+            suppressKeyVUpRef.current = false;
             onSendInput(sid, { kind: "key", code: "KeyV", down: true });
           }
           // When transferring new files, host auto-pastes once the transfer finishes!
         })
         .catch(() => {
+          suppressKeyVUpRef.current = false;
           onSendInput(sid, { kind: "key", code: "KeyV", down: true });
         });
       return;
@@ -567,6 +552,10 @@ export const RemoteView: React.FC<Props> = ({
   const handleKeyUp = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
     if (!tab.sessionId || tab.status !== "connected" || !tab.permissions.allow_input) return;
     e.preventDefault();
+    if (e.code === "KeyV" && suppressKeyVUpRef.current) {
+      suppressKeyVUpRef.current = false;
+      return;
+    }
     sendInput({ kind: "key", code: e.code, down: false });
   };
 
@@ -576,8 +565,41 @@ export const RemoteView: React.FC<Props> = ({
     }
   };
 
+  const handlePasteClipboardFiles = async () => {
+    if (!tab.sessionId || tab.status !== "connected" || !tab.permissions.allow_clipboard) return;
+    try {
+      const res = await api.syncClipboardFiles(tab.sessionId, true, false);
+      if (!res.has_files) {
+        showToast("Yerel panoda kopyalanmış bir dosya bulunamadı.", "info", undefined, 3500);
+      } else if (res.already_synced) {
+        sendInput({ kind: "key", code: "ControlLeft", down: true });
+        sendInput({ kind: "key", code: "KeyV", down: true });
+        sendInput({ kind: "key", code: "KeyV", down: false });
+        sendInput({ kind: "key", code: "ControlLeft", down: false });
+      }
+    } catch (e) {
+      showToast(`Dosya aktarımı başlatılamadı: ${String(e)}`, "err", undefined, 5000);
+    }
+  };
+
   const handleSendClipboard = async () => {
     if (!tab.sessionId || !tab.permissions.allow_clipboard) return;
+    if (clipboardFileTransfer) {
+      try {
+        const res = await api.syncClipboardFiles(tab.sessionId, true, false);
+        if (res.has_files) {
+          if (res.already_synced) {
+            sendInput({ kind: "key", code: "ControlLeft", down: true });
+            sendInput({ kind: "key", code: "KeyV", down: true });
+            sendInput({ kind: "key", code: "KeyV", down: false });
+            sendInput({ kind: "key", code: "ControlLeft", down: false });
+          }
+          return;
+        }
+      } catch {
+        // fall through to text clipboard
+      }
+    }
     try {
       const text = await navigator.clipboard.readText();
       if (text) await api.syncClipboard(tab.sessionId, text);
@@ -933,6 +955,19 @@ export const RemoteView: React.FC<Props> = ({
 
                 <button
                   type="button"
+                  disabled={!tab.permissions.allow_clipboard}
+                  onClick={() => {
+                    setActionsOpen(false);
+                    void handlePasteClipboardFiles();
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg hover:bg-white/[0.08] flex items-center gap-2.5 text-left cursor-pointer disabled:opacity-40"
+                >
+                  <IconClipboard className="w-4 h-4 text-sky-300 shrink-0" />
+                  <span>Panodaki Dosyayı Yapıştır (Ctrl+V)</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => {
                     setActionsOpen(false);
                     void handleTakeScreenshot();
@@ -1030,7 +1065,6 @@ export const RemoteView: React.FC<Props> = ({
         <canvas
           ref={canvasRef}
           tabIndex={0}
-          onFocus={prestageClipboardFiles}
           onPointerMove={handlePointerMove}
           onPointerDown={handlePointerDown}
           onPointerUp={handlePointerUp}

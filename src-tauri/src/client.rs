@@ -632,9 +632,10 @@ pub async fn connect_to_peer(
             }
         });
 
-        // Task 2: control reader (Pong + CursorShape + Disconnect)
+        // Task 2: control reader (Pong + CursorShape + FileClipFeedback + Disconnect)
         let app_cursor = app_task.clone();
         let sid_cursor = sid_task.clone();
+        let state_fb = Arc::clone(&state_task);
         let mut recv_task = tokio::spawn(async move {
             loop {
                 match read_control_message(&mut ctrl_recv).await {
@@ -651,11 +652,29 @@ pub async fn connect_to_peer(
                             },
                         );
                     }
+                    Ok(ControlMessage::FileClipChunkAck {
+                        batch_id,
+                        file_idx,
+                        next_offset,
+                    }) => {
+                        if let Some(tx) = state_fb.file_clip_feedback.lock().await.get(&batch_id) {
+                            let _ = tx.send(crate::state::FileClipFeedback::ChunkAck {
+                                file_idx,
+                                next_offset,
+                            });
+                        }
+                    }
                     Ok(ControlMessage::FileClipAck {
                         batch_id,
                         ok,
                         message,
                     }) => {
+                        if let Some(tx) = state_fb.file_clip_feedback.lock().await.get(&batch_id) {
+                            let _ = tx.send(crate::state::FileClipFeedback::BatchAck {
+                                ok,
+                                message: message.clone(),
+                            });
+                        }
                         let _ = app_cursor.emit(
                             "file-transfer-ack",
                             crate::clipboard_files::FileTransferAckEvent {

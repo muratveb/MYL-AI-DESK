@@ -184,6 +184,11 @@ pub enum ControlMessage {
         offset: u64,
         data_b64: String,
     },
+    FileClipChunkAck {
+        batch_id: String,
+        file_idx: u32,
+        next_offset: u64,
+    },
     FileClipCommit {
         batch_id: String,
         file_idx: u32,

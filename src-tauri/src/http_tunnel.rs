@@ -716,6 +716,7 @@ async fn handle_tunnel_session(
                                     && ready.auto_paste
                                     && permissions.allow_input
                                 {
+                                    tokio::time::sleep(Duration::from_millis(60)).await;
                                     let bounds = *active_bounds.read().await;
                                     let mod_key = if cfg!(target_os = "macos") {
                                         "MetaLeft"
@@ -729,6 +730,7 @@ async fn handle_tunnel_session(
                                         },
                                         bounds,
                                     );
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
                                     let _ = injector.inject(
                                         &InputEvent::Key {
                                             code: "KeyV".into(),
@@ -736,6 +738,7 @@ async fn handle_tunnel_session(
                                         },
                                         bounds,
                                     );
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
                                     let _ = injector.inject(
                                         &InputEvent::Key {
                                             code: "KeyV".into(),
@@ -743,6 +746,7 @@ async fn handle_tunnel_session(
                                         },
                                         bounds,
                                     );
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
                                     let _ = injector.inject(
                                         &InputEvent::Key {
                                             code: mod_key.into(),
