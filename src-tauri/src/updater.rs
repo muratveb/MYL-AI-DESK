@@ -455,40 +455,18 @@ rm -f "$ZIP" "$SELF"
             .map_err(|e| format!("Mevcut EXE yolu alınamadı: {e}"))?;
         let pid = std::process::id();
         let script_path = base_dir.join("apply-update.ps1");
-        let cur_esc = current_exe.display().to_string().replace('\'', "''");
-        let new_esc = new_exe.display().to_string().replace('\'', "''");
-        let ps_self = script_path.display().to_string().replace('\'', "''");
-        let script = format!(
-            r#"$pidToWait = {pid}
-$target = '{cur_esc}'
-$newFile = '{new_esc}'
-for ($i = 0; $i -lt 40; $i++) {{
-    if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}
-    Start-Sleep -Milliseconds 250
-}}
-Start-Sleep -Milliseconds 300
-Stop-Service -Name 'MYLAIDeskService' -Force -ErrorAction SilentlyContinue
-Get-CimInstance Win32_Process -Filter "Name='MYL-AI-DESK.exe'" -ErrorAction SilentlyContinue | Where-Object {{ $_.CommandLine -like '*--desktop-helper*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
-Start-Sleep -Milliseconds 300
-$serviceUpdated = $false
-try {{
-    Copy-Item -Force -Path $newFile -Destination $target
-}} catch {{
-    $cmd = "Stop-Service -Name 'MYLAIDeskService' -Force -ErrorAction SilentlyContinue; Get-CimInstance Win32_Process -Filter \"Name='MYL-AI-DESK.exe'\" -ErrorAction SilentlyContinue | Where-Object {{ `$_.CommandLine -like '*--desktop-helper*' }} | ForEach-Object {{ Stop-Process -Id `$_.ProcessId -Force -ErrorAction SilentlyContinue }}; Start-Sleep -Milliseconds 400; Copy-Item -Force -Path '$newFile' -Destination '$target'; if ('$target' -like '*\Program Files\*') {{ & '$target' --ensure-service }}"
-    Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command',$cmd
-    $serviceUpdated = $true
-}}
-if (-not $serviceUpdated -and $target -like '*\Program Files\*') {{
-    $svcProc = Start-Process -FilePath $target -ArgumentList '--ensure-service' -Wait -PassThru -WindowStyle Hidden
-    if (-not $svcProc -or $svcProc.ExitCode -ne 0) {{
-        Start-Process -FilePath $target -ArgumentList '--ensure-service' -Verb RunAs -Wait -WindowStyle Hidden
-    }}
-}}
-Start-Process -FilePath $target
-Start-Sleep -Seconds 2
-Remove-Item -Force -Path '{ps_self}' -ErrorAction SilentlyContinue
-"#
+        let elevate_script_path = base_dir.join("apply-update-elevated.ps1");
+        let log_path = base_dir.join("update.log");
+        let (script, elevated_script) = build_windows_update_scripts(
+            pid,
+            &current_exe,
+            &new_exe,
+            &script_path,
+            &elevate_script_path,
+            &log_path,
         );
+        std::fs::write(&elevate_script_path, elevated_script)
+            .map_err(|e| format!("Yükseltilmiş güncelleme betiği yazılamadı: {e}"))?;
         std::fs::write(&script_path, script)
             .map_err(|e| format!("Güncelleme betiği yazılamadı: {e}"))?;
 
@@ -519,6 +497,135 @@ Remove-Item -Force -Path '{ps_self}' -ErrorAction SilentlyContinue
         let _ = (app, state, quit_flag);
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn build_windows_update_scripts(
+    pid: u32,
+    current_exe: &std::path::Path,
+    new_exe: &std::path::Path,
+    script_path: &std::path::Path,
+    elevate_script_path: &std::path::Path,
+    log_path: &std::path::Path,
+) -> (String, String) {
+    let cur_esc = current_exe.display().to_string().replace('\'', "''");
+    let new_esc = new_exe.display().to_string().replace('\'', "''");
+    let ps_self = script_path.display().to_string().replace('\'', "''");
+    let elev_esc = elevate_script_path.display().to_string().replace('\'', "''");
+    let log_esc = log_path.display().to_string().replace('\'', "''");
+
+    let elevated_script = format!(
+        r#"$ErrorActionPreference = 'Continue'
+$target = '{cur_esc}'
+$newFile = '{new_esc}'
+$logFile = '{log_esc}'
+function Write-UpdLog($msg) {{
+    $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    Add-Content -Path $logFile -Value "[$ts] [ELEV] $msg" -ErrorAction SilentlyContinue
+}}
+Write-UpdLog "Starting elevated update -> $target"
+Stop-Service -Name 'MYLAIDeskService' -Force -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "Name='MYL-AI-DESK.exe'" -ErrorAction SilentlyContinue | Where-Object {{ $_.CommandLine -like '*--desktop-helper*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
+Start-Sleep -Milliseconds 500
+$copied = $false
+for ($k = 0; $k -lt 10; $k++) {{
+    try {{
+        Copy-Item -Force -Path $newFile -Destination $target -ErrorAction Stop
+        $copied = $true
+        Write-UpdLog "Copied new executable (attempt $($k + 1))"
+        break
+    }} catch {{
+        Write-UpdLog "Copy attempt $($k + 1) failed: $($_.Exception.Message)"
+        Start-Sleep -Milliseconds 500
+    }}
+}}
+if ($copied -and $target -like '*\Program Files\*') {{
+    Write-UpdLog "Running --ensure-service"
+    & $target --ensure-service
+    Write-UpdLog "--ensure-service exit code: $LASTEXITCODE"
+}}
+if (-not $copied) {{
+    Write-UpdLog "Elevated copy FAILED after 10 attempts"
+    exit 1
+}}
+"#
+    );
+
+    let main_script = format!(
+        r#"$ErrorActionPreference = 'Continue'
+$pidToWait = {pid}
+$target = '{cur_esc}'
+$newFile = '{new_esc}'
+$elevScript = '{elev_esc}'
+$logFile = '{log_esc}'
+function Write-UpdLog($msg) {{
+    $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    Add-Content -Path $logFile -Value "[$ts] $msg" -ErrorAction SilentlyContinue
+}}
+Write-UpdLog "Updater started for pid=$pidToWait target=$target"
+for ($i = 0; $i -lt 60; $i++) {{
+    if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}
+    Start-Sleep -Milliseconds 250
+}}
+Start-Sleep -Milliseconds 350
+Stop-Service -Name 'MYLAIDeskService' -Force -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "Name='MYL-AI-DESK.exe'" -ErrorAction SilentlyContinue | Where-Object {{ $_.CommandLine -like '*--desktop-helper*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
+Start-Sleep -Milliseconds 300
+$copied = $false
+$serviceUpdated = $false
+for ($j = 0; $j -lt 4; $j++) {{
+    try {{
+        Copy-Item -Force -Path $newFile -Destination $target -ErrorAction Stop
+        $copied = $true
+        Write-UpdLog "Direct copy succeeded (attempt $($j + 1))"
+        break
+    }} catch {{
+        Write-UpdLog "Direct copy attempt $($j + 1) failed: $($_.Exception.Message)"
+        Start-Sleep -Milliseconds 300
+    }}
+}}
+if (-not $copied) {{
+    Write-UpdLog "Launching elevated update script: $elevScript"
+    try {{
+        $ep = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$elevScript
+        if ($ep -and $ep.ExitCode -eq 0) {{
+            $copied = $true
+            $serviceUpdated = $true
+            Write-UpdLog "Elevated update succeeded"
+        }} else {{
+            Write-UpdLog "Elevated update exited with code: $($ep.ExitCode)"
+        }}
+    }} catch {{
+        Write-UpdLog "Elevation failed or cancelled: $($_.Exception.Message)"
+    }}
+}}
+if ($copied -and -not $serviceUpdated -and $target -like '*\Program Files\*') {{
+    try {{
+        $svcProc = Start-Process -FilePath $target -ArgumentList '--ensure-service' -Wait -PassThru -WindowStyle Hidden
+        if (-not $svcProc -or $svcProc.ExitCode -ne 0) {{
+            Start-Process -FilePath $target -ArgumentList '--ensure-service' -Verb RunAs -Wait -WindowStyle Hidden
+        }}
+        Write-UpdLog "Service check finished"
+    }} catch {{
+        Write-UpdLog "Service restart warning: $($_.Exception.Message)"
+    }}
+}}
+try {{
+    Write-UpdLog "Relaunching $target"
+    Start-Process -FilePath $target
+}} catch {{
+    Write-UpdLog "Relaunch failed: $($_.Exception.Message)"
+}}
+Start-Sleep -Seconds 2
+Remove-Item -Force -Path '{ps_self}' -ErrorAction SilentlyContinue
+Remove-Item -Force -Path $elevScript -ErrorAction SilentlyContinue
+if ($copied) {{
+    Remove-Item -Force -Path $newFile -ErrorAction SilentlyContinue
+}}
+"#
+    );
+
+    (main_script, elevated_script)
 }
 
 #[cfg(test)]
@@ -561,5 +668,43 @@ mod tests {
     fn sh_quote_escapes_spaces_and_single_quotes() {
         assert_eq!(sh_quote("/Applications/MYL AI DESK.app"), "'/Applications/MYL AI DESK.app'");
         assert_eq!(sh_quote("O'Brien"), "'O'\\''Brien'");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_update_scripts_pass_powershell_parser() {
+        use std::os::windows::process::CommandExt;
+        let tmp = std::env::temp_dir().join(format!("myl_upd_parse_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let main_p = tmp.join("apply-update.ps1");
+        let elev_p = tmp.join("apply-update-elevated.ps1");
+        let log_p = tmp.join("update.log");
+        let (main_s, elev_s) = build_windows_update_scripts(
+            12345,
+            std::path::Path::new(r"C:\Program Files\MYL AI DESK\MYL-AI-DESK.exe"),
+            std::path::Path::new(r"C:\Users\O'Brien\AppData\Local\MYL AI DESK\updates\MYL-AI-DESK-v0.2.23.exe"),
+            &main_p,
+            &elev_p,
+            &log_p,
+        );
+        std::fs::write(&main_p, &main_s).unwrap();
+        std::fs::write(&elev_p, &elev_s).unwrap();
+        let check_cmd = format!(
+            "$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('{}',[ref]$null,[ref]$e); if($e){{$e|ForEach-Object{{Write-Output $_.Message}}; exit 2}}; $e2=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('{}',[ref]$null,[ref]$e2); if($e2){{$e2|ForEach-Object{{Write-Output $_.Message}}; exit 3}}",
+            main_p.display().to_string().replace('\'', "''"),
+            elev_p.display().to_string().replace('\'', "''"),
+        );
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", &check_cmd])
+            .creation_flags(0x0800_0000)
+            .output()
+            .expect("powershell parser check");
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            out.status.success(),
+            "PowerShell parser failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

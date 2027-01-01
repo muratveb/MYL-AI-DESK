@@ -122,6 +122,7 @@ export interface AppSettings {
   alias_prompt_done: boolean;
   lan_discovery_enabled: boolean;
   clipboard_file_transfer: boolean;
+  auto_update: boolean;
   registry_url: string;
 }
 

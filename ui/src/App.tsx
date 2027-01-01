@@ -59,6 +59,8 @@ export default function App() {
   const [updatingApp, setUpdatingApp] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [autoUpdateSecs, setAutoUpdateSecs] = useState<number | null>(null);
+  const [autoUpdateCancelledVer, setAutoUpdateCancelledVer] = useState<string | null>(null);
   const [passwordPrompt, setPasswordPrompt] = useState<{
     target: string;
     label: string;
@@ -186,16 +188,59 @@ export default function App() {
     }
   }, [updatingApp]);
 
-  // Auto-check GitHub / server releases 4s after launch.
+  // Auto-check GitHub / server releases 4s after launch and every 15 minutes.
   useEffect(() => {
-    const timer = setTimeout(() => {
+    const check = () => {
       void api
         .checkAppUpdate()
         .then((info) => setUpdateInfo(info))
         .catch(() => {});
-    }, 4000);
-    return () => clearTimeout(timer);
+    };
+    const timer = setTimeout(check, 4000);
+    const interval = setInterval(check, 15 * 60 * 1000);
+    return () => {
+      clearTimeout(timer);
+      clearInterval(interval);
+    };
   }, []);
+
+  // 20-second automatic update countdown when `settings.auto_update` is enabled.
+  useEffect(() => {
+    const enabled = Boolean(boot?.settings.auto_update);
+    const info = updateInfo;
+    if (
+      !enabled ||
+      !info?.update_available ||
+      !info.download_url ||
+      updatingApp ||
+      autoUpdateCancelledVer === info.latest_version
+    ) {
+      setAutoUpdateSecs(null);
+      return;
+    }
+    setUpdateDismissed(false);
+    setAutoUpdateSecs(20);
+    let remaining = 20;
+    const id = setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        clearInterval(id);
+        setAutoUpdateSecs(0);
+        void triggerAppUpdate(info);
+      } else {
+        setAutoUpdateSecs(remaining);
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [
+    boot?.settings.auto_update,
+    updateInfo?.update_available,
+    updateInfo?.latest_version,
+    updateInfo?.download_url,
+    updatingApp,
+    autoUpdateCancelledVer,
+    triggerAppUpdate,
+  ]);
 
   // Refresh online/offline green/red status dots for Favorites & Recent devices while on Home.
   const refreshPeerStatuses = useCallback(async (st?: BootstrapState | null) => {
@@ -700,12 +745,33 @@ export default function App() {
 
       {/* Auto-update notification banner */}
       {updateInfo?.update_available && !updateDismissed && (
-        <div className="min-h-9 px-4 py-1.5 bg-sky-950/90 border-b border-sky-500/40 flex flex-wrap items-center justify-between gap-2 text-xs text-sky-100 shrink-0">
+        <div
+          className={`min-h-9 px-4 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-xs shrink-0 ${
+            autoUpdateSecs !== null && !updatingApp
+              ? "bg-amber-950/90 border-amber-500/50 text-amber-100"
+              : "bg-sky-950/90 border-sky-500/40 text-sky-100"
+          }`}
+        >
           <div className="flex items-center gap-2 min-w-0">
-            <span className="w-2 h-2 rounded-full bg-sky-400 shrink-0" />
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                autoUpdateSecs !== null && !updatingApp
+                  ? "bg-amber-400 animate-pulse"
+                  : "bg-sky-400"
+              }`}
+            />
             <span>
-              Yeni sürüm mevcut: <strong className="font-mono">v{updateInfo.latest_version}</strong>{" "}
-              <span className="text-sky-300/70">(Mevcut: v{updateInfo.current_version})</span>
+              {autoUpdateSecs !== null && !updatingApp ? (
+                <>
+                  Uygulama otomatik güncellenecek (<strong className="font-mono">v{updateInfo.latest_version}</strong>) ·{" "}
+                  <strong className="font-mono text-amber-300">{autoUpdateSecs} sn</strong> sonra kapanacak
+                </>
+              ) : (
+                <>
+                  Yeni sürüm mevcut: <strong className="font-mono">v{updateInfo.latest_version}</strong>{" "}
+                  <span className="text-sky-300/70">(Mevcut: v{updateInfo.current_version})</span>
+                </>
+              )}
             </span>
             {updateError && <span className="text-red-300">· {updateError}</span>}
           </div>
@@ -719,12 +785,24 @@ export default function App() {
                 ? updateProgress?.message || "İndiriliyor ve kuruluyor..."
                 : "Şimdi Güncelle"}
             </button>
-            <button
-              onClick={() => setUpdateDismissed(true)}
-              className="px-2 py-1 rounded text-sky-300 hover:bg-white/10 cursor-pointer"
-            >
-              Sonra
-            </button>
+            {autoUpdateSecs !== null && !updatingApp ? (
+              <button
+                onClick={() => {
+                  setAutoUpdateCancelledVer(updateInfo.latest_version);
+                  setAutoUpdateSecs(null);
+                }}
+                className="px-2 py-1 rounded text-amber-200 hover:bg-white/10 cursor-pointer"
+              >
+                İptal Et
+              </button>
+            ) : (
+              <button
+                onClick={() => setUpdateDismissed(true)}
+                className="px-2 py-1 rounded text-sky-300 hover:bg-white/10 cursor-pointer"
+              >
+                Sonra
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -1036,18 +1114,36 @@ export default function App() {
               void triggerAppUpdate(updateInfo);
             }
           }}
-          className="fixed bottom-10 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-2xl bg-slate-900/95 border border-sky-400/50 shadow-2xl p-4 space-y-2.5 cursor-pointer hover:border-sky-300 transition-colors"
+          className={`fixed bottom-10 right-4 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-2xl bg-slate-900/95 border shadow-2xl p-4 space-y-2.5 cursor-pointer transition-colors ${
+            autoUpdateSecs !== null && !updatingApp
+              ? "border-amber-400/60 hover:border-amber-300"
+              : "border-sky-400/50 hover:border-sky-300"
+          }`}
         >
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
-              <div className="flex items-center gap-2 text-xs font-bold text-sky-300">
-                <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse shrink-0" />
-                <span>Güncelleme Var — v{updateInfo.latest_version}</span>
+              <div
+                className={`flex items-center gap-2 text-xs font-bold ${
+                  autoUpdateSecs !== null && !updatingApp ? "text-amber-300" : "text-sky-300"
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full animate-pulse shrink-0 ${
+                    autoUpdateSecs !== null && !updatingApp ? "bg-amber-400" : "bg-sky-400"
+                  }`}
+                />
+                <span>
+                  {autoUpdateSecs !== null && !updatingApp
+                    ? `Otomatik Güncelleme — v${updateInfo.latest_version}`
+                    : `Güncelleme Var — v${updateInfo.latest_version}`}
+                </span>
               </div>
               <p className="text-[11px] text-slate-300 mt-1 leading-relaxed">
                 {updatingApp
                   ? updateProgress?.message || "Arka planda indiriliyor..."
-                  : "Tıklayın: arka planda indirilip otomatik yeniden başlatılacak."}
+                  : autoUpdateSecs !== null
+                    ? `Uygulama otomatik güncellenecek. ${autoUpdateSecs} saniye sonra kapanıp yeni sürüme geçecek.`
+                    : "Tıklayın: arka planda indirilip otomatik yeniden başlatılacak."}
               </p>
             </div>
             {!updatingApp && (
@@ -1055,7 +1151,12 @@ export default function App() {
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  setUpdateDismissed(true);
+                  if (autoUpdateSecs !== null) {
+                    setAutoUpdateCancelledVer(updateInfo.latest_version);
+                    setAutoUpdateSecs(null);
+                  } else {
+                    setUpdateDismissed(true);
+                  }
                 }}
                 className="text-slate-500 hover:text-white text-xs px-1 cursor-pointer"
                 aria-label="Kapat"
@@ -1064,6 +1165,39 @@ export default function App() {
               </button>
             )}
           </div>
+          {autoUpdateSecs !== null && !updatingApp && (
+            <div className="space-y-2">
+              <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-amber-400 transition-all duration-1000 linear"
+                  style={{ width: `${Math.min(100, Math.round(((20 - autoUpdateSecs) / 20) * 100))}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setAutoUpdateCancelledVer(updateInfo.latest_version);
+                    setAutoUpdateSecs(null);
+                  }}
+                  className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10.5px] font-medium cursor-pointer"
+                >
+                  İptal Et
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void triggerAppUpdate(updateInfo);
+                  }}
+                  className="px-2.5 py-1 rounded bg-amber-400 hover:bg-amber-300 text-slate-950 text-[10.5px] font-bold cursor-pointer"
+                >
+                  Şimdi Güncelle
+                </button>
+              </div>
+            </div>
+          )}
           {updatingApp && (
             <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
               <div

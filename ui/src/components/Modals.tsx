@@ -1059,55 +1059,72 @@ export const SettingsModal: React.FC<{
           <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
             Sürüm ve Otomatik Güncelleme
           </h3>
-          <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <div className="text-slate-200 font-medium">
-                MYL AI DESK{" "}
-                <span className="font-mono text-sky-300">
-                  v{updateInfo?.current_version ?? "0.2.22"}
-                </span>
+          <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-slate-200 font-medium">
+                  MYL AI DESK{" "}
+                  <span className="font-mono text-sky-300">
+                    v{updateInfo?.current_version ?? "0.2.23"}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  {updFeedback ||
+                    (updateInfo?.update_available
+                      ? `Yeni sürüm hazır: v${updateInfo.latest_version}`
+                      : "GitHub Releases üzerinden tek tıkla güncelleme.")}
+                </div>
               </div>
-              <div className="text-[11px] text-slate-500 mt-0.5">
-                {updFeedback ||
-                  (updateInfo?.update_available
-                    ? `Yeni sürüm hazır: v${updateInfo.latest_version}`
-                    : "GitHub Releases üzerinden tek tıkla güncelleme.")}
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              {updateInfo?.update_available && updateInfo.download_url && (
+              <div className="flex items-center gap-2">
+                {updateInfo?.update_available && updateInfo.download_url && (
+                  <button
+                    type="button"
+                    onClick={() => void onInstallUpdate(updateInfo)}
+                    className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer"
+                  >
+                    v{updateInfo.latest_version} Kur
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => void onInstallUpdate(updateInfo)}
-                  className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer"
+                  disabled={checkingUpd}
+                  onClick={async () => {
+                    setCheckingUpd(true);
+                    setUpdFeedback(null);
+                    try {
+                      const info = await onCheckUpdate();
+                      setUpdFeedback(
+                        info.update_available
+                          ? `Yeni sürüm bulundu: v${info.latest_version}`
+                          : `Uygulama güncel (v${info.current_version}).`,
+                      );
+                    } catch (e) {
+                      setUpdFeedback(`Kontrol edilemedi: ${String(e)}`);
+                    } finally {
+                      setCheckingUpd(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium cursor-pointer disabled:opacity-50"
                 >
-                  v{updateInfo.latest_version} Kur
+                  {checkingUpd ? "Kontrol..." : "Güncellemeleri Kontrol Et"}
                 </button>
-              )}
-              <button
-                type="button"
-                disabled={checkingUpd}
-                onClick={async () => {
-                  setCheckingUpd(true);
-                  setUpdFeedback(null);
-                  try {
-                    const info = await onCheckUpdate();
-                    setUpdFeedback(
-                      info.update_available
-                        ? `Yeni sürüm bulundu: v${info.latest_version}`
-                        : `Uygulama güncel (v${info.current_version}).`,
-                    );
-                  } catch (e) {
-                    setUpdFeedback(`Kontrol edilemedi: ${String(e)}`);
-                  } finally {
-                    setCheckingUpd(false);
-                  }
-                }}
-                className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium cursor-pointer disabled:opacity-50"
-              >
-                {checkingUpd ? "Kontrol..." : "Güncellemeleri Kontrol Et"}
-              </button>
+              </div>
             </div>
+            <label className="flex items-center justify-between gap-3 pt-2.5 border-t border-slate-800/80 cursor-pointer">
+              <div>
+                <span className="text-slate-200 font-medium">Otomatik Güncelleme</span>
+                <div className="text-[10.5px] text-slate-500">
+                  Yeni sürüm algılandığında ekranda 20 saniye geri sayım bildirimi gösterilir; süre
+                  dolunca uygulama otomatik kapanıp güncellenir.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.auto_update ?? false}
+                onChange={(e) => patch({ auto_update: e.target.checked })}
+                className="setting-check"
+              />
+            </label>
           </div>
         </section>
 

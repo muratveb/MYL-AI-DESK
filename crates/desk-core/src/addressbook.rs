@@ -122,6 +122,9 @@ pub struct AppSettings {
     /// If true, allow copy-pasting files (Ctrl+C / Ctrl+V) across remote sessions.
     #[serde(default = "default_true")]
     pub clipboard_file_transfer: bool,
+    /// If true, automatically downloads and installs new releases after a 20-second countdown.
+    #[serde(default)]
+    pub auto_update: bool,
     /// Registry server URL (local dev default; set to `https://mylaidesk.muratyalcin.com.tr` in production).
     #[serde(default = "default_registry_url")]
     pub registry_url: String,
@@ -152,6 +155,7 @@ impl Default for AppSettings {
             alias_prompt_done: false,
             lan_discovery_enabled: true,
             clipboard_file_transfer: true,
+            auto_update: false,
             registry_url: default_registry_url(),
         }
     }
