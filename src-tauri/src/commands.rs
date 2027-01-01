@@ -933,6 +933,40 @@ pub async fn set_session_quality(
 }
 
 #[tauri::command]
+pub async fn adapt_remote_resolution(
+    session_id: String,
+    width: u32,
+    height: u32,
+    restore: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let guard = state.client_sessions.lock().await;
+    if let Some(sess) = guard.get(&session_id) {
+        let _ = sess.control_tx.try_send(ControlMessage::AdaptResolution {
+            width,
+            height,
+            restore,
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_auto_detect_link(
+    session_id: String,
+    enabled: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let guard = state.client_sessions.lock().await;
+    if let Some(sess) = guard.get(&session_id) {
+        let _ = sess
+            .control_tx
+            .try_send(ControlMessage::SetAutoDetectLink { enabled });
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn sync_clipboard(
     session_id: String,
     text: String,

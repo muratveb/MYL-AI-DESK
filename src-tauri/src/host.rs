@@ -301,6 +301,9 @@ async fn handle_incoming_connection(
     let last_write_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let min_rtt_ms = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
     let adapt_level = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let auto_detect_link = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let pending_resolution =
+        Arc::new(std::sync::Mutex::new(None::<(u32, u32, bool)>));
     let good_streak = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let mouse_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -348,6 +351,8 @@ async fn handle_incoming_connection(
     let cap_last_sent_ms = Arc::clone(&last_sent_at_ms);
     let cap_last_input_ms = Arc::clone(&last_input_at_ms);
     let cap_adapt = Arc::clone(&adapt_level);
+    let cap_auto_detect = Arc::clone(&auto_detect_link);
+    let cap_pending_res = Arc::clone(&pending_resolution);
 
     let capture_thread = std::thread::Builder::new()
         .name("desk-host-cap".to_string())
@@ -361,17 +366,34 @@ async fn handle_incoming_connection(
             let mut last_sent_was_native = false;
             let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
             let mut last_cursor: Option<&'static str> = None;
+            // Auto delivers the highest sustainable native quality and steps down only under real link load.
             const AUTO_LEVELS: [(Option<usize>, u8); 5] = [
-                (None, 72),
-                (None, 58),
-                (None, 46),
-                (Some(1440), 46),
-                (Some(1280), 40),
+                (None, 90),
+                (None, 76),
+                (None, 62),
+                (Some(1600), 54),
+                (Some(1280), 46),
             ];
 
             loop {
                 if cap_stop_flag.load(Ordering::Acquire) {
+                    cap.restore_resolution();
                     break;
+                }
+                if let Ok(mut pr) = cap_pending_res.lock()
+                    && let Some((rw, rh, restore)) = pr.take()
+                {
+                    let mon_idx = vid_monitor.load(Ordering::Relaxed);
+                    if restore {
+                        cap.restore_resolution();
+                    } else if let Err(e) = cap.adapt_resolution(mon_idx, rw, rh) {
+                        warn!("Resolution adapt skipped: {e}");
+                    }
+                    last_mon_refresh = Instant::now() - Duration::from_secs(10);
+                    last_hash = None;
+                    refined_sent = false;
+                    last_sent_was_native = false;
+                    last_was_420_motion = false;
                 }
                 if cap_force.swap(false, Ordering::AcqRel) {
                     last_hash = None;
@@ -380,11 +402,16 @@ async fn handle_incoming_connection(
                     last_was_420_motion = false;
                 }
 
-                let level = cap_adapt.load(Ordering::Relaxed).min(4);
+                let auto_detect = cap_auto_detect.load(Ordering::Relaxed);
+                let level = if auto_detect {
+                    cap_adapt.load(Ordering::Relaxed).min(4)
+                } else {
+                    0
+                };
                 let rtt_now = cap_last_rtt.load(Ordering::Relaxed);
                 let bytes_now = cap_last_bytes.load(Ordering::Relaxed);
                 let bps = cap_throughput.load(Ordering::Relaxed);
-                let slow_relay = bps > 0 && bps < 150_000;
+                let slow_relay = auto_detect && bps > 0 && bps < 150_000;
 
                 // 3 atomic frames in flight overlaps DXGI capture + QUIC + decode with zero RTT creep!
                 let fast_link = !slow_relay && (rtt_now == 0 || rtt_now <= 80);
@@ -540,19 +567,23 @@ async fn handle_incoming_connection(
                             )
                         } else {
                             let (mw, jq) = if slow_relay {
-                                (None, 52)
+                                (None, 58)
                             } else {
                                 AUTO_LEVELS[level as usize]
                             };
+                            let idle_crisp = !slow_relay
+                                && level == 0
+                                && !active_motion
+                                && (rtt_now == 0 || rtt_now <= 40);
                             (
                                 desk_capture::CaptureOptions {
                                     jpeg_quality: jq,
                                     max_width: mw,
-                                    sharp_chroma_444: false,
+                                    sharp_chroma_444: idle_crisp,
                                     allow_dirty_rect: last_sent_was_native,
                                 },
                                 last_hash,
-                                false,
+                                !idle_crisp,
                             )
                         }
                     }
@@ -770,6 +801,26 @@ async fn handle_incoming_connection(
             }
             ControlMessage::SetQuality { preset } => {
                 active_quality.store(quality_to_u8(preset), Ordering::Relaxed);
+                force_refresh.store(true, Ordering::Release);
+                signal_wake(&wake_cv);
+            }
+            ControlMessage::AdaptResolution {
+                width,
+                height,
+                restore,
+            } => {
+                if let Ok(mut pr) = pending_resolution.lock() {
+                    *pr = Some((width, height, restore));
+                }
+                force_refresh.store(true, Ordering::Release);
+                signal_wake(&wake_cv);
+            }
+            ControlMessage::SetAutoDetectLink { enabled } => {
+                auto_detect_link.store(enabled, Ordering::Relaxed);
+                if !enabled {
+                    adapt_level.store(0, Ordering::Relaxed);
+                    good_streak.store(0, Ordering::Relaxed);
+                }
                 force_refresh.store(true, Ordering::Release);
                 signal_wake(&wake_cv);
             }

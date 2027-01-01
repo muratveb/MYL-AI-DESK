@@ -287,6 +287,8 @@ pub async fn try_run_ws_host_session(
     let last_sent_at_ms = Arc::new(AtomicU64::new(0));
     let last_input_at_ms = Arc::new(AtomicU64::new(0));
     let adapt_level = Arc::new(AtomicU8::new(0));
+    let auto_detect_link = Arc::new(AtomicBool::new(true));
+    let pending_resolution = Arc::new(std::sync::Mutex::new(None::<(u32, u32, bool)>));
     let good_streak = Arc::new(AtomicU32::new(0));
 
     let (frame_tx, mut frame_rx) =
@@ -305,6 +307,8 @@ pub async fn try_run_ws_host_session(
     let cap_last_sent_ms = Arc::clone(&last_sent_at_ms);
     let cap_last_input_ms = Arc::clone(&last_input_at_ms);
     let cap_adapt = Arc::clone(&adapt_level);
+    let cap_auto_detect = Arc::clone(&auto_detect_link);
+    let cap_pending_res = Arc::clone(&pending_resolution);
     let cap_ctrl_sink = Arc::clone(&ctrl_sink);
     let cap_c_topic = c_topic.clone();
 
@@ -317,17 +321,38 @@ pub async fn try_run_ws_host_session(
         let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
         let mut last_cursor: Option<&'static str> = None;
 
+        // Auto picks the highest crisp native quality the WSS link can carry and steps down only on congestion.
         const WSS_LEVELS: [(Option<usize>, u8); 5] = [
-            (None, 72),       // Native 1080p + dirty-rect, crisp
-            (None, 62),       // Native 1080p + dirty-rect, fast
-            (None, 54),       // Native 1080p + dirty-rect, compact
-            (Some(1600), 50), // Compact motion
+            (None, 84),       // Native full-res, crisp (max Auto)
+            (None, 72),       // Native full-res, balanced
+            (None, 58),       // Native full-res, compact
+            (Some(1600), 52), // Compact motion
             (Some(1440), 46), // Heavy motion
         ];
 
         loop {
             if *cap_stop.borrow() {
+                cap.restore_resolution();
                 break;
+            }
+            let pending_res = cap_pending_res.lock().ok().and_then(|mut g| g.take());
+            if let Some((rw, rh, restore)) = pending_res {
+                let mon_idx = *cap_mon.read().await;
+                let res_pair = tokio::task::spawn_blocking(move || {
+                    if restore {
+                        cap.restore_resolution();
+                    } else if let Err(e) = cap.adapt_resolution(mon_idx, rw, rh) {
+                        warn!("WSS resolution adapt skipped: {e}");
+                    }
+                    cap
+                })
+                .await;
+                let Ok(ret) = res_pair else { break };
+                cap = ret;
+                last_mon_refresh = Instant::now() - Duration::from_secs(10);
+                last_hash = None;
+                refined_sent = false;
+                last_sent_was_native = false;
             }
             let qual = *cap_qual.read().await;
             let max_in_flight: u64 = if matches!(qual, QualityPreset::Ultra | QualityPreset::High) {
@@ -351,7 +376,11 @@ pub async fn try_run_ws_host_session(
             }
 
             let mon_idx = *cap_mon.read().await;
-            let level = cap_adapt.load(Ordering::Relaxed).min(4);
+            let level = if cap_auto_detect.load(Ordering::Relaxed) {
+                cap_adapt.load(Ordering::Relaxed).min(4)
+            } else {
+                0
+            };
             let idle_since_input = now_ms().saturating_sub(cap_last_input_ms.load(Ordering::Relaxed));
             let active_recently =
                 idle_since_input < 1000 || last_change_at.elapsed() < Duration::from_millis(800);
@@ -363,8 +392,8 @@ pub async fn try_run_ws_host_session(
             let need_refine = matches!(qual, QualityPreset::Auto | QualityPreset::Balanced)
                 && !refined_sent
                 && last_hash.is_some()
-                && last_change_at.elapsed() >= Duration::from_millis(300)
-                && idle_since_input >= 350;
+                && last_change_at.elapsed() >= Duration::from_millis(250)
+                && idle_since_input >= 280;
 
             let (opts, min_interval, hash_arg) = match qual {
                 QualityPreset::Ultra => (
@@ -402,7 +431,7 @@ pub async fn try_run_ws_host_session(
                         (
                             desk_capture::CaptureOptions {
                                 jpeg_quality: if matches!(qual, QualityPreset::Auto) {
-                                    88
+                                    92
                                 } else {
                                     82
                                 },
@@ -686,6 +715,24 @@ pub async fn try_run_ws_host_session(
                 }
                 ControlMessage::SetQuality { preset } => {
                     *active_quality.write().await = preset;
+                    quality_notify.notify_one();
+                }
+                ControlMessage::AdaptResolution {
+                    width,
+                    height,
+                    restore,
+                } => {
+                    if let Ok(mut pr) = pending_resolution.lock() {
+                        *pr = Some((width, height, restore));
+                    }
+                    quality_notify.notify_one();
+                }
+                ControlMessage::SetAutoDetectLink { enabled } => {
+                    auto_detect_link.store(enabled, Ordering::Relaxed);
+                    if !enabled {
+                        adapt_level.store(0, Ordering::Relaxed);
+                        good_streak.store(0, Ordering::Relaxed);
+                    }
                     quality_notify.notify_one();
                 }
                 ControlMessage::Ping { ts_ms } => {

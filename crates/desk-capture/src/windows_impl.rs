@@ -14,10 +14,12 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits,
-    GetMonitorInfoW, HBITMAP, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, ReleaseDC, SRCCOPY,
-    SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CDS_FULLSCREEN, CDS_TYPE,
+    ChangeDisplaySettingsExW, CreateCompatibleBitmap, CreateCompatibleDC, DEVMODEW,
+    DIB_RGB_COLORS, DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT, DM_PELSWIDTH, DeleteDC, DeleteObject,
+    ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetDC, GetDIBits,
+    GetMonitorInfoW, HBITMAP, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, ROP_CODE, ReleaseDC,
+    SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, GetCursorInfo, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND,
@@ -247,6 +249,7 @@ pub struct WindowsCapturer {
     using_secure_pipe: bool,
     last_pipe_w: usize,
     last_pipe_h: usize,
+    saved_display_mode: Option<(Vec<u16>, DEVMODEW)>,
 }
 
 impl WindowsCapturer {
@@ -285,6 +288,7 @@ impl WindowsCapturer {
             using_secure_pipe: false,
             last_pipe_w: 0,
             last_pipe_h: 0,
+            saved_display_mode: None,
         }
     }
 
@@ -445,7 +449,7 @@ impl WindowsCapturer {
                 Some(screen_dc),
                 left,
                 top,
-                SRCCOPY,
+                ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0),
             );
             if blt_res.is_err() {
                 SelectObject(mem_dc, old_obj);
@@ -693,6 +697,7 @@ impl WindowsCapturer {
 
 impl Drop for WindowsCapturer {
     fn drop(&mut self) {
+        self.restore_resolution();
         self.release_gdi_cache();
         desk_core::secure_desktop::close_desktop_handle(&mut self.desktop_handle);
     }
@@ -1268,6 +1273,137 @@ impl ScreenCapturer for WindowsCapturer {
             }
         }
         Some("default")
+    }
+
+    fn adapt_resolution(
+        &mut self,
+        monitor_index: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<(), CaptureError> {
+        let req_w = width.max(800);
+        let req_h = height.max(600);
+        let target_ratio = req_w as f64 / req_h as f64;
+
+        let device_name_w: Vec<u16> = unsafe {
+            let mut hmons: Vec<(bool, Vec<u16>)> = Vec::new();
+            unsafe extern "system" fn cb(
+                hm: HMONITOR,
+                _hdc: HDC,
+                _rc: *mut RECT,
+                lp: LPARAM,
+            ) -> BOOL {
+                let out = unsafe { &mut *(lp.0 as *mut Vec<(bool, Vec<u16>)>) };
+                let mut info = MONITORINFOEXW::default();
+                info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                if unsafe { GetMonitorInfoW(hm, &mut info as *mut _ as *mut MONITORINFO) }.as_bool()
+                {
+                    let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+                    let nul = info
+                        .szDevice
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(info.szDevice.len());
+                    let mut name = info.szDevice[..nul].to_vec();
+                    name.push(0);
+                    out.push((is_primary, name));
+                }
+                TRUE
+            }
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(cb),
+                LPARAM(&mut hmons as *mut _ as isize),
+            );
+            hmons.sort_by_key(|(p, _)| !*p);
+            hmons
+                .get(monitor_index)
+                .or_else(|| hmons.first())
+                .map(|(_, n)| n.clone())
+                .ok_or(CaptureError::InvalidMonitor(monitor_index))?
+        };
+
+        let dev_pcw = windows::core::PCWSTR(device_name_w.as_ptr());
+        let mut cur_mode = DEVMODEW::default();
+        cur_mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if !unsafe { EnumDisplaySettingsW(dev_pcw, ENUM_CURRENT_SETTINGS, &mut cur_mode) }.as_bool()
+        {
+            return Err(CaptureError::Failed("Mevcut ekran modu okunamadı.".into()));
+        }
+
+        if self.saved_display_mode.is_none() {
+            self.saved_display_mode = Some((device_name_w.clone(), cur_mode));
+        }
+
+        let cur_bpp = cur_mode.dmBitsPerPel;
+        let cur_hz = cur_mode.dmDisplayFrequency;
+        let mut best_mode: Option<DEVMODEW> = None;
+        let mut best_score = u64::MAX;
+
+        for idx in 0..256u32 {
+            let mut mode = DEVMODEW::default();
+            mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if !unsafe {
+                EnumDisplaySettingsW(
+                    dev_pcw,
+                    windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx),
+                    &mut mode,
+                )
+            }
+            .as_bool()
+            {
+                break;
+            }
+            if mode.dmBitsPerPel != cur_bpp || mode.dmPelsWidth < 800 || mode.dmPelsHeight < 600 {
+                continue;
+            }
+            let mw = mode.dmPelsWidth;
+            let mh = mode.dmPelsHeight;
+            let ratio = mw as f64 / mh as f64;
+            let ratio_pen = ((ratio - target_ratio).abs() * 1000.0) as u64;
+            let dim_pen = mw.abs_diff(req_w) as u64 + mh.abs_diff(req_h) as u64;
+            let hz_pen = if cur_hz > 0 && mode.dmDisplayFrequency != cur_hz {
+                200
+            } else {
+                0
+            };
+            let score = ratio_pen * 4 + dim_pen + hz_pen;
+            if score < best_score {
+                best_score = score;
+                best_mode = Some(mode);
+            }
+        }
+
+        let Some(mut chosen) = best_mode else {
+            return Err(CaptureError::Failed("Uygun çözünürlük bulunamadı.".into()));
+        };
+        chosen.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
+
+        let res = unsafe {
+            ChangeDisplaySettingsExW(dev_pcw, Some(&chosen), None, CDS_FULLSCREEN, None)
+        };
+        if res == DISP_CHANGE_SUCCESSFUL {
+            self.reset_capture_caches();
+            Ok(())
+        } else {
+            Err(CaptureError::Failed(format!(
+                "Çözünürlük değiştirilemedi (kod {}).",
+                res.0
+            )))
+        }
+    }
+
+    fn restore_resolution(&mut self) {
+        if let Some((dev_name, orig_mode)) = self.saved_display_mode.take() {
+            let dev_pcw = windows::core::PCWSTR(dev_name.as_ptr());
+            let mut mode = orig_mode;
+            mode.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
+            unsafe {
+                let _ = ChangeDisplaySettingsExW(dev_pcw, Some(&mode), None, CDS_TYPE(0), None);
+            }
+            self.reset_capture_caches();
+        }
     }
 }
 

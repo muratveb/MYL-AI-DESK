@@ -1,8 +1,10 @@
-import React, { useEffect, useRef } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { InputEvent, QualityPreset, RemoteTab } from "../types";
 import { api } from "../api";
 import { dict } from "../i18n";
 import { IconClipboard, IconMaximize, IconMonitor, IconRefresh, IconX } from "./Icons";
+
+type ViewMode = "original" | "shrink" | "stretch";
 
 interface Props {
   tab: RemoteTab;
@@ -29,22 +31,40 @@ export const RemoteView: React.FC<Props> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const lastMoveRef = useRef<number>(0);
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<ViewMode>("shrink");
+  const [adaptResolution, setAdaptResolution] = useState(false);
+  const [autoDetectLink, setAutoDetectLink] = useState(true);
+  const [showRemoteCursor, setShowRemoteCursor] = useState(true);
+  const [followRemoteCursor, setFollowRemoteCursor] = useState(false);
+  const [dragAssist, setDragAssist] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const fitCanvas = useCallback(() => {
+    const stage = stageRef.current;
+    const canvas = canvasRef.current;
+    if (!stage || !canvas || canvas.width <= 0 || canvas.height <= 0) return;
+    if (viewMode === "original") {
+      canvas.style.width = `${canvas.width}px`;
+      canvas.style.height = `${canvas.height}px`;
+      return;
+    }
+    const sw = stage.clientWidth;
+    const sh = stage.clientHeight;
+    if (sw <= 0 || sh <= 0) return;
+    const rawScale = Math.min(sw / canvas.width, sh / canvas.height);
+    const scale = viewMode === "shrink" ? Math.min(1, rawScale) : rawScale;
+    canvas.style.width = `${Math.max(1, Math.floor(canvas.width * scale))}px`;
+    canvas.style.height = `${Math.max(1, Math.floor(canvas.height * scale))}px`;
+  }, [viewMode]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     const stage = stageRef.current;
     registerCanvas(tab.tabId, canvas);
-
-    const fitCanvas = () => {
-      if (!stage || !canvas || canvas.width <= 0 || canvas.height <= 0) return;
-      const sw = stage.clientWidth;
-      const sh = stage.clientHeight;
-      if (sw <= 0 || sh <= 0) return;
-      const scale = Math.min(sw / canvas.width, sh / canvas.height);
-      canvas.style.width = `${Math.max(1, Math.floor(canvas.width * scale))}px`;
-      canvas.style.height = `${Math.max(1, Math.floor(canvas.height * scale))}px`;
-    };
 
     fitCanvas();
     const ro = stage ? new ResizeObserver(fitCanvas) : null;
@@ -56,9 +76,36 @@ export const RemoteView: React.FC<Props> = ({
       canvas?.removeEventListener("myl-resize", fitCanvas);
       registerCanvas(tab.tabId, null);
     };
-  }, [tab.tabId, tab.status, registerCanvas]);
+  }, [tab.tabId, tab.status, registerCanvas, fitCanvas]);
 
-  const toNormalized = (e: React.PointerEvent<HTMLCanvasElement> | React.MouseEvent<HTMLCanvasElement>) => {
+  // Close monitor display popover on outside click or Escape.
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDocDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
+
+  useEffect(() => {
+    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", onFs);
+    return () => document.removeEventListener("fullscreenchange", onFs);
+  }, []);
+
+  const toNormalized = (
+    e: React.PointerEvent<HTMLCanvasElement> | React.MouseEvent<HTMLCanvasElement>,
+  ) => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
@@ -84,11 +131,32 @@ export const RemoteView: React.FC<Props> = ({
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const now = performance.now();
     const isDirect = tab.transport !== "relay";
-    const minDelta = isDirect ? (e.buttons !== 0 ? 8 : 12) : e.buttons !== 0 ? 16 : 32;
+    const dragging = e.buttons !== 0;
+    const minDelta = isDirect
+      ? dragging
+        ? dragAssist
+          ? 6
+          : 10
+        : 12
+      : dragging
+        ? dragAssist
+          ? 12
+          : 20
+        : 30;
     if (now - lastMoveRef.current < minDelta) return;
     lastMoveRef.current = now;
     const pos = toNormalized(e);
-    if (pos) sendInput({ kind: "mouse_move", x: pos.x, y: pos.y });
+    if (pos) {
+      sendInput({ kind: "mouse_move", x: pos.x, y: pos.y });
+      if (followRemoteCursor && viewMode === "original" && stageRef.current && canvasRef.current) {
+        const st = stageRef.current;
+        const cv = canvasRef.current;
+        const tx = pos.x * cv.width - st.clientWidth / 2;
+        const ty = pos.y * cv.height - st.clientHeight / 2;
+        st.scrollLeft = Math.max(0, tx);
+        st.scrollTop = Math.max(0, ty);
+      }
+    }
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -161,6 +229,32 @@ export const RemoteView: React.FC<Props> = ({
     }
   };
 
+  const handleToggleAdaptResolution = (next: boolean) => {
+    setAdaptResolution(next);
+    if (!tab.sessionId || tab.status !== "connected") return;
+    const st = stageRef.current;
+    const w = Math.max(800, Math.floor(st?.clientWidth || window.innerWidth));
+    const h = Math.max(600, Math.floor(st?.clientHeight || window.innerHeight));
+    void api.adaptRemoteResolution(tab.sessionId, w, h, !next);
+  };
+
+  const handleToggleAutoDetectLink = (next: boolean) => {
+    setAutoDetectLink(next);
+    if (!tab.sessionId || tab.status !== "connected") return;
+    void api.setAutoDetectLink(tab.sessionId, next);
+  };
+
+  const qualityLabel =
+    tab.quality === "auto"
+      ? "Otomatik"
+      : tab.quality === "ultra"
+        ? "Orijinal"
+        : tab.quality === "high"
+          ? "Yüksek"
+          : tab.quality === "balanced"
+            ? "Eşitlendi"
+            : "Hızlı";
+
   return (
     <div ref={containerRef} className="flex-1 flex flex-col min-h-0 bg-black relative">
       {/* Slim remote session toolbar */}
@@ -226,19 +320,164 @@ export const RemoteView: React.FC<Props> = ({
             </div>
           )}
 
-          {/* Quality preset */}
-          <select
-            value={tab.quality}
-            onChange={(e) => onChangeQuality(tab.tabId, e.target.value as QualityPreset)}
-            className="bg-slate-800 border border-slate-700 rounded px-2 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-sky-400 cursor-pointer"
-            title={t.quality}
-          >
-            <option value="auto">{t.qAuto}</option>
-            <option value="ultra">{t.qUltra}</option>
-            <option value="high">{t.qHigh}</option>
-            <option value="balanced">{t.qBalanced}</option>
-            <option value="low_bandwidth">{t.qLow}</option>
-          </select>
+          {/* AnyDesk-style Display & Quality Monitor Popover */}
+          <div ref={menuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setMenuOpen((o) => !o)}
+              title="Görünüm, çözünürlük ve kalite ayarları"
+              className={`px-2 py-1 rounded border text-[11px] flex items-center gap-1.5 cursor-pointer transition-colors ${
+                menuOpen
+                  ? "bg-sky-600/25 border-sky-400/60 text-sky-200"
+                  : "bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700"
+              }`}
+            >
+              <IconMonitor className="w-3.5 h-3.5 text-sky-300" />
+              <span className="hidden sm:inline">{qualityLabel}</span>
+            </button>
+
+            {menuOpen && (
+              <div className="absolute right-0 top-[calc(100%+6px)] z-50 w-64 rounded-xl bg-slate-900/98 border border-slate-700/90 shadow-2xl p-2 text-xs text-slate-200 backdrop-blur-md">
+                {/* Görünüm */}
+                <div className="px-2 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                  Görünüm
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleFullscreen();
+                    setMenuOpen(false);
+                  }}
+                  className="w-full px-2 py-1.5 rounded-lg hover:bg-white/[0.07] flex items-center justify-between gap-2 text-left cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    <IconMaximize className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Tam ekran modu</span>
+                  </span>
+                  {isFullscreen && <span className="text-[10px] text-emerald-400">Aktif</span>}
+                </button>
+
+                {(
+                  [
+                    ["original", "Orijinal boyut"],
+                    ["shrink", "Küçültüldü"],
+                    ["stretch", "Uyarlandı"],
+                  ] as Array<[ViewMode, string]>
+                ).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => setViewMode(mode)}
+                    className="w-full px-2 py-1.5 rounded-lg hover:bg-white/[0.07] flex items-center gap-2.5 text-left cursor-pointer"
+                  >
+                    <span
+                      className={`w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0 ${
+                        viewMode === mode ? "border-sky-400" : "border-slate-500"
+                      }`}
+                    >
+                      {viewMode === mode && <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />}
+                    </span>
+                    <span>{label}</span>
+                  </button>
+                ))}
+
+                <label className="w-full px-2 py-1.5 rounded-lg hover:bg-white/[0.07] flex items-center justify-between gap-2 cursor-pointer">
+                  <span className="flex items-center gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={adaptResolution}
+                      disabled={tab.status !== "connected"}
+                      onChange={(e) => handleToggleAdaptResolution(e.target.checked)}
+                      className="setting-check"
+                    />
+                    <span className={tab.status !== "connected" ? "text-slate-500" : ""}>
+                      Çözünürlüğü uyarla
+                    </span>
+                  </span>
+                </label>
+
+                <div className="my-1.5 border-t border-slate-800" />
+
+                {/* Kalite */}
+                <div className="px-2 pt-0.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                  Kalite
+                </div>
+                {(
+                  [
+                    ["auto", "Otomatik (En Yüksek)", "Hıza göre en iyi kalite"],
+                    ["ultra", "Orijinaline uygun", "Kayıpsıza yakın (4:4:4)"],
+                    ["balanced", "Eşitlendi", "Kalite ve hız dengesi"],
+                    ["low_bandwidth", "Hızlı reaksiyon", "En düşük gecikme"],
+                  ] as Array<[QualityPreset, string, string]>
+                ).map(([preset, label, hint]) => {
+                  const selected = tab.quality === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => onChangeQuality(tab.tabId, preset)}
+                      className="w-full px-2 py-1.5 rounded-lg hover:bg-white/[0.07] flex items-center gap-2.5 text-left cursor-pointer"
+                    >
+                      <span
+                        className={`w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0 ${
+                          selected ? "border-sky-400" : "border-slate-500"
+                        }`}
+                      >
+                        {selected && <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />}
+                      </span>
+                      <span className="min-w-0">
+                        <span className="block leading-tight">{label}</span>
+                        <span className="block text-[10px] text-slate-500 leading-tight">
+                          {hint}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+
+                <label className="w-full px-2 py-1.5 mt-0.5 rounded-lg hover:bg-white/[0.07] flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoDetectLink}
+                    onChange={(e) => handleToggleAutoDetectLink(e.target.checked)}
+                    className="setting-check"
+                  />
+                  <span>Bağlantı tipini algıla</span>
+                </label>
+
+                <div className="my-1.5 border-t border-slate-800" />
+
+                {/* İmleç & Kontrol */}
+                <label className="w-full px-2 py-1.5 rounded-lg hover:bg-white/[0.07] flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showRemoteCursor}
+                    onChange={(e) => setShowRemoteCursor(e.target.checked)}
+                    className="setting-check"
+                  />
+                  <span>Diğer fare imlecini göster</span>
+                </label>
+                <label className="w-full px-2 py-1.5 rounded-lg hover:bg-white/[0.07] flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={followRemoteCursor}
+                    onChange={(e) => setFollowRemoteCursor(e.target.checked)}
+                    className="setting-check"
+                  />
+                  <span>Uzaktan imleci takip et</span>
+                </label>
+                <label className="w-full px-2 py-1.5 rounded-lg hover:bg-white/[0.07] flex items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={dragAssist}
+                    onChange={(e) => setDragAssist(e.target.checked)}
+                    className="setting-check"
+                  />
+                  <span>Pencere taşıma yardımı</span>
+                </label>
+              </div>
+            )}
+          </div>
 
           <button
             onClick={() => sendInput({ kind: "send_sas" })}
@@ -290,7 +529,11 @@ export const RemoteView: React.FC<Props> = ({
       {/* Canvas stage */}
       <div
         ref={stageRef}
-        className="flex-1 flex items-center justify-center overflow-hidden bg-slate-950 relative"
+        className={`flex-1 flex bg-slate-950 relative ${
+          viewMode === "original"
+            ? "overflow-auto items-start justify-start"
+            : "overflow-hidden items-center justify-center"
+        }`}
       >
         <canvas
           ref={canvasRef}
@@ -304,7 +547,7 @@ export const RemoteView: React.FC<Props> = ({
           onKeyUp={handleKeyUp}
           onBlur={handleBlur}
           onContextMenu={(e) => e.preventDefault()}
-          style={{ cursor: tab.cursor || "default" }}
+          style={{ cursor: showRemoteCursor ? tab.cursor || "default" : "default" }}
           className={`outline-none touch-none select-none shrink-0 ${
             tab.status === "connected" ? "block" : "hidden"
           }`}

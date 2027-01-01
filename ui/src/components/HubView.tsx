@@ -220,7 +220,6 @@ export const HubView: React.FC<Props> = ({
     { id: "network", label: t.tabNetwork, count: networkPeers.length, dot: onlineCount > 0 },
   ];
 
-  const showInstallRail = !installStatus.running_from_installed;
   const isGreenOnline = Boolean(
     network.server_connected || (network.dht_published && network.online),
   );
@@ -239,28 +238,28 @@ export const HubView: React.FC<Props> = ({
 
   return (
     <div className="flex-1 flex min-h-0 overflow-hidden">
-      {showInstallRail && (
-        <InstallRail
-          installStatus={installStatus}
-          settings={settings}
-          onOpenInstall={onOpenInstall}
-          onLaunchInstalled={onLaunchInstalled}
-          onOpenSettings={onOpenSettings}
-        />
-      )}
-      <div className="hub-canvas flex-1 overflow-y-auto px-6 sm:px-9 py-7">
-      <div className="max-w-[1060px] mx-auto space-y-7">
-        {/* Monolithic Hero Band: This Device + Quick Connect */}
+      <InstallRail
+        installStatus={installStatus}
+        network={network}
+        settings={settings}
+        onOpenInstall={onOpenInstall}
+        onLaunchInstalled={onLaunchInstalled}
+        onOpenDiagnostics={onOpenDiagnostics}
+        onOpenSettings={onOpenSettings}
+      />
+      <div className="hub-canvas flex-1 overflow-y-auto px-5 sm:px-7 py-6">
+      <div className="max-w-[1120px] mx-auto space-y-6">
+        {/* Monolithic Hero Band: This Device + Quick Connect (always shows all 16 digits) */}
         <section
-          className="rounded-2xl p-5 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-center"
+          className="rounded-2xl p-5 sm:p-6 grid grid-cols-1 xl:grid-cols-12 gap-5 items-center"
           style={{
             background: "var(--surface-card)",
             border: "1px solid var(--hairline)",
           }}
         >
           {/* Left: This Device ID & Alias */}
-          <div className="lg:col-span-5 flex flex-col gap-3 min-w-0 lg:pr-5 lg:border-r lg:border-white/[0.06]">
-            <div className="flex items-center justify-between gap-2">
+          <div className="xl:col-span-6 flex flex-col gap-3 min-w-0 xl:pr-5 xl:border-r xl:border-white/[0.06]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400 min-w-0">
                 <span
                   className="w-2 h-2 rounded-full lamp shrink-0"
@@ -325,8 +324,8 @@ export const HubView: React.FC<Props> = ({
               </div>
             )}
 
-            <div className="flex items-center gap-2">
-              <div className="font-mono text-2xl sm:text-[26px] font-bold tracking-[0.08em] text-slate-100 selectable truncate">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="font-mono text-[clamp(1.05rem,1.65vw,1.5rem)] font-bold tracking-[0.04em] text-slate-100 selectable whitespace-nowrap">
                 {identity.device_id_formatted}
               </div>
               <button
@@ -379,7 +378,7 @@ export const HubView: React.FC<Props> = ({
           </div>
 
           {/* Right: Unified Remote Connect Bar */}
-          <form onSubmit={handleSubmit} className="lg:col-span-7 flex flex-col gap-2.5">
+          <form onSubmit={handleSubmit} className="xl:col-span-6 flex flex-col gap-2.5 min-w-0">
             <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
               <span>Uzak Bilgisayara Bağlan</span>
               <span className="font-mono font-normal normal-case tracking-normal text-slate-500">

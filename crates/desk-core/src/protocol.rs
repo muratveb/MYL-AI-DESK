@@ -146,6 +146,14 @@ pub enum ControlMessage {
     SetQuality {
         preset: QualityPreset,
     },
+    AdaptResolution {
+        width: u32,
+        height: u32,
+        restore: bool,
+    },
+    SetAutoDetectLink {
+        enabled: bool,
+    },
     Ping {
         ts_ms: u64,
     },

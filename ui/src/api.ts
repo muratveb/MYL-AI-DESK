@@ -99,6 +99,20 @@ export const api = {
     invoke<void>("select_monitor", { sessionId, index }),
   setSessionQuality: (sessionId: string, preset: QualityPreset) =>
     invoke<void>("set_session_quality", { sessionId, preset }),
+  adaptRemoteResolution: (
+    sessionId: string,
+    width: number,
+    height: number,
+    restore: boolean,
+  ) =>
+    invoke<void>("adapt_remote_resolution", {
+      sessionId,
+      width,
+      height,
+      restore,
+    }),
+  setAutoDetectLink: (sessionId: string, enabled: boolean) =>
+    invoke<void>("set_auto_detect_link", { sessionId, enabled }),
   syncClipboard: (sessionId: string, text: string) =>
     invoke<void>("sync_clipboard", { sessionId, text }),
   respondIncoming: (

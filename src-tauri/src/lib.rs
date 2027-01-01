@@ -34,7 +34,9 @@ fn show_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
+        let _ = win.set_always_on_top(true);
         let _ = win.set_focus();
+        let _ = win.set_always_on_top(false);
     }
 }
 
@@ -93,21 +95,50 @@ fn trim_working_set_hint() {
 mod single_instance {
     use std::sync::atomic::{AtomicIsize, Ordering};
     use tauri::AppHandle;
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HLOCAL, LocalFree,
+    };
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows::Win32::System::Threading::{
         CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
         WaitForSingleObject,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
     use windows::core::PCWSTR;
 
+    // Cross-integrity DACL so elevated (Program Files) and non-elevated launches always share the lock.
     const SINGLE_INSTANCE_MUTEX: &str = "Local\\MYL-AI-DESK-SingleInstance-v1";
     const SHOW_WINDOW_EVENT: &str = "Local\\MYL-AI-DESK-ShowWindow-v1";
+    const CROSS_INTEGRITY_SDDL: &str =
+        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)S:(ML;;NW;;;ME)";
 
     static MUTEX_HANDLE: AtomicIsize = AtomicIsize::new(0);
     static EVENT_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn bring_existing_window_to_front() {
+        unsafe {
+            let event_name = to_wide_null(SHOW_WINDOW_EVENT);
+            if let Ok(h_ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_name.as_ptr())) {
+                let _ = SetEvent(h_ev);
+                let _ = CloseHandle(h_ev);
+            }
+            let title = to_wide_null("MYL AI DESK");
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
+                && !hwnd.is_invalid()
+            {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
     }
 
     pub fn acquire(start_minimized: bool) -> bool {
@@ -121,24 +152,55 @@ mod single_instance {
         unsafe {
             let mutex_name = to_wide_null(SINGLE_INSTANCE_MUTEX);
             let event_name = to_wide_null(SHOW_WINDOW_EVENT);
-            let h_mutex = match CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr())) {
+            let sddl = to_wide_null(CROSS_INTEGRITY_SDDL);
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            let sd_ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .is_ok();
+            let sa = if sd_ok {
+                Some(SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: sd.0,
+                    bInheritHandle: false.into(),
+                })
+            } else {
+                None
+            };
+            let sa_ptr = sa.as_ref().map(|s| s as *const SECURITY_ATTRIBUTES);
+
+            let h_mutex = match CreateMutexW(sa_ptr, true, PCWSTR(mutex_name.as_ptr())) {
                 Ok(h) => h,
-                Err(_) => return true,
+                Err(_) => {
+                    // ERROR_ACCESS_DENIED means an elevated instance already owns the mutex!
+                    if sd_ok && !sd.0.is_null() {
+                        let _ = LocalFree(Some(HLOCAL(sd.0)));
+                    }
+                    if !start_minimized {
+                        bring_existing_window_to_front();
+                    }
+                    return false;
+                }
             };
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(h_mutex);
-                if !start_minimized
-                    && let Ok(h_ev) =
-                        OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_name.as_ptr()))
-                {
-                    let _ = SetEvent(h_ev);
-                    let _ = CloseHandle(h_ev);
+                if sd_ok && !sd.0.is_null() {
+                    let _ = LocalFree(Some(HLOCAL(sd.0)));
+                }
+                if !start_minimized {
+                    bring_existing_window_to_front();
                 }
                 return false;
             }
             MUTEX_HANDLE.store(h_mutex.0 as isize, Ordering::SeqCst);
-            if let Ok(h_ev) = CreateEventW(None, false, false, PCWSTR(event_name.as_ptr())) {
+            if let Ok(h_ev) = CreateEventW(sa_ptr, false, false, PCWSTR(event_name.as_ptr())) {
                 EVENT_HANDLE.store(h_ev.0 as isize, Ordering::SeqCst);
+            }
+            if sd_ok && !sd.0.is_null() {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
             }
             true
         }
@@ -196,7 +258,62 @@ fn acquire_single_instance(start_minimized: bool) -> bool {
     single_instance::acquire(start_minimized)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod mac_single_instance {
+    use std::fs::{self, File, OpenOptions};
+    use std::os::unix::io::AsRawFd;
+    use std::sync::Mutex;
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    static LOCK_FILE: Mutex<Option<File>> = Mutex::new(None);
+
+    pub fn acquire(start_minimized: bool) -> bool {
+        if std::env::args()
+            .skip(1)
+            .any(|a| a == "--data-dir" || a.starts_with("--data-dir="))
+        {
+            return true;
+        }
+        let dir = super::default_data_dir();
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join(".instance.lock");
+        let Ok(file) = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+        else {
+            return true;
+        };
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc != 0 {
+            if !start_minimized {
+                let _ = std::process::Command::new("/usr/bin/open")
+                    .args(["-a", "MYL AI DESK"])
+                    .spawn();
+            }
+            return false;
+        }
+        if let Ok(mut guard) = LOCK_FILE.lock() {
+            *guard = Some(file);
+        }
+        true
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn acquire_single_instance(start_minimized: bool) -> bool {
+    mac_single_instance::acquire(start_minimized)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn acquire_single_instance(_start_minimized: bool) -> bool {
     true
 }
@@ -463,6 +580,8 @@ pub fn run() {
             commands::send_input,
             commands::select_monitor,
             commands::set_session_quality,
+            commands::adapt_remote_resolution,
+            commands::set_auto_detect_link,
             commands::sync_clipboard,
             commands::respond_incoming,
             commands::disconnect_host_session,

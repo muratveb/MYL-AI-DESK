@@ -112,6 +112,19 @@ pub trait ScreenCapturer: Send {
     fn cursor_css_shape(&self) -> Option<&'static str> {
         None
     }
+
+    /// Temporarily adapts the selected monitor's resolution close to `(width, height)`.
+    fn adapt_resolution(
+        &mut self,
+        _monitor_index: usize,
+        _width: u32,
+        _height: u32,
+    ) -> Result<(), CaptureError> {
+        Ok(())
+    }
+
+    /// Restores any previously adapted monitor resolution back to its original setting.
+    fn restore_resolution(&mut self) {}
 }
 
 pub fn create_capturer() -> Box<dyn ScreenCapturer> {
