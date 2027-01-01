@@ -41,7 +41,7 @@ export const StatusBar: React.FC<Props> = ({
 
   return (
     <footer
-      className="h-7 px-3.5 grid grid-cols-3 items-center gap-2 text-[10px] text-slate-400 shrink-0 font-mono"
+      className="h-8 px-3.5 grid grid-cols-3 items-center gap-2 text-[10px] text-slate-400 shrink-0 font-mono"
       style={{
         background: "var(--surface-chrome)",
         borderTop: "1px solid var(--hairline)",
@@ -81,20 +81,29 @@ export const StatusBar: React.FC<Props> = ({
         )}
       </div>
 
-      {/* Centered Branding Footer */}
-      <div className="flex items-center justify-center gap-2 whitespace-nowrap text-[10.5px] font-medium tracking-wide">
-        <button
-          type="button"
-          onClick={() => void api.openExternalUrl("https://www.muratyalcin.com.tr")}
-          title="https://www.muratyalcin.com.tr"
-          className="cursor-pointer text-sky-400 hover:text-sky-300 transition-colors"
-        >
-          Powered By Murat Yalçın
-        </button>
-        <span className="text-slate-600 select-none">|</span>
-        <span className="text-slate-300 font-medium">
-          MYL AI Desk v{appVersion}
-        </span>
+      {/* Centered Modern Glass Branding Pill */}
+      <div className="flex items-center justify-center whitespace-nowrap font-sans">
+        <div className="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-full bg-slate-900/80 border border-slate-700/60 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
+          <button
+            type="button"
+            onClick={() => void api.openExternalUrl("https://www.muratyalcin.com.tr")}
+            title="https://www.muratyalcin.com.tr"
+            className="group inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.85)] shrink-0" />
+            <span className="text-[10px] text-slate-400 font-normal">Powered by</span>
+            <span className="text-[10.5px] font-semibold bg-gradient-to-r from-sky-300 to-cyan-200 bg-clip-text text-transparent group-hover:brightness-125 transition-all">
+              Murat Yalçın
+            </span>
+          </button>
+          <span className="w-px h-3 bg-slate-700/80 select-none" aria-hidden="true" />
+          <span className="text-[10px] font-semibold tracking-wider text-slate-200">
+            MYL AI DESK
+          </span>
+          <span className="px-1.5 py-[1px] rounded-full bg-sky-500/15 border border-sky-400/30 text-sky-300 font-mono text-[9.5px] font-semibold leading-none">
+            v{appVersion}
+          </span>
+        </div>
       </div>
 
       <div className="flex items-center justify-end gap-3 shrink-0">

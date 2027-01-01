@@ -3,6 +3,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+const SUPABASE_ALIAS_FN_URL: &str =
+    "https://ntjgrmuuezjrlbmsmmuw.supabase.co/functions/v1/alias-service";
+const SUPABASE_PUBLISHABLE_KEY: &str =
+    "sb_publishable__bbIDhr2z0FVd4ysKDw9Pw_KojffhCK";
+
 pub fn http_client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
@@ -119,6 +124,23 @@ pub fn current_os_name() -> &'static str {
 }
 
 pub async fn check_alias(registry_url: &str, name: &str, device_id: &str) -> AliasCheckResult {
+    // 1. Primary: live Supabase Edge Function (`alias-service`)
+    if let Ok(sb_url) = reqwest::Url::parse_with_params(
+        &format!("{SUPABASE_ALIAS_FN_URL}/check"),
+        &[("name", name), ("device_id", device_id)],
+    ) && let Ok(r) = http_client()
+        .get(sb_url)
+        .header("apikey", SUPABASE_PUBLISHABLE_KEY)
+        .send()
+        .await
+        && r.status().is_success()
+        && let Ok(mut data) = r.json::<AliasCheckResult>().await
+    {
+        data.server_reachable = true;
+        return data;
+    }
+
+    // 2. Fallback: configured cPanel / local registry server
     let b = base(registry_url);
     if b.is_empty() {
         return AliasCheckResult {
@@ -183,21 +205,49 @@ pub async fn claim_alias(
     endpoint_id: &str,
     hostname: &str,
 ) -> Result<ClaimAliasResult, String> {
+    let payload = serde_json::json!({
+        "alias": alias,
+        "email": email,
+        "device_id": device_id,
+        "endpoint_id": endpoint_id,
+        "hostname": hostname,
+        "os": current_os_name(),
+        "app_version": env!("CARGO_PKG_VERSION"),
+    });
+
+    // 1. Primary: live Supabase Edge Function (`alias-service`)
+    match http_client()
+        .post(format!("{SUPABASE_ALIAS_FN_URL}/claim"))
+        .header("apikey", SUPABASE_PUBLISHABLE_KEY)
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            if resp.status().is_success() {
+                return resp
+                    .json::<ClaimAliasResult>()
+                    .await
+                    .map_err(|e| format!("Supabase yanıtı okunamadı: {e}"));
+            }
+            let err_val: serde_json::Value = resp.json().await.unwrap_or_default();
+            return Err(err_val["error"]
+                .as_str()
+                .unwrap_or("Takma ad kaydedilemedi.")
+                .to_string());
+        }
+        Err(_) => {
+            // Network unreachable -> fall back to configured registry_url below.
+        }
+    }
+
     let b = base(registry_url);
     if b.is_empty() {
         return Err("Kayıt sunucusu adresi ayarlı değil.".into());
     }
     let resp = http_client()
         .post(format!("{b}/api/v1/aliases/claim"))
-        .json(&serde_json::json!({
-            "alias": alias,
-            "email": email,
-            "device_id": device_id,
-            "endpoint_id": endpoint_id,
-            "hostname": hostname,
-            "os": current_os_name(),
-            "app_version": env!("CARGO_PKG_VERSION"),
-        }))
+        .json(&payload)
         .send()
         .await
         .map_err(|_| "Kayıt sunucusuna bağlanılamadı. Sunucunun çalıştığından emin olun.".to_string())?;
@@ -219,17 +269,43 @@ pub async fn request_alias_recovery(
     email: &str,
     recovery_key: &str,
 ) -> Result<RecoveryChallengeResult, String> {
+    let payload = serde_json::json!({
+        "alias": alias,
+        "email": email,
+        "recovery_key": recovery_key,
+    });
+
+    // 1. Primary: live Supabase Edge Function (`alias-service`)
+    match http_client()
+        .post(format!("{SUPABASE_ALIAS_FN_URL}/recover/request"))
+        .header("apikey", SUPABASE_PUBLISHABLE_KEY)
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            if resp.status().is_success() {
+                return resp
+                    .json::<RecoveryChallengeResult>()
+                    .await
+                    .map_err(|e| format!("Supabase yanıtı okunamadı: {e}"));
+            }
+            let err_val: serde_json::Value = resp.json().await.unwrap_or_default();
+            return Err(err_val["error"]
+                .as_str()
+                .unwrap_or("Kurtarma doğrulaması başlatılamadı.")
+                .to_string());
+        }
+        Err(_) => {}
+    }
+
     let b = base(registry_url);
     if b.is_empty() {
         return Err("Kayıt sunucusu adresi ayarlı değil.".into());
     }
     let resp = http_client()
         .post(format!("{b}/api/v1/aliases/recover/request"))
-        .json(&serde_json::json!({
-            "alias": alias,
-            "email": email,
-            "recovery_key": recovery_key,
-        }))
+        .json(&payload)
         .send()
         .await
         .map_err(|_| "Kayıt sunucusuna bağlanılamadı.".to_string())?;
@@ -253,19 +329,45 @@ pub async fn confirm_alias_recovery(
     new_device_id: &str,
     restore_original_device_id: bool,
 ) -> Result<RecoverAliasResult, String> {
+    let payload = serde_json::json!({
+        "challenge_id": challenge_id,
+        "otp_code": otp_code,
+        "new_endpoint_id": new_endpoint_id,
+        "new_device_id": new_device_id,
+        "restore_original_device_id": restore_original_device_id,
+    });
+
+    // 1. Primary: live Supabase Edge Function (`alias-service`)
+    match http_client()
+        .post(format!("{SUPABASE_ALIAS_FN_URL}/recover/confirm"))
+        .header("apikey", SUPABASE_PUBLISHABLE_KEY)
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            if resp.status().is_success() {
+                return resp
+                    .json::<RecoverAliasResult>()
+                    .await
+                    .map_err(|e| format!("Supabase yanıtı okunamadı: {e}"));
+            }
+            let err_val: serde_json::Value = resp.json().await.unwrap_or_default();
+            return Err(err_val["error"]
+                .as_str()
+                .unwrap_or("Doğrulama kodu onaylanamadı.")
+                .to_string());
+        }
+        Err(_) => {}
+    }
+
     let b = base(registry_url);
     if b.is_empty() {
         return Err("Kayıt sunucusu adresi ayarlı değil.".into());
     }
     let resp = http_client()
         .post(format!("{b}/api/v1/aliases/recover/confirm"))
-        .json(&serde_json::json!({
-            "challenge_id": challenge_id,
-            "otp_code": otp_code,
-            "new_endpoint_id": new_endpoint_id,
-            "new_device_id": new_device_id,
-            "restore_original_device_id": restore_original_device_id,
-        }))
+        .json(&payload)
         .send()
         .await
         .map_err(|_| "Kayıt sunucusuna bağlanılamadı.".to_string())?;
@@ -282,12 +384,28 @@ pub async fn confirm_alias_recovery(
 }
 
 pub async fn resolve_target(registry_url: &str, target: &str) -> Option<RegistryResolvedPeer> {
+    let trimmed = target.trim();
     let b = base(registry_url);
-    if b.is_empty() {
-        return None;
+    if !b.is_empty()
+        && let Ok(resp) = http_client()
+            .get(format!("{b}/api/v1/resolve/{trimmed}"))
+            .send()
+            .await
+        && resp.status().is_success()
+        && let Ok(peer) = resp.json::<RegistryResolvedPeer>().await
+    {
+        return Some(peer);
     }
+
+    // Fallback: resolve aliases/devices stored in Supabase (`alias-service`)
+    let sb_url = reqwest::Url::parse_with_params(
+        &format!("{SUPABASE_ALIAS_FN_URL}/resolve"),
+        &[("target", trimmed)],
+    )
+    .ok()?;
     let resp = http_client()
-        .get(format!("{b}/api/v1/resolve/{}", target.trim()))
+        .get(sb_url)
+        .header("apikey", SUPABASE_PUBLISHABLE_KEY)
         .send()
         .await
         .ok()?;

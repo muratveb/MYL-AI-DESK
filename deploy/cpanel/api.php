@@ -565,7 +565,7 @@ function send_utf8_mail(string $to, string $subject, string $body, string $kind)
         'Content-Transfer-Encoding: 8bit',
     ]);
     $encodedSubject = '=?UTF-8?B?' . base64_encode($subject) . '?=';
-    $ok = @mail($to, $encodedSubject, $body, $headers);
+    $ok = function_exists('mail') ? @mail($to, $encodedSubject, $body, $headers) : false;
     $status = $ok ? 'sent' : 'failed';
     $now = now_ms();
     if ($USE_SB) {

@@ -220,10 +220,12 @@ export const AliasModal: React.FC<{
             {claimedKey.mailMode === "local_outbox"
               ? `✓ Yerel test modu: Kurtarma e-postası Admin Paneli → E-posta Kayıtları sekmesine düştü (${claimedKey.email}).`
               : claimedKey.mailMode === "p2p_offline"
-                ? `✓ P2P/DHT çevrimdışı modu: İsmiz global DHT ağına yayınlandı. Merkezi sunucu çevrimdışı olduğu için e-posta gönderilemedi — lütfen bu anahtarı kopyalayın veya PDF olarak indirin.`
-                : claimedKey.mailSent
-                  ? `✓ Kurtarma bilgisi ${claimedKey.email} adresine gönderildi.`
-                  : `⚠ E-posta gönderimi başarısız oldu; lütfen aşağıdaki PDF'i indirin.`}
+                ? `✓ P2P/DHT çevrimdışı modu: İsminiz global DHT ağına yayınlandı. Merkezi sunucu çevrimdışı olduğu için e-posta gönderilemedi — lütfen bu anahtarı kopyalayın veya PDF olarak indirin.`
+                : claimedKey.mailMode === "supabase_outbox"
+                  ? `✓ Takma adınız Supabase'e kaydedildi. Supabase dahili mail limiti nedeniyle e-posta outbox'a alındı (${claimedKey.email}) — lütfen aşağıdaki PDF'i indirin veya kodu kopyalayın.`
+                  : claimedKey.mailSent
+                    ? `✓ Kurtarma bilgisi Supabase üzerinden ${claimedKey.email} adresine gönderildi.`
+                    : `⚠ E-posta gönderimi başarısız oldu; lütfen aşağıdaki PDF'i indirin.`}
           </div>
 
           <div className="bg-slate-950 border border-white/10 rounded-xl p-4 space-y-2">
@@ -1065,7 +1067,7 @@ export const SettingsModal: React.FC<{
                 <div className="text-slate-200 font-medium">
                   MYL AI DESK{" "}
                   <span className="font-mono text-sky-300">
-                    v{updateInfo?.current_version ?? "0.2.28"}
+                    v{updateInfo?.current_version ?? "0.2.29"}
                   </span>
                 </div>
                 <div className="text-[11px] text-slate-500 mt-0.5">
