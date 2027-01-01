@@ -796,32 +796,32 @@ pub async fn sync_clipboard_files_to_session(
 // Screenshot, Screen Recording, Restart & File Explorer Helpers
 // ============================================================================
 
-fn user_media_dir(kind: &str) -> PathBuf {
+pub fn myl_ai_desk_pictures_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        if let Some(up) = std::env::var_os("USERPROFILE") {
-            let base = PathBuf::from(up);
-            let preferred = base.join(kind);
-            if preferred.is_dir() {
-                return preferred.join("MYL AI DESK");
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{
+            FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+        };
+        if let Ok(pwstr) =
+            unsafe { SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None) }
+        {
+            let resolved = unsafe { pwstr.to_string() }.unwrap_or_default();
+            unsafe {
+                CoTaskMemFree(Some(pwstr.0 as *const _));
             }
-            return base.join("Desktop").join("MYL AI DESK");
+            if !resolved.trim().is_empty() {
+                return PathBuf::from(resolved).join("MYL AI DESK");
+            }
+        }
+        if let Some(up) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(up).join("Pictures").join("MYL AI DESK");
         }
     }
     #[cfg(not(windows))]
     {
         if let Some(home) = std::env::var_os("HOME") {
-            let base = PathBuf::from(home);
-            let folder = if kind == "Pictures" {
-                "Pictures"
-            } else {
-                "Movies"
-            };
-            let preferred = base.join(folder);
-            if preferred.is_dir() {
-                return preferred.join("MYL AI DESK");
-            }
-            return base.join("Desktop").join("MYL AI DESK");
+            return PathBuf::from(home).join("Pictures").join("MYL AI DESK");
         }
     }
     PathBuf::from("MYL AI DESK")
@@ -831,7 +831,7 @@ pub fn save_screenshot_png(peer_label: &str, png_bytes: &[u8]) -> Result<String,
     if png_bytes.is_empty() || png_bytes.len() > 30 * 1024 * 1024 {
         return Err("Geçersiz ekran görüntüsü boyutu.".into());
     }
-    let dir = user_media_dir("Pictures");
+    let dir = myl_ai_desk_pictures_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Klasör oluşturulamadı: {e}"))?;
     let name = format!(
         "MYL-AI-DESK_{}_{}.png",
@@ -849,8 +849,8 @@ pub fn create_recording_file(peer_label: &str, ext: &str) -> Result<(File, PathB
         "webm" => "webm",
         _ => "webm",
     };
-    let dir = user_media_dir("Videos");
-    fs::create_dir_all(&dir).map_err(|e| format!("Video klasörü oluşturulamadı: {e}"))?;
+    let dir = myl_ai_desk_pictures_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Kayıt klasörü oluşturulamadı: {e}"))?;
     let name = format!(
         "MYL-AI-DESK_{}_{}.{}",
         sanitize_label(peer_label),
@@ -869,10 +869,18 @@ pub fn open_path_in_explorer(path: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{}", p.display()))
-            .spawn()
-            .map_err(|e| format!("Klasör açılamadı: {e}"))?;
+        use std::os::windows::process::CommandExt;
+        if p.is_file() {
+            std::process::Command::new("explorer.exe")
+                .raw_arg(format!("/select,\"{}\"", p.display()))
+                .spawn()
+                .map_err(|e| format!("Klasör açılamadı: {e}"))?;
+        } else {
+            std::process::Command::new("explorer.exe")
+                .arg(p)
+                .spawn()
+                .map_err(|e| format!("Klasör açılamadı: {e}"))?;
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -898,18 +906,38 @@ pub fn perform_local_restart() -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = std::process::Command::new("shutdown.exe")
-            .args(["/r", "/t", "3", "/c", "MYL AI DESK uzaktan yeniden baslatma"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        if let Ok(o) = out
-            && o.status.success()
-        {
-            return Ok(());
-        }
-        // Fallback via LocalSystem service helper if user lacks shutdown privilege.
+        // First try via MYLAIDeskService (LocalSystem with SeShutdownPrivilege + /f).
         let mut pipe = desk_core::secure_desktop::SecurePipeClient::new();
-        pipe.request_reboot()
+        let pipe_err = match pipe.request_reboot() {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        // Fallback: run shutdown.exe directly with /f so open apps cannot block reboot.
+        match std::process::Command::new("shutdown.exe")
+            .args([
+                "/r",
+                "/f",
+                "/t",
+                "2",
+                "/c",
+                "MYL AI DESK uzaktan yeniden baslatma",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                Err(format!(
+                    "Bilgisayar yeniden başlatılamadı ({detail}; servis: {pipe_err})"
+                ))
+            }
+            Err(e) => Err(format!(
+                "shutdown.exe çalıştırılamadı ({e}; servis: {pipe_err})"
+            )),
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -962,5 +990,16 @@ mod tests {
         assert!(ready.auto_paste);
         assert_eq!(fs::read(&ready.paths[0]).unwrap(), data);
         let _ = fs::remove_dir_all(staging_root_dir().join(batch));
+    }
+
+    #[test]
+    fn pictures_dir_ends_with_myl_ai_desk() {
+        let dir = myl_ai_desk_pictures_dir();
+        assert_eq!(
+            dir.file_name().and_then(|s| s.to_str()),
+            Some("MYL AI DESK")
+        );
+        #[cfg(windows)]
+        assert!(dir.is_absolute());
     }
 }

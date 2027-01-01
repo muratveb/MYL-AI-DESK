@@ -260,6 +260,13 @@ export interface UpdateProgress {
   message: string;
 }
 
+export interface RemoteActionResultEvent {
+  session_id: string;
+  action: string;
+  ok: boolean;
+  message: string;
+}
+
 export interface BootstrapState {
   app_version: string;
   identity: IdentityView;

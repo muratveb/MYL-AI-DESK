@@ -1357,6 +1357,11 @@ pub async fn finish_recording_file(
     if let Some((mut file, path)) = entry {
         let _ = file.flush();
         drop(file);
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if size < 512 {
+            let _ = std::fs::remove_file(&path);
+            return Err("Ekran kaydı boş oluştu (0 kare). Lütfen tekrar deneyin.".into());
+        }
         Ok(path.display().to_string())
     } else {
         Err("Aktif kayıt bulunamadı.".into())

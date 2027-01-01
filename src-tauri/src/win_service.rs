@@ -55,8 +55,100 @@ const MAX_CAPTURE_MONITOR: u32 = 16;
 const MAX_INPUT_PAYLOAD: usize = 64 * 1024;
 const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)";
 const SEND_SAS_EVENT: &str = "Global\\MYL-AI-DESK-SendSAS-v1";
-const SAS_EVENT_SDDL: &str = "D:(A;;GA;;;SY)";
+const REBOOT_EVENT: &str = "Global\\MYL-AI-DESK-Reboot-v1";
+const SAS_EVENT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)";
 const MAX_SVC_LOG_BYTES: u64 = 256 * 1024;
+
+fn ensure_software_sas_policy() {
+    let _ = hidden_cmd("reg.exe")
+        .args([
+            "add",
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+            "/v",
+            "SoftwareSASGeneration",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            "3",
+            "/f",
+        ])
+        .output();
+}
+
+fn run_system_reboot_cmd(origin: &str) -> Result<(), String> {
+    enable_privilege("SeShutdownPrivilege");
+    match hidden_cmd("shutdown.exe")
+        .args([
+            "/r",
+            "/f",
+            "/t",
+            "2",
+            "/d",
+            "p:0:0",
+            "/c",
+            "MYL AI DESK uzaktan yeniden baslatma",
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            log_svc(&format!("{origin} shutdown.exe succeeded"));
+            Ok(())
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            let msg = format!("Yeniden başlatma başarısız (kod {:?}): {detail}", out.status.code());
+            log_svc(&format!("{origin} {msg}"));
+            Err(msg)
+        }
+        Err(e) => {
+            let msg = format!("shutdown.exe hatası: {e}");
+            log_svc(&format!("{origin} {msg}"));
+            Err(msg)
+        }
+    }
+}
+
+fn create_system_event(name: &str) -> isize {
+    unsafe {
+        let ev_name = to_wide_null(name);
+        let sddl = to_wide_null(SAS_EVENT_SDDL);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let sd_ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .is_ok();
+        let sa = if sd_ok {
+            Some(SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: false.into(),
+            })
+        } else {
+            None
+        };
+        let h_ev = CreateEventW(
+            sa.as_ref().map(|s| s as *const SECURITY_ATTRIBUTES),
+            false,
+            false,
+            PCWSTR(ev_name.as_ptr()),
+        );
+        if sd_ok && !sd.0.is_null() {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        match h_ev {
+            Ok(h) => h.0 as isize,
+            Err(e) => {
+                log_svc(&format!("failed to create event {name}: {e}"));
+                0
+            }
+        }
+    }
+}
 
 static SERVICE_STOP: AtomicBool = AtomicBool::new(false);
 static SERVICE_STATUS_HANDLE_RAW: AtomicIsize = AtomicIsize::new(0);
@@ -154,19 +246,7 @@ pub fn stop_and_delete_service() {
 /// can capture & control the `Winlogon` Lock Screen / PIN / UAC Secure Desktop.
 pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
     // Enable SoftwareSASGeneration=3 so SendSAS works for Ctrl+Alt+Del from LocalSystem service & apps.
-    let _ = hidden_cmd("reg.exe")
-        .args([
-            "add",
-            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
-            "/v",
-            "SoftwareSASGeneration",
-            "/t",
-            "REG_DWORD",
-            "/d",
-            "3",
-            "/f",
-        ])
-        .output();
+    ensure_software_sas_policy();
 
     stop_service();
 
@@ -428,6 +508,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     enable_privilege("SeTcbPrivilege");
     enable_privilege("SeAssignPrimaryTokenPrivilege");
     enable_privilege("SeIncreaseQuotaPrivilege");
+    enable_privilege("SeShutdownPrivilege");
 
     report_service_status(
         SERVICE_RUNNING.0,
@@ -436,41 +517,12 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
         0,
     );
     log_svc("service_main RUNNING");
+    ensure_software_sas_policy();
 
-    // Create a Session 0 SYSTEM-only event so `--desktop-helper` (Session 1) can trigger
-    // `sas.dll!SendSAS(FALSE)` directly inside the Session 0 SCM service process (Windows requirement).
-    let sas_event_raw = unsafe {
-        let ev_name = to_wide_null(SEND_SAS_EVENT);
-        let sddl = to_wide_null(SAS_EVENT_SDDL);
-        let mut sd = PSECURITY_DESCRIPTOR::default();
-        let sd_ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            PCWSTR(sddl.as_ptr()),
-            SDDL_REVISION_1,
-            &mut sd,
-            None,
-        )
-        .is_ok();
-        let sa = if sd_ok {
-            Some(SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd.0,
-                bInheritHandle: false.into(),
-            })
-        } else {
-            None
-        };
-        let h_ev = CreateEventW(
-            sa.as_ref().map(|s| s as *const SECURITY_ATTRIBUTES),
-            false,
-            false,
-            PCWSTR(ev_name.as_ptr()),
-        )
-        .ok();
-        if sd_ok && !sd.0.is_null() {
-            let _ = LocalFree(Some(HLOCAL(sd.0)));
-        }
-        h_ev.map(|h| h.0 as isize).unwrap_or(0)
-    };
+    // Create Session 0 SYSTEM-only events so `--desktop-helper` (Session 1) can trigger
+    // `sas.dll!SendSAS(FALSE)` and forced reboot directly inside the Session 0 SCM service process.
+    let sas_event_raw = create_system_event(SEND_SAS_EVENT);
+    let reboot_event_raw = create_system_event(REBOOT_EVENT);
 
     let sas_thread = if sas_event_raw != 0 {
         Some(std::thread::spawn(move || {
@@ -481,6 +533,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
                     break;
                 }
                 if wait == WAIT_OBJECT_0 {
+                    ensure_software_sas_policy();
                     match send_sas_local() {
                         Ok(()) => log_svc("Session 0 SendSAS(FALSE) fired"),
                         Err(e) => log_svc(&format!("Session 0 SendSAS failed: {e}")),
@@ -492,7 +545,26 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
             }
         }))
     } else {
-        log_svc("failed to create SEND_SAS_EVENT");
+        None
+    };
+
+    let reboot_thread = if reboot_event_raw != 0 {
+        Some(std::thread::spawn(move || {
+            let h_ev = HANDLE(reboot_event_raw as *mut _);
+            while !SERVICE_STOP.load(Ordering::SeqCst) {
+                let wait = unsafe { WaitForSingleObject(h_ev, 1000) };
+                if SERVICE_STOP.load(Ordering::SeqCst) {
+                    break;
+                }
+                if wait == WAIT_OBJECT_0 {
+                    let _ = run_system_reboot_cmd("Session 0");
+                }
+            }
+            unsafe {
+                let _ = CloseHandle(h_ev);
+            }
+        }))
+    } else {
         None
     };
 
@@ -523,6 +595,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
         old.terminate();
     }
     if let Some(th) = sas_thread {
+        let _ = th.join();
+    }
+    if let Some(th) = reboot_thread {
         let _ = th.join();
     }
     log_svc("service_main STOPPED");
@@ -708,14 +783,19 @@ fn serve_pipe_client(pipe_raw: isize) {
                 // Signal the Session 0 SCM service to invoke SendSAS(FALSE) reliably.
                 let signaled = unsafe {
                     let ev_name = to_wide_null(SEND_SAS_EVENT);
-                    if let Ok(h_ev) =
-                        OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(ev_name.as_ptr()))
-                    {
-                        let ok = SetEvent(h_ev).is_ok();
-                        let _ = CloseHandle(h_ev);
-                        ok
-                    } else {
-                        false
+                    match OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(ev_name.as_ptr())) {
+                        Ok(h_ev) => {
+                            let ok = SetEvent(h_ev).is_ok();
+                            if !ok {
+                                log_svc(&format!("helper SetEvent SEND_SAS_EVENT failed: {:?}", GetLastError()));
+                            }
+                            let _ = CloseHandle(h_ev);
+                            ok
+                        }
+                        Err(e) => {
+                            log_svc(&format!("helper failed to open SEND_SAS_EVENT: {e} (gle={:?})", GetLastError()));
+                            false
+                        }
                     }
                 };
                 if signaled {
@@ -723,43 +803,44 @@ fn serve_pipe_client(pipe_raw: isize) {
                     if pipe_write_all(pipe, &[RESP_OK]).is_err() {
                         break;
                     }
+                } else if pipe_write_err(
+                    pipe,
+                    "Session 0 SAS olayı tetiklenemedi (MYLAIDeskService servisini yeniden başlatın).",
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+            OP_REBOOT => {
+                log_svc("helper received OP_REBOOT");
+                let signaled = unsafe {
+                    let ev_name = to_wide_null(REBOOT_EVENT);
+                    match OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(ev_name.as_ptr())) {
+                        Ok(h_ev) => {
+                            let ok = SetEvent(h_ev).is_ok();
+                            let _ = CloseHandle(h_ev);
+                            ok
+                        }
+                        Err(_) => false,
+                    }
+                };
+                if signaled {
+                    log_svc("helper signaled Session 0 Reboot");
+                    if pipe_write_all(pipe, &[RESP_OK]).is_err() {
+                        break;
+                    }
                 } else {
-                    match send_sas_local() {
+                    match run_system_reboot_cmd("helper") {
                         Ok(()) => {
                             if pipe_write_all(pipe, &[RESP_OK]).is_err() {
                                 break;
                             }
                         }
-                        Err(e) => {
-                            if pipe_write_err(pipe, &e).is_err() {
+                        Err(msg) => {
+                            if pipe_write_err(pipe, &msg).is_err() {
                                 break;
                             }
-                        }
-                    }
-                }
-            }
-            OP_REBOOT => {
-                log_svc("helper received OP_REBOOT");
-                let res = hidden_cmd("shutdown.exe")
-                    .args(["/r", "/t", "3", "/c", "MYL AI DESK uzaktan yeniden baslatma"])
-                    .output();
-                match res {
-                    Ok(out) if out.status.success() => {
-                        if pipe_write_all(pipe, &[RESP_OK]).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(out) => {
-                        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        if pipe_write_err(pipe, &format!("Yeniden başlatma başarısız: {msg}"))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        if pipe_write_err(pipe, &format!("shutdown.exe hatası: {e}")).is_err() {
-                            break;
                         }
                     }
                 }
@@ -778,6 +859,7 @@ fn serve_pipe_client(pipe_raw: isize) {
 }
 
 pub fn run_desktop_helper() -> i32 {
+    enable_privilege("SeShutdownPrivilege");
     let expected_exe = match std::env::current_exe() {
         Ok(p) => normalize_path_cmp(&p.to_string_lossy()),
         Err(_) => return 1,

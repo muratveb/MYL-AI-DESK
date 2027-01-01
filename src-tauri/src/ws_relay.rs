@@ -693,12 +693,14 @@ pub async fn try_run_ws_host_session(
                 ControlMessage::Input(ev) => {
                     if permissions.allow_input {
                         last_input_at_ms.store(now_ms(), Ordering::Relaxed);
+                        let is_sas = matches!(ev, InputEvent::SendSas);
                         if let InputEvent::MouseButton { down, .. } = ev {
                             mouse_down.store(down, Ordering::Relaxed);
                         }
                         let is_drag_move = matches!(ev, InputEvent::MouseMove { .. })
                             && mouse_down.load(Ordering::Relaxed);
-                        let wake = is_drag_move
+                        let wake = is_sas
+                            || is_drag_move
                             || matches!(
                                 ev,
                                 InputEvent::MouseButton { .. }
@@ -706,7 +708,23 @@ pub async fn try_run_ws_host_session(
                                     | InputEvent::MouseWheel { .. }
                             );
                         let bounds = *active_bounds.read().await;
-                        let _ = injector.inject(&ev, bounds);
+                        let res = injector.inject(&ev, bounds);
+                        if is_sas {
+                            let (ok, message) = match res {
+                                Ok(()) => (true, "Ctrl + Alt + Delete uygulandı.".into()),
+                                Err(e) => (false, e.to_string()),
+                            };
+                            let ack = CtrlBatchPayload {
+                                msgs: vec![ControlMessage::ActionResult {
+                                    action: "send_sas".into(),
+                                    ok,
+                                    message,
+                                }],
+                            };
+                            let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "sas");
+                            let mut s = ctrl_sink.lock().await;
+                            let _ = s.send(Message::Text(pkt.into())).await;
+                        }
                         if wake {
                             input_wake.notify_one();
                         }
@@ -738,11 +756,48 @@ pub async fn try_run_ws_host_session(
                 }
                 ControlMessage::RemoteRestart => {
                     if permissions.allow_input {
-                        tokio::task::spawn_blocking(|| {
-                            if let Err(e) = crate::clipboard_files::perform_local_restart() {
-                                warn!("WSS remote restart failed: {e}");
-                            }
+                        let sink_r = Arc::clone(&ctrl_sink);
+                        let topic_r = c_topic.clone();
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking(
+                                crate::clipboard_files::perform_local_restart,
+                            )
+                            .await;
+                            let (ok, message) = match res {
+                                Ok(Ok(())) => {
+                                    (true, "Uzak bilgisayar yeniden başlatılıyor...".into())
+                                }
+                                Ok(Err(e)) => {
+                                    warn!("WSS remote restart failed: {e}");
+                                    (false, e)
+                                }
+                                Err(e) => {
+                                    warn!("WSS remote restart task failed: {e}");
+                                    (false, format!("Yeniden başlatma görevi hatası: {e}"))
+                                }
+                            };
+                            let ack = CtrlBatchPayload {
+                                msgs: vec![ControlMessage::ActionResult {
+                                    action: "restart".into(),
+                                    ok,
+                                    message,
+                                }],
+                            };
+                            let pkt = phx_broadcast_msg(&topic_r, "ctrl", &ack, "rst");
+                            let mut s = sink_r.lock().await;
+                            let _ = s.send(Message::Text(pkt.into())).await;
                         });
+                    } else {
+                        let ack = CtrlBatchPayload {
+                            msgs: vec![ControlMessage::ActionResult {
+                                action: "restart".into(),
+                                ok: false,
+                                message: "Bu oturumda yeniden başlatma izni yok.".into(),
+                            }],
+                        };
+                        let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "rst");
+                        let mut s = ctrl_sink.lock().await;
+                        let _ = s.send(Message::Text(pkt.into())).await;
                     }
                 }
                 ControlMessage::FileClipStart {
@@ -1214,6 +1269,21 @@ pub async fn try_connect_ws_client_session(
                                     ok,
                                     message,
                                 },
+                            );
+                        }
+                        ControlMessage::ActionResult {
+                            action,
+                            ok,
+                            message,
+                        } => {
+                            let _ = app_cursor.emit(
+                                "remote-action-result",
+                                serde_json::json!({
+                                    "session_id": sid_cursor,
+                                    "action": action,
+                                    "ok": ok,
+                                    "message": message,
+                                }),
                             );
                         }
                         ControlMessage::Disconnect { reason } => return reason,

@@ -195,6 +195,11 @@ pub enum ControlMessage {
         ok: bool,
         message: String,
     },
+    ActionResult {
+        action: String,
+        ok: bool,
+        message: String,
+    },
     Disconnect {
         reason: String,
     },

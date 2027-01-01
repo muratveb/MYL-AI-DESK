@@ -470,13 +470,15 @@ Start-Sleep -Milliseconds 300
 Stop-Service -Name 'MYLAIDeskService' -Force -ErrorAction SilentlyContinue
 Get-CimInstance Win32_Process -Filter "Name='MYL-AI-DESK.exe'" -ErrorAction SilentlyContinue | Where-Object {{ $_.CommandLine -like '*--desktop-helper*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
 Start-Sleep -Milliseconds 300
+$serviceUpdated = $false
 try {{
     Copy-Item -Force -Path $newFile -Destination $target
 }} catch {{
-    $cmd = "Stop-Service -Name 'MYLAIDeskService' -Force -ErrorAction SilentlyContinue; Copy-Item -Force -Path '$newFile' -Destination '$target'"
+    $cmd = "Stop-Service -Name 'MYLAIDeskService' -Force -ErrorAction SilentlyContinue; Get-CimInstance Win32_Process -Filter \"Name='MYL-AI-DESK.exe'\" -ErrorAction SilentlyContinue | Where-Object {{ `$_.CommandLine -like '*--desktop-helper*' }} | ForEach-Object {{ Stop-Process -Id `$_.ProcessId -Force -ErrorAction SilentlyContinue }}; Start-Sleep -Milliseconds 400; Copy-Item -Force -Path '$newFile' -Destination '$target'; if ('$target' -like '*\Program Files\*') {{ & '$target' --ensure-service }}"
     Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command',$cmd
+    $serviceUpdated = $true
 }}
-if ($target -like '*\Program Files\*') {{
+if (-not $serviceUpdated -and $target -like '*\Program Files\*') {{
     $svcProc = Start-Process -FilePath $target -ArgumentList '--ensure-service' -Wait -PassThru -WindowStyle Hidden
     if (-not $svcProc -or $svcProc.ExitCode -ne 0) {{
         Start-Process -FilePath $target -ArgumentList '--ensure-service' -Verb RunAs -Wait -WindowStyle Hidden

@@ -5,6 +5,7 @@ import type {
   FileTransferProgressEvent,
   InputEvent,
   QualityPreset,
+  RemoteActionResultEvent,
   RemoteTab,
 } from "../types";
 import { api } from "../api";
@@ -54,19 +55,25 @@ function formatBytesShort(b: number): string {
 }
 
 function pickRecordingMime(): { mime: string; ext: "mp4" | "webm" } {
-  const candidates: Array<{ mime: string; ext: "mp4" | "webm" }> = [
-    { mime: "video/mp4;codecs=avc1.42E01E", ext: "mp4" },
-    { mime: "video/mp4", ext: "mp4" },
-    { mime: "video/webm;codecs=vp9", ext: "webm" },
-    { mime: "video/webm;codecs=vp8", ext: "webm" },
-    { mime: "video/webm", ext: "webm" },
-  ];
+  const isSafari = /^((?!chrome|android|edg).)*safari/i.test(navigator.userAgent);
+  const candidates: Array<{ mime: string; ext: "mp4" | "webm" }> = isSafari
+    ? [
+        { mime: "video/mp4;codecs=avc1.42E01E", ext: "mp4" },
+        { mime: "video/mp4", ext: "mp4" },
+        { mime: "video/webm", ext: "webm" },
+      ]
+    : [
+        { mime: "video/webm;codecs=vp8", ext: "webm" },
+        { mime: "video/webm;codecs=vp9", ext: "webm" },
+        { mime: "video/webm", ext: "webm" },
+        { mime: "video/mp4", ext: "mp4" },
+      ];
   for (const c of candidates) {
     if (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(c.mime)) {
       return c;
     }
   }
-  return { mime: "video/webm", ext: "webm" };
+  return isSafari ? { mime: "video/mp4", ext: "mp4" } : { mime: "video/webm", ext: "webm" };
 }
 
 export const RemoteView: React.FC<Props> = ({
@@ -90,6 +97,8 @@ export const RemoteView: React.FC<Props> = ({
   const lastPrestageRef = useRef<number>(0);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recIdRef = useRef<string | null>(null);
+  const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const recStreamRef = useRef<MediaStream | null>(null);
   const recChainRef = useRef<Promise<void>>(Promise.resolve());
 
   const [menuOpen, setMenuOpen] = useState(false);
@@ -143,14 +152,25 @@ export const RemoteView: React.FC<Props> = ({
   }, [recording]);
 
   const stopRecording = useCallback(async () => {
+    if (recTimerRef.current) {
+      clearInterval(recTimerRef.current);
+      recTimerRef.current = null;
+    }
     const rec = recorderRef.current;
     const recId = recIdRef.current;
+    const stream = recStreamRef.current;
     recorderRef.current = null;
     recIdRef.current = null;
+    recStreamRef.current = null;
     setRecording(false);
     if (rec && rec.state !== "inactive") {
       await new Promise<void>((resolve) => {
         rec.addEventListener("stop", () => resolve(), { once: true });
+        try {
+          rec.requestData();
+        } catch {
+          // ignore
+        }
         try {
           rec.stop();
         } catch {
@@ -158,11 +178,25 @@ export const RemoteView: React.FC<Props> = ({
         }
       });
     }
+    if (stream) {
+      for (const track of stream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+    }
     await recChainRef.current;
     if (recId) {
       try {
         const savedPath = await api.finishRecordingFile(recId);
-        showToast("Ekran kaydı kaydedildi.", "ok", savedPath, 8000);
+        showToast(
+          "Ekran kaydı Resimler\\MYL AI DESK klasörüne kaydedildi.",
+          "ok",
+          savedPath,
+          8000,
+        );
       } catch (e) {
         showToast(`Kayıt sonlandırılamadı: ${String(e)}`, "err", undefined, 5000);
       }
@@ -172,18 +206,42 @@ export const RemoteView: React.FC<Props> = ({
   const startRecording = useCallback(async () => {
     const canvas = canvasRef.current;
     if (!canvas || tab.status !== "connected") return;
-    if (typeof MediaRecorder === "undefined" || !("captureStream" in canvas)) {
+    if (canvas.width <= 0 || canvas.height <= 0) {
+      showToast("Henüz kaydedilecek ekran görüntüsü yok.", "err");
+      return;
+    }
+    if (typeof MediaRecorder === "undefined") {
       showToast("Bu tarayıcıda ekran kaydı desteklenmiyor.", "err");
       return;
     }
     try {
+      const recCanvas = document.createElement("canvas");
+      recCanvas.width = canvas.width;
+      recCanvas.height = canvas.height;
+      if (!("captureStream" in recCanvas)) {
+        showToast("Bu tarayıcıda ekran kaydı desteklenmiyor.", "err");
+        return;
+      }
+      const recCtx = recCanvas.getContext("2d");
+      if (!recCtx) {
+        throw new Error("Kayıt tuvali oluşturulamadı.");
+      }
+      recCtx.drawImage(canvas, 0, 0);
+
       const { mime, ext } = pickRecordingMime();
       const started = await api.startRecordingFile(tab.title || tab.target, ext);
-      const stream = canvas.captureStream(30);
-      const recorder = new MediaRecorder(stream, {
-        mimeType: mime,
-        videoBitsPerSecond: 3_500_000,
-      });
+      const stream = recCanvas.captureStream(25);
+      recStreamRef.current = stream;
+
+      let recorder: MediaRecorder;
+      try {
+        recorder = new MediaRecorder(stream, {
+          mimeType: mime,
+          videoBitsPerSecond: 3_500_000,
+        });
+      } catch {
+        recorder = new MediaRecorder(stream);
+      }
       recIdRef.current = started.recording_id;
       recChainRef.current = Promise.resolve();
 
@@ -201,7 +259,17 @@ export const RemoteView: React.FC<Props> = ({
         });
       };
 
-      recorder.start(1000);
+      recTimerRef.current = setInterval(() => {
+        const src = canvasRef.current;
+        if (!src || src.width <= 0 || src.height <= 0) return;
+        if (recCanvas.width !== src.width || recCanvas.height !== src.height) {
+          recCanvas.width = src.width;
+          recCanvas.height = src.height;
+        }
+        recCtx.drawImage(src, 0, 0);
+      }, 40);
+
+      recorder.start(500);
       recorderRef.current = recorder;
       setRecording(true);
       showToast(
@@ -211,6 +279,20 @@ export const RemoteView: React.FC<Props> = ({
         3500,
       );
     } catch (e) {
+      if (recTimerRef.current) {
+        clearInterval(recTimerRef.current);
+        recTimerRef.current = null;
+      }
+      if (recStreamRef.current) {
+        for (const track of recStreamRef.current.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // ignore
+          }
+        }
+        recStreamRef.current = null;
+      }
       showToast(`Ekran kaydı başlatılamadı: ${String(e)}`, "err", undefined, 5000);
     }
   }, [tab.status, tab.title, tab.target, showToast]);
@@ -256,6 +338,15 @@ export const RemoteView: React.FC<Props> = ({
         ev.payload.ok ? "ok" : "err",
         undefined,
         4500,
+      );
+    }).then((u) => unsubs.push(u));
+    void listen<RemoteActionResultEvent>("remote-action-result", (ev) => {
+      if (ev.payload.session_id !== sid) return;
+      showToast(
+        ev.payload.message,
+        ev.payload.ok ? "ok" : "err",
+        undefined,
+        ev.payload.ok ? 4000 : 8000,
       );
     }).then((u) => unsubs.push(u));
     return () => {
@@ -530,7 +621,12 @@ export const RemoteView: React.FC<Props> = ({
       const dataUrl = canvas.toDataURL("image/png");
       const b64 = dataUrl.split(",")[1] || "";
       const savedPath = await api.saveRemoteScreenshot(tab.title || tab.target, b64);
-      showToast("Ekran resmi kaydedildi.", "ok", savedPath, 8000);
+      showToast(
+        "Ekran resmi Resimler\\MYL AI DESK klasörüne kaydedildi.",
+        "ok",
+        savedPath,
+        8000,
+      );
     } catch (e) {
       showToast(`Ekran resmi kaydedilemedi: ${String(e)}`, "err", undefined, 5000);
     }

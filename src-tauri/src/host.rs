@@ -770,12 +770,14 @@ async fn handle_incoming_connection(
             ControlMessage::Input(ev) => {
                 if permissions.allow_input {
                     last_input_at_ms.store(now_ms(), Ordering::Relaxed);
+                    let is_sas = matches!(ev, desk_core::InputEvent::SendSas);
                     if let desk_core::InputEvent::MouseButton { down, .. } = ev {
                         mouse_down.store(down, Ordering::Relaxed);
                     }
                     let is_drag_move = matches!(ev, desk_core::InputEvent::MouseMove { .. })
                         && mouse_down.load(Ordering::Relaxed);
-                    let wake = is_drag_move
+                    let wake = is_sas
+                        || is_drag_move
                         || matches!(
                             ev,
                             desk_core::InputEvent::MouseButton { .. }
@@ -783,7 +785,24 @@ async fn handle_incoming_connection(
                                 | desk_core::InputEvent::MouseWheel { .. }
                         );
                     let bounds = active_bounds.read().map(|b| *b).unwrap_or(initial_bounds);
-                    let _ = injector.inject(&ev, bounds);
+                    let res = injector.inject(&ev, bounds);
+                    if is_sas {
+                        force_refresh.store(true, Ordering::Release);
+                        let (ok, message) = match res {
+                            Ok(()) => (true, "Ctrl + Alt + Delete uygulandı.".into()),
+                            Err(e) => (false, e.to_string()),
+                        };
+                        let mut s = send_lock.lock().await;
+                        let _ = write_control_message(
+                            &mut s,
+                            &ControlMessage::ActionResult {
+                                action: "send_sas".into(),
+                                ok,
+                                message,
+                            },
+                        )
+                        .await;
+                    }
                     if wake {
                         signal_wake(&wake_cv);
                     }
@@ -815,11 +834,47 @@ async fn handle_incoming_connection(
             }
             ControlMessage::RemoteRestart => {
                 if permissions.allow_input {
-                    tokio::task::spawn_blocking(|| {
-                        if let Err(e) = crate::clipboard_files::perform_local_restart() {
-                            warn!("Remote restart failed: {e}");
-                        }
+                    let send_lock_r = Arc::clone(&send_lock);
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(
+                            crate::clipboard_files::perform_local_restart,
+                        )
+                        .await;
+                        let (ok, message) = match res {
+                            Ok(Ok(())) => {
+                                (true, "Uzak bilgisayar yeniden başlatılıyor...".into())
+                            }
+                            Ok(Err(e)) => {
+                                warn!("Remote restart failed: {e}");
+                                (false, e)
+                            }
+                            Err(e) => {
+                                warn!("Remote restart task failed: {e}");
+                                (false, format!("Yeniden başlatma görevi hatası: {e}"))
+                            }
+                        };
+                        let mut s = send_lock_r.lock().await;
+                        let _ = write_control_message(
+                            &mut s,
+                            &ControlMessage::ActionResult {
+                                action: "restart".into(),
+                                ok,
+                                message,
+                            },
+                        )
+                        .await;
                     });
+                } else {
+                    let mut s = send_lock.lock().await;
+                    let _ = write_control_message(
+                        &mut s,
+                        &ControlMessage::ActionResult {
+                            action: "restart".into(),
+                            ok: false,
+                            message: "Bu oturumda yeniden başlatma izni yok.".into(),
+                        },
+                    )
+                    .await;
                 }
             }
             ControlMessage::FileClipStart {

@@ -666,6 +666,21 @@ pub async fn connect_to_peer(
                             },
                         );
                     }
+                    Ok(ControlMessage::ActionResult {
+                        action,
+                        ok,
+                        message,
+                    }) => {
+                        let _ = app_cursor.emit(
+                            "remote-action-result",
+                            serde_json::json!({
+                                "session_id": sid_cursor,
+                                "action": action,
+                                "ok": ok,
+                                "message": message,
+                            }),
+                        );
+                    }
                     Ok(ControlMessage::Disconnect { reason }) => {
                         return reason;
                     }

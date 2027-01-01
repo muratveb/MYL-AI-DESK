@@ -192,11 +192,11 @@ impl InputInjector for WindowsInjector {
             if self.local_only {
                 return send_sas_local().map_err(InputError::Failed);
             }
-            return self
-                .pipe_client
-                .request_send_sas()
-                .or_else(|_| send_sas_local())
-                .map_err(InputError::Failed);
+            return self.pipe_client.request_send_sas().map_err(|e| {
+                InputError::Failed(format!(
+                    "Ctrl+Alt+Del için karşı bilgisayarda MYL AI DESK kurulu ve MYLAIDeskService çalışıyor olmalıdır ({e})."
+                ))
+            });
         }
 
         if self.local_only {

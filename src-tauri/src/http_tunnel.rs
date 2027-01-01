@@ -583,6 +583,7 @@ async fn handle_tunnel_session(
     let ctrl_client = desk_net::build_http_client(Duration::from_secs(6))
         .unwrap_or_else(|_| http_client());
     let mut injector = create_injector();
+    let mut file_rx = crate::clipboard_files::FileClipReceiver::new();
     let mut after_seq = 0u64;
     let mut c_stop = stop_rx.clone();
     loop {
@@ -631,6 +632,125 @@ async fn handle_tunnel_session(
                                             let _ = cb.set_text(text);
                                         }
                                     });
+                                }
+                            }
+                            ControlMessage::SwitchSidesRequest {
+                                requester_target,
+                                requester_label,
+                            } => {
+                                if permissions.allow_input {
+                                    let _ = app.emit(
+                                        "switch-sides-requested",
+                                        serde_json::json!({
+                                            "session_id": session_id,
+                                            "target": requester_target,
+                                            "label": requester_label,
+                                        }),
+                                    );
+                                }
+                            }
+                            ControlMessage::RemoteRestart => {
+                                if permissions.allow_input {
+                                    tokio::task::spawn_blocking(|| {
+                                        if let Err(e) =
+                                            crate::clipboard_files::perform_local_restart()
+                                        {
+                                            tracing::warn!("HTTPS remote restart failed: {e}");
+                                        }
+                                    });
+                                }
+                            }
+                            ControlMessage::FileClipStart {
+                                batch_id,
+                                file_idx,
+                                file_count,
+                                filename,
+                                total_size,
+                            } => {
+                                if permissions.allow_clipboard
+                                    && state.current_settings().clipboard_file_transfer
+                                    && let Err(e) = file_rx.handle_start(
+                                        &batch_id,
+                                        file_idx,
+                                        file_count,
+                                        &filename,
+                                        total_size,
+                                    )
+                                {
+                                    tracing::warn!("HTTPS FileClipStart failed: {e}");
+                                }
+                            }
+                            ControlMessage::FileClipChunk {
+                                batch_id,
+                                file_idx,
+                                offset,
+                                data_b64,
+                            } => {
+                                if permissions.allow_clipboard
+                                    && state.current_settings().clipboard_file_transfer
+                                    && let Err(e) = file_rx.handle_chunk(
+                                        &batch_id,
+                                        file_idx,
+                                        offset,
+                                        &data_b64,
+                                    )
+                                {
+                                    tracing::warn!("HTTPS FileClipChunk failed: {e}");
+                                }
+                            }
+                            ControlMessage::FileClipCommit {
+                                batch_id,
+                                file_idx,
+                                blake3_hex,
+                                auto_paste,
+                            } => {
+                                if permissions.allow_clipboard
+                                    && state.current_settings().clipboard_file_transfer
+                                    && let Ok(Some(ready)) = file_rx.handle_commit(
+                                        &batch_id,
+                                        file_idx,
+                                        &blake3_hex,
+                                        auto_paste,
+                                        true,
+                                    )
+                                    && ready.auto_paste
+                                    && permissions.allow_input
+                                {
+                                    let bounds = *active_bounds.read().await;
+                                    let mod_key = if cfg!(target_os = "macos") {
+                                        "MetaLeft"
+                                    } else {
+                                        "ControlLeft"
+                                    };
+                                    let _ = injector.inject(
+                                        &InputEvent::Key {
+                                            code: mod_key.into(),
+                                            down: true,
+                                        },
+                                        bounds,
+                                    );
+                                    let _ = injector.inject(
+                                        &InputEvent::Key {
+                                            code: "KeyV".into(),
+                                            down: true,
+                                        },
+                                        bounds,
+                                    );
+                                    let _ = injector.inject(
+                                        &InputEvent::Key {
+                                            code: "KeyV".into(),
+                                            down: false,
+                                        },
+                                        bounds,
+                                    );
+                                    let _ = injector.inject(
+                                        &InputEvent::Key {
+                                            code: mod_key.into(),
+                                            down: false,
+                                        },
+                                        bounds,
+                                    );
+                                    input_wake.notify_one();
                                 }
                             }
                             ControlMessage::SelectMonitor { index } => {
