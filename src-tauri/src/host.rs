@@ -747,6 +747,49 @@ async fn handle_incoming_connection(
     let mut injector = create_injector();
     let mut file_rx = crate::clipboard_files::FileClipReceiver::new();
     let mut chunks_since_ack = 0u32;
+    let host_clip_seq = Arc::new(std::sync::atomic::AtomicU64::new(
+        crate::clipboard_files::clipboard_seq_number(),
+    ));
+    let clip_watch_task = {
+        #[cfg(windows)]
+        {
+            let lock_cw = Arc::clone(&send_lock);
+            let seq_cw = Arc::clone(&host_clip_seq);
+            let mut cw_stop = stop_rx.clone();
+            let allow_cb = permissions.allow_clipboard;
+            tokio::spawn(async move {
+                if !allow_cb {
+                    return;
+                }
+                let mut tick = tokio::time::interval(Duration::from_millis(500));
+                tick.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => {
+                            let s = crate::clipboard_files::clipboard_seq_number();
+                            if s != 0 && s != seq_cw.swap(s, std::sync::atomic::Ordering::Relaxed) {
+                                let mut sink = lock_cw.lock().await;
+                                if write_control_message(
+                                    &mut sink,
+                                    &ControlMessage::HostClipboardChanged,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        _ = cw_stop.changed() => break,
+                    }
+                }
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            tokio::spawn(async move {})
+        }
+    };
     let mut ctrl_stop = stop_rx.clone();
     loop {
         use std::sync::atomic::Ordering;
@@ -811,9 +854,14 @@ async fn handle_incoming_connection(
             }
             ControlMessage::ClipboardSync { text } => {
                 if permissions.allow_clipboard {
+                    let seq_upd = Arc::clone(&host_clip_seq);
                     tokio::task::spawn_blocking(move || {
                         if let Ok(mut cb) = arboard::Clipboard::new() {
                             let _ = cb.set_text(text);
+                            seq_upd.store(
+                                crate::clipboard_files::clipboard_seq_number(),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                         }
                     });
                 }
@@ -953,6 +1001,10 @@ async fn handle_incoming_connection(
                 if permissions.allow_clipboard && state.current_settings().clipboard_file_transfer {
                     match file_rx.handle_commit(&batch_id, file_idx, &blake3_hex, auto_paste, true) {
                         Ok(Some(ready)) => {
+                            host_clip_seq.store(
+                                crate::clipboard_files::clipboard_seq_number(),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                             let count = ready.paths.len();
                             let msg = format!("{count} dosya panoya kopyalandı.");
                             {
@@ -1121,6 +1173,7 @@ async fn handle_incoming_connection(
     signal_wake(&wake_cv);
     video_send_task.abort();
     cursor_task.abort();
+    clip_watch_task.abort();
     if let Ok(handle) = capture_thread {
         let _ = handle.join();
     }

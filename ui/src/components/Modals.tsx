@@ -1065,7 +1065,7 @@ export const SettingsModal: React.FC<{
                 <div className="text-slate-200 font-medium">
                   MYL AI DESK{" "}
                   <span className="font-mono text-sky-300">
-                    v{updateInfo?.current_version ?? "0.2.26"}
+                    v{updateInfo?.current_version ?? "0.2.27"}
                   </span>
                 </div>
                 <div className="text-[11px] text-slate-500 mt-0.5">

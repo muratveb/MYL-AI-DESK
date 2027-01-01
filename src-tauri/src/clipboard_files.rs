@@ -287,7 +287,24 @@ mod os_clip {
     use super::*;
 
     pub fn seq_number() -> u64 {
-        0
+        let Ok(out) = std::process::Command::new("/usr/bin/osascript")
+            .args([
+                "-l",
+                "JavaScript",
+                "-e",
+                "ObjC.import('AppKit'); $.NSPasteboard.generalPasteboard.changeCount;",
+            ])
+            .output()
+        else {
+            return 0;
+        };
+        if !out.status.success() {
+            return 0;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
     }
 
     pub fn read_files() -> Vec<PathBuf> {
@@ -618,10 +635,30 @@ fn hash_file_blake3(path: &Path) -> Result<String, String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+pub fn is_local_clip_suppressed(
+    suppressed_seq: Option<u64>,
+    current_local_seq: u64,
+    force_local: bool,
+) -> bool {
+    !force_local && matches!(suppressed_seq, Some(s) if s == current_local_seq)
+}
+
+pub async fn mark_remote_clipboard_active(session_id: &str, state: &AppState) {
+    let cur_seq = tokio::task::spawn_blocking(clipboard_seq_number)
+        .await
+        .unwrap_or(0);
+    state
+        .remote_clip_suppressed_seq
+        .lock()
+        .await
+        .insert(session_id.to_string(), cur_seq);
+    state.last_clip_sig.lock().await.remove(session_id);
+}
+
 pub async fn sync_clipboard_files_to_session(
     session_id: String,
     auto_paste: bool,
-    _prestage_only: bool,
+    force_local: bool,
     state: Arc<AppState>,
     app: AppHandle,
 ) -> Result<SyncFilesResult, String> {
@@ -633,6 +670,31 @@ pub async fn sync_clipboard_files_to_session(
             total_bytes: 0,
             skipped_large: false,
         });
+    }
+
+    // AnyDesk-style ownership separation: if the user copied inside the remote PC
+    // and hasn't copied anything new locally since then, pass Ctrl+V straight through
+    // to the remote clipboard instead of re-sending an older local file.
+    let cur_seq = tokio::task::spawn_blocking(clipboard_seq_number)
+        .await
+        .unwrap_or(0);
+    let suppressed = state
+        .remote_clip_suppressed_seq
+        .lock()
+        .await
+        .get(&session_id)
+        .copied();
+    if is_local_clip_suppressed(suppressed, cur_seq, force_local) {
+        return Ok(SyncFilesResult {
+            has_files: false,
+            already_synced: false,
+            file_count: 0,
+            total_bytes: 0,
+            skipped_large: false,
+        });
+    }
+    if suppressed.is_some() {
+        state.remote_clip_suppressed_seq.lock().await.remove(&session_id);
     }
 
     let paths = tokio::task::spawn_blocking(read_clipboard_files)
@@ -1410,6 +1472,14 @@ mod tests {
             .expect("empty file should complete");
         assert_eq!(fs::read(&ready_e.paths[0]).unwrap().len(), 0);
         let _ = fs::remove_dir_all(staging_root_dir().join(empty_batch));
+    }
+
+    #[test]
+    fn clipboard_ownership_separation_logic() {
+        assert!(is_local_clip_suppressed(Some(42), 42, false));
+        assert!(!is_local_clip_suppressed(Some(42), 43, false));
+        assert!(!is_local_clip_suppressed(Some(42), 42, true));
+        assert!(!is_local_clip_suppressed(None, 42, false));
     }
 
     #[test]

@@ -1265,17 +1265,26 @@ pub async fn restart_remote_host(
 }
 
 #[tauri::command]
+pub async fn mark_remote_clipboard_active(
+    session_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    crate::clipboard_files::mark_remote_clipboard_active(&session_id, &state).await;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn sync_clipboard_files(
     session_id: String,
     auto_paste: bool,
-    prestage_only: bool,
+    force_local: Option<bool>,
     state: State<'_, Arc<AppState>>,
     app: AppHandle,
 ) -> Result<crate::clipboard_files::SyncFilesResult, String> {
     crate::clipboard_files::sync_clipboard_files_to_session(
         session_id,
         auto_paste,
-        prestage_only,
+        force_local.unwrap_or(false),
         Arc::clone(&state),
         app,
     )

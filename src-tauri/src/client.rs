@@ -652,6 +652,13 @@ pub async fn connect_to_peer(
                             },
                         );
                     }
+                    Ok(ControlMessage::HostClipboardChanged) => {
+                        crate::clipboard_files::mark_remote_clipboard_active(
+                            &sid_cursor,
+                            &state_fb,
+                        )
+                        .await;
+                    }
                     Ok(ControlMessage::FileClipChunkAck {
                         batch_id,
                         file_idx,
@@ -781,6 +788,8 @@ pub async fn connect_to_peer(
         stats_task.abort();
 
         state_task.client_sessions.lock().await.remove(&sid_task);
+        state_task.remote_clip_suppressed_seq.lock().await.remove(&sid_task);
+        state_task.last_clip_sig.lock().await.remove(&sid_task);
         if let Some(hub) = state_task.local_ws.lock().await.as_ref() {
             hub.unregister_session(&sid_task);
         }

@@ -147,6 +147,7 @@ pub struct AppState {
     pub local_ws: Mutex<Option<Arc<crate::local_ws::LocalWsHub>>>,
     pub pending_switch_accept: Mutex<Option<(String, Instant)>>,
     pub last_clip_sig: Mutex<HashMap<String, String>>,
+    pub remote_clip_suppressed_seq: Mutex<HashMap<String, u64>>,
     pub file_clip_feedback:
         Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<FileClipFeedback>>>,
     pub recordings: Mutex<HashMap<String, (std::fs::File, PathBuf)>>,
@@ -347,6 +348,7 @@ impl AppState {
             local_ws: Mutex::new(None),
             pending_switch_accept: Mutex::new(None),
             last_clip_sig: Mutex::new(HashMap::new()),
+            remote_clip_suppressed_seq: Mutex::new(HashMap::new()),
             file_clip_feedback: Mutex::new(HashMap::new()),
             recordings: Mutex::new(HashMap::new()),
         };

@@ -594,6 +594,7 @@ pub fn run() {
             commands::open_external_url,
             commands::request_switch_sides,
             commands::restart_remote_host,
+            commands::mark_remote_clipboard_active,
             commands::sync_clipboard_files,
             commands::save_remote_screenshot,
             commands::start_recording_file,

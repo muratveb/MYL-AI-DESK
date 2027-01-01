@@ -140,6 +140,7 @@ pub enum ControlMessage {
     ClipboardSync {
         text: String,
     },
+    HostClipboardChanged,
     SelectMonitor {
         index: usize,
     },

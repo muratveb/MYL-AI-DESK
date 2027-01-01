@@ -653,6 +653,48 @@ pub async fn try_run_ws_host_session(
     let mut injector = create_injector();
     let mut file_rx = crate::clipboard_files::FileClipReceiver::new();
     let mut chunks_since_ack = 0u32;
+    let host_clip_seq = Arc::new(std::sync::atomic::AtomicU64::new(
+        crate::clipboard_files::clipboard_seq_number(),
+    ));
+    let clip_watch_task = {
+        #[cfg(windows)]
+        {
+            let sink_cw = Arc::clone(&ctrl_sink);
+            let topic_cw = c_topic.clone();
+            let seq_cw = Arc::clone(&host_clip_seq);
+            let mut cw_stop = stop_rx.clone();
+            let allow_cb = permissions.allow_clipboard;
+            tokio::spawn(async move {
+                if !allow_cb {
+                    return;
+                }
+                let mut tick = tokio::time::interval(Duration::from_millis(500));
+                tick.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => {
+                            let s = crate::clipboard_files::clipboard_seq_number();
+                            if s != 0 && s != seq_cw.swap(s, Ordering::Relaxed) {
+                                let msg = CtrlBatchPayload {
+                                    msgs: vec![ControlMessage::HostClipboardChanged],
+                                };
+                                let pkt = phx_broadcast_msg(&topic_cw, "ctrl", &msg, "hcb");
+                                let mut sink = sink_cw.lock().await;
+                                if sink.send(Message::Text(pkt.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        _ = cw_stop.changed() => break,
+                    }
+                }
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            tokio::spawn(async move {})
+        }
+    };
     let mut ctrl_stop = stop_rx.clone();
     loop {
         let ws_item = tokio::select! {
@@ -733,9 +775,14 @@ pub async fn try_run_ws_host_session(
                 }
                 ControlMessage::ClipboardSync { text } => {
                     if permissions.allow_clipboard {
+                        let seq_upd = Arc::clone(&host_clip_seq);
                         tokio::task::spawn_blocking(move || {
                             if let Ok(mut cb) = arboard::Clipboard::new() {
                                 let _ = cb.set_text(text);
+                                seq_upd.store(
+                                    crate::clipboard_files::clipboard_seq_number(),
+                                    Ordering::Relaxed,
+                                );
                             }
                         });
                     }
@@ -891,6 +938,10 @@ pub async fn try_run_ws_host_session(
                             true,
                         ) {
                             Ok(Some(ready)) => {
+                                host_clip_seq.store(
+                                    crate::clipboard_files::clipboard_seq_number(),
+                                    Ordering::Relaxed,
+                                );
                                 let count = ready.paths.len();
                                 let ack = CtrlBatchPayload {
                                     msgs: vec![ControlMessage::FileClipAck {
@@ -1017,6 +1068,7 @@ pub async fn try_run_ws_host_session(
     video_send_task.abort();
     ctrl_hb_task.abort();
     vid_drain_task.abort();
+    clip_watch_task.abort();
     let mut s = ctrl_sink.lock().await;
     let _ = s.close().await;
     Ok((true, None))
@@ -1336,6 +1388,13 @@ pub async fn try_connect_ws_client_session(
                                 },
                             );
                         }
+                        ControlMessage::HostClipboardChanged => {
+                            crate::clipboard_files::mark_remote_clipboard_active(
+                                &sid_cursor,
+                                &state_fb,
+                            )
+                            .await;
+                        }
                         ControlMessage::FileClipChunkAck {
                             batch_id,
                             file_idx,
@@ -1484,6 +1543,8 @@ pub async fn try_connect_ws_client_session(
             .await;
 
         state_task.client_sessions.lock().await.remove(&sid_task);
+        state_task.remote_clip_suppressed_seq.lock().await.remove(&sid_task);
+        state_task.last_clip_sig.lock().await.remove(&sid_task);
         if let Some(hub) = state_task.local_ws.lock().await.as_ref() {
             hub.unregister_session(&sid_task);
         }

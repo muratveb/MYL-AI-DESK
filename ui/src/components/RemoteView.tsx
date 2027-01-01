@@ -526,6 +526,15 @@ export const RemoteView: React.FC<Props> = ({
       clipboardFileTransfer &&
       tab.permissions.allow_clipboard &&
       (e.ctrlKey || e.metaKey) &&
+      (e.code === "KeyC" || e.code === "KeyX") &&
+      !e.repeat
+    ) {
+      void api.markRemoteClipboardActive(tab.sessionId).catch(() => {});
+    }
+    if (
+      clipboardFileTransfer &&
+      tab.permissions.allow_clipboard &&
+      (e.ctrlKey || e.metaKey) &&
       e.code === "KeyV" &&
       !e.repeat
     ) {
@@ -568,7 +577,7 @@ export const RemoteView: React.FC<Props> = ({
   const handlePasteClipboardFiles = async () => {
     if (!tab.sessionId || tab.status !== "connected" || !tab.permissions.allow_clipboard) return;
     try {
-      const res = await api.syncClipboardFiles(tab.sessionId, true, false);
+      const res = await api.syncClipboardFiles(tab.sessionId, true, true);
       if (!res.has_files) {
         showToast("Yerel panoda kopyalanmış bir dosya bulunamadı.", "info", undefined, 3500);
       } else if (res.already_synced) {
@@ -586,7 +595,7 @@ export const RemoteView: React.FC<Props> = ({
     if (!tab.sessionId || !tab.permissions.allow_clipboard) return;
     if (clipboardFileTransfer) {
       try {
-        const res = await api.syncClipboardFiles(tab.sessionId, true, false);
+        const res = await api.syncClipboardFiles(tab.sessionId, true, true);
         if (res.has_files) {
           if (res.already_synced) {
             sendInput({ kind: "key", code: "ControlLeft", down: true });

@@ -169,15 +169,17 @@ export const api = {
     invoke<void>("request_switch_sides", { sessionId, peerTarget }),
   restartRemoteHost: (sessionId: string) =>
     invoke<void>("restart_remote_host", { sessionId }),
+  markRemoteClipboardActive: (sessionId: string) =>
+    invoke<void>("mark_remote_clipboard_active", { sessionId }),
   syncClipboardFiles: (
     sessionId: string,
     autoPaste: boolean,
-    prestageOnly = false,
+    forceLocal = false,
   ) =>
     invoke<SyncFilesResult>("sync_clipboard_files", {
       sessionId,
       autoPaste,
-      prestageOnly,
+      forceLocal,
     }),
   saveRemoteScreenshot: (peerLabel: string, pngBase64: string) =>
     invoke<string>("save_remote_screenshot", { peerLabel, pngBase64 }),
