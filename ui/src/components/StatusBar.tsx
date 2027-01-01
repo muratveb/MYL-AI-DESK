@@ -81,26 +81,18 @@ export const StatusBar: React.FC<Props> = ({
         )}
       </div>
 
-      {/* Centered Neon Branding Footer */}
-      <div className="flex items-center justify-center gap-2 whitespace-nowrap text-[10.5px] font-semibold tracking-wide">
+      {/* Centered Branding Footer */}
+      <div className="flex items-center justify-center gap-2 whitespace-nowrap text-[10.5px] font-medium tracking-wide">
         <button
           type="button"
           onClick={() => void api.openExternalUrl("https://www.muratyalcin.com.tr")}
           title="https://www.muratyalcin.com.tr"
-          className="cursor-pointer bg-gradient-to-r from-cyan-300 via-sky-400 to-fuchsia-400 bg-clip-text text-transparent hover:brightness-125 transition-all"
-          style={{
-            filter: "drop-shadow(0 0 6px rgba(56, 189, 248, 0.72))",
-          }}
+          className="cursor-pointer text-sky-400 hover:text-sky-300 transition-colors"
         >
           Powered By Murat Yalçın
         </button>
-        <span className="text-fuchsia-400/75 select-none">|</span>
-        <span
-          className="text-cyan-300"
-          style={{
-            textShadow: "0 0 7px rgba(34, 211, 238, 0.65)",
-          }}
-        >
+        <span className="text-slate-600 select-none">|</span>
+        <span className="text-slate-300 font-medium">
           MYL AI Desk v{appVersion}
         </span>
       </div>
