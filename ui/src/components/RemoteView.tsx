@@ -591,32 +591,6 @@ export const RemoteView: React.FC<Props> = ({
     }
   };
 
-  const handleSendClipboard = async () => {
-    if (!tab.sessionId || !tab.permissions.allow_clipboard) return;
-    if (clipboardFileTransfer) {
-      try {
-        const res = await api.syncClipboardFiles(tab.sessionId, true, true);
-        if (res.has_files) {
-          if (res.already_synced) {
-            sendInput({ kind: "key", code: "ControlLeft", down: true });
-            sendInput({ kind: "key", code: "KeyV", down: true });
-            sendInput({ kind: "key", code: "KeyV", down: false });
-            sendInput({ kind: "key", code: "ControlLeft", down: false });
-          }
-          return;
-        }
-      } catch {
-        // fall through to text clipboard
-      }
-    }
-    try {
-      const text = await navigator.clipboard.readText();
-      if (text) await api.syncClipboard(tab.sessionId, text);
-    } catch {
-      // clipboard denied
-    }
-  };
-
   const handleFullscreen = () => {
     if (!document.fullscreenElement) {
       void containerRef.current?.requestFullscreen();
@@ -1023,15 +997,6 @@ export const RemoteView: React.FC<Props> = ({
               </div>
             )}
           </div>
-
-          <button
-            onClick={handleSendClipboard}
-            disabled={!tab.permissions.allow_clipboard || tab.status !== "connected"}
-            className="p-1.5 rounded hover:bg-slate-800 text-slate-300 disabled:opacity-40 cursor-pointer"
-            title={t.clipboard}
-          >
-            <IconClipboard className="w-3.5 h-3.5" />
-          </button>
 
           <button
             onClick={handleFullscreen}
