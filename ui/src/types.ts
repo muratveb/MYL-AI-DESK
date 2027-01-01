@@ -307,7 +307,8 @@ export type InputEvent =
   | { kind: "mouse_button"; button: "left" | "right" | "middle"; down: boolean }
   | { kind: "mouse_wheel"; dx: number; dy: number }
   | { kind: "key"; code: string; down: boolean }
-  | { kind: "release_all_keys" };
+  | { kind: "release_all_keys" }
+  | { kind: "send_sas" };
 
 export interface RemoteTab {
   tabId: string;

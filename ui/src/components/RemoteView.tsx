@@ -241,6 +241,15 @@ export const RemoteView: React.FC<Props> = ({
           </select>
 
           <button
+            onClick={() => sendInput({ kind: "send_sas" })}
+            disabled={!tab.permissions.allow_input || tab.status !== "connected"}
+            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[10.5px] font-mono disabled:opacity-40 cursor-pointer"
+            title="Kilit ekranını uyandır (Ctrl+Alt+Del)"
+          >
+            Ctrl+Alt+Del
+          </button>
+
+          <button
             onClick={handleSendClipboard}
             disabled={!tab.permissions.allow_clipboard || tab.status !== "connected"}
             className="p-1.5 rounded hover:bg-slate-800 text-slate-300 disabled:opacity-40 cursor-pointer"

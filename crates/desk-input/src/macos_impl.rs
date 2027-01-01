@@ -196,6 +196,7 @@ impl InputInjector for MacosInjector {
                 self.post_key(vk, *down)
             }
             InputEvent::ReleaseAllKeys => self.release_all(),
+            InputEvent::SendSas => Ok(()),
         }
     }
 

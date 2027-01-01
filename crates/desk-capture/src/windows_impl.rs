@@ -240,10 +240,26 @@ pub struct WindowsCapturer {
     dxgi_monitor_idx: Option<usize>,
     dxgi_retry_after: Option<Instant>,
     dxgi_has_frame: bool,
+    local_only: bool,
+    desktop_name: String,
+    desktop_handle: isize,
+    pipe_client: desk_core::secure_desktop::SecurePipeClient,
+    using_secure_pipe: bool,
+    last_pipe_w: usize,
+    last_pipe_h: usize,
 }
 
 impl WindowsCapturer {
     pub fn new() -> Self {
+        Self::new_with_mode(false)
+    }
+
+    /// Creates a capturer used strictly inside `--desktop-helper` (never recurses onto the Named Pipe).
+    pub fn new_local_only() -> Self {
+        Self::new_with_mode(true)
+    }
+
+    fn new_with_mode(local_only: bool) -> Self {
         Self {
             rgb_buf: Vec::new(),
             rect_bgra_buf: Vec::new(),
@@ -262,7 +278,81 @@ impl WindowsCapturer {
             dxgi_monitor_idx: None,
             dxgi_retry_after: None,
             dxgi_has_frame: false,
+            local_only,
+            desktop_name: String::new(),
+            desktop_handle: 0,
+            pipe_client: desk_core::secure_desktop::SecurePipeClient::new(),
+            using_secure_pipe: false,
+            last_pipe_w: 0,
+            last_pipe_h: 0,
         }
+    }
+
+    fn reset_capture_caches(&mut self) {
+        self.dxgi = None;
+        self.dxgi_has_frame = false;
+        self.dxgi_retry_after = None;
+        self.release_gdi_cache();
+        self.monitors_fetched_at = None;
+        self.prev_w = 0;
+        self.prev_h = 0;
+    }
+
+    /// Captures raw BGRA pixels on the currently active desktop (`Default` or `Winlogon`)
+    /// inside `--desktop-helper`. Returns `Ok(None)` when pixels have not changed.
+    pub fn capture_raw_bgra_local(
+        &mut self,
+        monitor_index: usize,
+        force_full: bool,
+    ) -> Result<Option<(usize, usize, &[u8])>, CaptureError> {
+        use desk_core::secure_desktop::{DesktopSyncResult, sync_thread_to_input_desktop};
+
+        match sync_thread_to_input_desktop(&mut self.desktop_name, &mut self.desktop_handle) {
+            DesktopSyncResult::Switched(_) => {
+                self.reset_capture_caches();
+            }
+            DesktopSyncResult::AccessDenied => {
+                return Err(CaptureError::Failed(
+                    "Aktif masaüstüne erişilemedi (Winlogon).".into(),
+                ));
+            }
+            DesktopSyncResult::Unchanged => {}
+        }
+
+        let target = {
+            let list = self.monitors_cached()?;
+            list.get(monitor_index)
+                .or_else(|| list.first())
+                .cloned()
+                .ok_or(CaptureError::InvalidMonitor(monitor_index))?
+        };
+        let w = target.rect.width as usize;
+        let h = target.rect.height as usize;
+
+        let grabbed = self.acquire_local_bgra(&target, monitor_index, !force_full)?;
+        let Some((gw, gh, reused_cached)) = grabbed else {
+            return Ok(None);
+        };
+        if !force_full && reused_cached {
+            return Ok(None);
+        }
+
+        if !force_full
+            && self.prev_w == gw
+            && self.prev_h == gh
+            && find_dirty_rect(&self.bgra_buf, &self.prev_bgra_buf, gw, gh).is_none()
+        {
+            return Ok(None);
+        }
+
+        if self.prev_bgra_buf.len() != self.bgra_buf.len() {
+            self.prev_bgra_buf.resize(self.bgra_buf.len(), 0);
+        }
+        self.prev_bgra_buf.copy_from_slice(&self.bgra_buf);
+        self.prev_w = gw;
+        self.prev_h = gh;
+        let _ = (w, h);
+        Ok(Some((gw, gh, &self.bgra_buf)))
     }
 
     fn release_gdi_cache(&mut self) {
@@ -399,13 +489,69 @@ impl WindowsCapturer {
     }
 
     /// Captures via GPU-accelerated DXGI Desktop Duplication first, falling back seamlessly to GDI BitBlt.
-    /// Returns `Ok(Some((w, h, used_dxgi_cached)))` when `self.bgra_buf` is ready to encode,
-    /// or `Ok(None)` when DXGI confirmed zero pixel changes.
+    /// Automatically switches desktops and fails over to the `LocalSystem` Named Pipe helper on `Winlogon`
+    /// (Lock Screen / PIN / Password / UAC) when running inside a user-session process.
     fn acquire_desktop(
         &mut self,
         monitor_index: usize,
         has_last_hash: bool,
     ) -> Result<Option<(usize, usize, bool)>, CaptureError> {
+        use desk_core::secure_desktop::{DesktopSyncResult, sync_thread_to_input_desktop};
+
+        match sync_thread_to_input_desktop(&mut self.desktop_name, &mut self.desktop_handle) {
+            DesktopSyncResult::Switched(_) => {
+                self.reset_capture_caches();
+                self.using_secure_pipe = false;
+                self.pipe_client.disconnect();
+            }
+            DesktopSyncResult::Unchanged => {
+                if self.using_secure_pipe {
+                    self.reset_capture_caches();
+                    self.using_secure_pipe = false;
+                    self.pipe_client.disconnect();
+                }
+            }
+            DesktopSyncResult::AccessDenied if !self.local_only => {
+                self.dxgi = None;
+                self.dxgi_has_frame = false;
+                self.release_gdi_cache();
+                let force_full = !self.using_secure_pipe || !has_last_hash;
+                match self
+                    .pipe_client
+                    .request_capture(monitor_index as u32, force_full, &mut self.bgra_buf)
+                {
+                    Ok(Some((w, h))) => {
+                        self.using_secure_pipe = true;
+                        self.last_pipe_w = w;
+                        self.last_pipe_h = h;
+                        return Ok(Some((w, h, false)));
+                    }
+                    Ok(None) => {
+                        self.using_secure_pipe = true;
+                        if has_last_hash {
+                            return Ok(None);
+                        }
+                        if self.last_pipe_w > 0
+                            && self.bgra_buf.len() == self.last_pipe_w * self.last_pipe_h * 4
+                        {
+                            return Ok(Some((self.last_pipe_w, self.last_pipe_h, true)));
+                        }
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        return Err(CaptureError::Failed(format!(
+                            "Kilit/PIN ekranı (Winlogon) algılandı — kilit ekranını görebilmek için MYL AI DESK yönetici servisini kurun ({e})"
+                        )));
+                    }
+                }
+            }
+            DesktopSyncResult::AccessDenied => {
+                return Err(CaptureError::Failed(
+                    "Güvenli masaüstüne (Winlogon) erişilemedi.".into(),
+                ));
+            }
+        }
+
         let target = {
             let list = self.monitors_cached()?;
             list.get(monitor_index)
@@ -413,6 +559,15 @@ impl WindowsCapturer {
                 .cloned()
                 .ok_or(CaptureError::InvalidMonitor(monitor_index))?
         };
+        self.acquire_local_bgra(&target, monitor_index, has_last_hash)
+    }
+
+    fn acquire_local_bgra(
+        &mut self,
+        target: &MonitorDescriptor,
+        monitor_index: usize,
+        has_last_hash: bool,
+    ) -> Result<Option<(usize, usize, bool)>, CaptureError> {
         let w = target.rect.width as usize;
         let h = target.rect.height as usize;
 
@@ -464,7 +619,7 @@ impl WindowsCapturer {
             }
         }
 
-        self.capture_gdi_into_bgra(&target)?;
+        self.capture_gdi_into_bgra(target)?;
         Ok(Some((w, h, false)))
     }
 
@@ -539,6 +694,7 @@ impl WindowsCapturer {
 impl Drop for WindowsCapturer {
     fn drop(&mut self) {
         self.release_gdi_cache();
+        desk_core::secure_desktop::close_desktop_handle(&mut self.desktop_handle);
     }
 }
 

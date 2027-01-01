@@ -16,12 +16,29 @@ use crate::{InputError, InputInjector};
 
 pub struct WindowsInjector {
     pressed_keys: HashSet<String>,
+    local_only: bool,
+    desktop_name: String,
+    desktop_handle: isize,
+    pipe_client: desk_core::secure_desktop::SecurePipeClient,
 }
 
 impl WindowsInjector {
     pub fn new() -> Self {
+        Self::new_with_mode(false)
+    }
+
+    /// Creates an injector used strictly inside `--desktop-helper` (never recurses onto the Named Pipe).
+    pub fn new_local_only() -> Self {
+        Self::new_with_mode(true)
+    }
+
+    fn new_with_mode(local_only: bool) -> Self {
         Self {
             pressed_keys: HashSet::new(),
+            local_only,
+            desktop_name: String::new(),
+            desktop_handle: 0,
+            pipe_client: desk_core::secure_desktop::SecurePipeClient::new(),
         }
     }
 
@@ -61,14 +78,20 @@ impl WindowsInjector {
     }
 }
 
+impl Drop for WindowsInjector {
+    fn drop(&mut self) {
+        desk_core::secure_desktop::close_desktop_handle(&mut self.desktop_handle);
+    }
+}
+
 impl Default for WindowsInjector {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl InputInjector for WindowsInjector {
-    fn inject(&mut self, event: &InputEvent, bounds: MonitorRect) -> Result<(), InputError> {
+impl WindowsInjector {
+    fn inject_local(&mut self, event: &InputEvent, bounds: MonitorRect) -> Result<(), InputError> {
         match event {
             InputEvent::MouseMove { x, y } => {
                 let (vx, vy, vw, vh) = unsafe {
@@ -152,6 +175,68 @@ impl InputInjector for WindowsInjector {
                 self.send_key(code, *down)
             }
             InputEvent::ReleaseAllKeys => self.release_all(),
+            InputEvent::SendSas => {
+                desk_core::secure_desktop::send_sas_local().map_err(InputError::Failed)
+            }
+        }
+    }
+}
+
+impl InputInjector for WindowsInjector {
+    fn inject(&mut self, event: &InputEvent, bounds: MonitorRect) -> Result<(), InputError> {
+        use desk_core::secure_desktop::{
+            DesktopAccess, query_input_desktop_access, send_sas_local, sync_thread_to_input_desktop,
+        };
+
+        if matches!(event, InputEvent::SendSas) {
+            if self.local_only {
+                return send_sas_local().map_err(InputError::Failed);
+            }
+            return self
+                .pipe_client
+                .request_send_sas()
+                .or_else(|_| send_sas_local())
+                .map_err(InputError::Failed);
+        }
+
+        if self.local_only {
+            let _ = sync_thread_to_input_desktop(&mut self.desktop_name, &mut self.desktop_handle);
+            return self.inject_local(event, bounds);
+        }
+
+        match query_input_desktop_access() {
+            DesktopAccess::SecureAccessDenied => {
+                self.pipe_client
+                    .request_input(event, bounds)
+                    .map_err(InputError::Failed)
+            }
+            DesktopAccess::SecureAccessible(_) => {
+                let _ =
+                    sync_thread_to_input_desktop(&mut self.desktop_name, &mut self.desktop_handle);
+                let res = self.inject_local(event, bounds);
+                if res.is_err() {
+                    self.pipe_client
+                        .request_input(event, bounds)
+                        .map_err(InputError::Failed)
+                } else {
+                    res
+                }
+            }
+            DesktopAccess::Default => {
+                if self.pipe_client.is_connected() {
+                    self.pipe_client.disconnect();
+                }
+                let res = self.inject_local(event, bounds);
+                if res.is_err() {
+                    // Fallback for UIPI-blocked elevated windows on Default desktop.
+                    self.pipe_client
+                        .request_input(event, bounds)
+                        .or(res.map_err(|e| e.to_string()))
+                        .map_err(InputError::Failed)
+                } else {
+                    res
+                }
+            }
         }
     }
 

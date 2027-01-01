@@ -135,6 +135,10 @@ export default function App() {
         ws.send(new Uint8Array([5]));
         return;
       }
+      if (ev.kind === "send_sas") {
+        ws.send(new Uint8Array([6]));
+        return;
+      }
     }
     void api.sendInput(sessionId, ev);
   }, []);

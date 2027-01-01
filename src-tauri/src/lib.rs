@@ -10,6 +10,8 @@ pub mod registry;
 pub mod state;
 pub mod updater;
 pub mod webview2_shim;
+#[cfg(windows)]
+pub mod win_service;
 pub mod ws_relay;
 
 use std::path::PathBuf;

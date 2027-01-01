@@ -111,6 +111,7 @@ pub enum InputEvent {
     MouseWheel { dx: i32, dy: i32 },
     Key { code: String, down: bool },
     ReleaseAllKeys,
+    SendSas,
 }
 
 /// Length-prefixed JSON control message exchanged over the reliable bi-di QUIC stream.

@@ -1,6 +1,8 @@
 pub mod addressbook;
 pub mod identity;
 pub mod protocol;
+#[cfg(windows)]
+pub mod secure_desktop;
 
 pub use addressbook::{
     AppSettings, CaptivePortalConfig, DiscoveredPeer, Folder, LookMode, RecentSession, SavedDevice,

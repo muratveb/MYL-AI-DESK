@@ -198,8 +198,9 @@ mod win {
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
             REG_RUN_NAME,
         );
-        let service_installed = task_exists(TASK_NAME);
-        let autostart_enabled = run_hklm || run_hkcu || service_installed;
+        let service_installed =
+            crate::win_service::is_service_running() || crate::win_service::is_service_installed();
+        let autostart_enabled = run_hklm || run_hkcu || task_exists(TASK_NAME) || service_installed;
 
         InstallStatus {
             is_installed,
@@ -449,6 +450,10 @@ mod win {
             .parent()
             .ok_or_else(|| "Hedef dizin geçersiz.".to_string())?;
 
+        if system_scope {
+            // Stop LocalSystem service first so Program Files executable is never locked on replace.
+            crate::win_service::stop_service();
+        }
         copy_exe_replacing(&current, &target)?;
 
         let run_key = if system_scope {
@@ -487,6 +492,14 @@ mod win {
                 let _ = hidden_cmd("schtasks")
                     .args(["/Delete", "/TN", TASK_NAME, "/F"])
                     .output();
+            }
+        }
+
+        if system_scope {
+            if let Err(e) = crate::win_service::install_and_start_service(&target) {
+                tracing::warn!("MYLAIDeskService kurulamadı: {e}");
+            } else {
+                service_installed = true;
             }
         }
 
@@ -620,6 +633,7 @@ mod win {
         let _ = hidden_cmd("schtasks")
             .args(["/Delete", "/TN", TASK_NAME, "/F"])
             .output();
+        crate::win_service::stop_and_delete_service();
 
         // Remove Uninstall registry entries
         reg_delete_key(&format!(
@@ -673,6 +687,19 @@ mod win {
 
     pub fn handle_cli_flags_if_any() -> Option<i32> {
         let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.iter().any(|a| a == "--service") {
+            return Some(crate::win_service::run_windows_service());
+        }
+        if args.iter().any(|a| a == "--desktop-helper") {
+            return Some(crate::win_service::run_desktop_helper());
+        }
+        if args.iter().any(|a| a == "--ensure-service") {
+            let exe = std::env::current_exe().unwrap_or_else(|_| system_install_path());
+            return match crate::win_service::install_and_start_service(&exe) {
+                Ok(()) => Some(0),
+                Err(_) => Some(1),
+            };
+        }
         if args.iter().any(|a| a == "--install-system") {
             let autostart = !args.iter().any(|a| a == "--autostart=0");
             let desktop_shortcut = args.iter().any(|a| a == "--shortcut=1");

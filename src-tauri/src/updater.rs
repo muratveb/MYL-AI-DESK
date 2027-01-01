@@ -467,11 +467,21 @@ for ($i = 0; $i -lt 40; $i++) {{
     Start-Sleep -Milliseconds 250
 }}
 Start-Sleep -Milliseconds 300
+Stop-Service -Name 'MYLAIDeskService' -Force -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "Name='MYL-AI-DESK.exe'" -ErrorAction SilentlyContinue | Where-Object {{ $_.CommandLine -like '*--desktop-helper*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
+Start-Sleep -Milliseconds 300
 try {{
     Copy-Item -Force -Path $newFile -Destination $target
 }} catch {{
-    $cmd = "Copy-Item -Force -Path '$newFile' -Destination '$target'"
+    $cmd = "Stop-Service -Name 'MYLAIDeskService' -Force -ErrorAction SilentlyContinue; Copy-Item -Force -Path '$newFile' -Destination '$target'"
     Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command',$cmd
+}}
+if ($target -like '*\Program Files\*') {{
+    try {{
+        Start-Process -FilePath $target -ArgumentList '--ensure-service' -Wait -WindowStyle Hidden
+    }} catch {{
+        Start-Process -FilePath $target -ArgumentList '--ensure-service' -Verb RunAs -Wait -WindowStyle Hidden
+    }}
 }}
 Start-Process -FilePath $target
 Start-Sleep -Seconds 2

@@ -144,6 +144,7 @@ pub fn decode_binary_input(data: &[u8]) -> Option<InputEvent> {
             Some(InputEvent::Key { code, down })
         }
         5 => Some(InputEvent::ReleaseAllKeys),
+        6 => Some(InputEvent::SendSas),
         _ => None,
     }
 }
@@ -292,6 +293,10 @@ mod tests {
         assert!(matches!(
             decode_binary_input(&[5]),
             Some(InputEvent::ReleaseAllKeys)
+        ));
+        assert!(matches!(
+            decode_binary_input(&[6]),
+            Some(InputEvent::SendSas)
         ));
         assert!(decode_binary_input(&[9, 0]).is_none());
     }

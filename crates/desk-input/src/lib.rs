@@ -3,6 +3,8 @@ use thiserror::Error;
 
 #[cfg(windows)]
 mod windows_impl;
+#[cfg(windows)]
+pub use windows_impl::WindowsInjector;
 #[cfg(target_os = "macos")]
 mod macos_impl;
 #[cfg(not(any(windows, target_os = "macos")))]
