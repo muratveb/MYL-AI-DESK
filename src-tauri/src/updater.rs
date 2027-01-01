@@ -587,7 +587,8 @@ for ($j = 0; $j -lt 4; $j++) {{
 if (-not $copied) {{
     Write-UpdLog "Launching elevated update script: $elevScript"
     try {{
-        $ep = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$elevScript
+        $elevArg = '"' + $elevScript + '"'
+        $ep = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$elevArg)
         if ($ep -and $ep.ExitCode -eq 0) {{
             $copied = $true
             $serviceUpdated = $true
@@ -621,6 +622,8 @@ Remove-Item -Force -Path '{ps_self}' -ErrorAction SilentlyContinue
 Remove-Item -Force -Path $elevScript -ErrorAction SilentlyContinue
 if ($copied) {{
     Remove-Item -Force -Path $newFile -ErrorAction SilentlyContinue
+    $updDir = Split-Path -Parent $newFile
+    Get-ChildItem -Path $updDir -Filter 'MYL-AI-DESK-v*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 }}
 "#
     );
@@ -704,6 +707,38 @@ mod tests {
             out.status.success(),
             "PowerShell parser failed: stdout={} stderr={}",
             String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_start_process_quoted_file_with_spaces_succeeds() {
+        use std::os::windows::process::CommandExt;
+        let tmp = std::env::temp_dir().join(format!("MYL AI DESK test {}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let script = tmp.join("apply update test.ps1");
+        let marker = tmp.join("ok.txt");
+        let body = format!(
+            "Set-Content -Path '{}' -Value 'OK' -NoNewline\nexit 0\n",
+            marker.display().to_string().replace('\'', "''")
+        );
+        std::fs::write(&script, body).unwrap();
+        let runner = format!(
+            "$elevScript = '{}'; $elevArg = '\"' + $elevScript + '\"'; $p = Start-Process -FilePath 'powershell.exe' -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',$elevArg); exit $p.ExitCode",
+            script.display().to_string().replace('\'', "''")
+        );
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", &runner])
+            .creation_flags(0x0800_0000)
+            .output()
+            .expect("spawn powershell");
+        let ok_txt = std::fs::read_to_string(&marker).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            out.status.success() && ok_txt == "OK",
+            "Quoted Start-Process failed: code={:?} ok_txt={ok_txt:?} stderr={}",
+            out.status.code(),
             String::from_utf8_lossy(&out.stderr)
         );
     }

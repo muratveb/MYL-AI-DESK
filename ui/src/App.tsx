@@ -170,8 +170,24 @@ export default function App() {
     });
   }, [refreshBootstrap]);
 
-  const triggerAppUpdate = useCallback(async (info: UpdateInfo) => {
+  const triggerAppUpdate = useCallback(async (info: UpdateInfo, isAuto = false) => {
     if (!info.download_url || updatingApp) return;
+    try {
+      if (isAuto) {
+        localStorage.setItem(
+          "myl_auto_upd_attempt",
+          JSON.stringify({
+            from: info.current_version,
+            to: info.latest_version,
+            ts: Date.now(),
+          }),
+        );
+      } else {
+        localStorage.removeItem("myl_auto_upd_attempt");
+      }
+    } catch {
+      // ignore storage errors
+    }
     setUpdatingApp(true);
     setUpdateError(null);
     setUpdateProgress({
@@ -218,6 +234,29 @@ export default function App() {
       setAutoUpdateSecs(null);
       return;
     }
+    // Loop guard: if we already auto-attempted this exact version transition within 30 min
+    // and the app restarted on the same old version, stop looping and surface a clear message.
+    try {
+      const raw = localStorage.getItem("myl_auto_upd_attempt");
+      if (raw) {
+        const prev = JSON.parse(raw) as { from?: string; to?: string; ts?: number };
+        if (
+          prev.from === info.current_version &&
+          prev.to === info.latest_version &&
+          typeof prev.ts === "number" &&
+          Date.now() - prev.ts < 30 * 60 * 1000
+        ) {
+          setAutoUpdateCancelledVer(info.latest_version);
+          setUpdateError(
+            `v${info.latest_version} otomatik güncellenemedi (tekrar döngüsü durduruldu). 'Şimdi Güncelle' ile manuel deneyebilirsiniz.`,
+          );
+          setAutoUpdateSecs(null);
+          return;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
     setUpdateDismissed(false);
     setAutoUpdateSecs(20);
     let remaining = 20;
@@ -226,7 +265,7 @@ export default function App() {
       if (remaining <= 0) {
         clearInterval(id);
         setAutoUpdateSecs(0);
-        void triggerAppUpdate(info);
+        void triggerAppUpdate(info, true);
       } else {
         setAutoUpdateSecs(remaining);
       }
