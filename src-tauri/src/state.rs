@@ -137,6 +137,8 @@ pub struct AppState {
     pub host_sessions: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub auth_limiter: Mutex<AuthRateLimiter>,
     pub heartbeat_notify: Arc<tokio::sync::Notify>,
+    pub captive_status: RwLock<crate::captive_portal::CaptivePortalStatus>,
+    pub captive_notify: Arc<tokio::sync::Notify>,
     pub local_ws: Mutex<Option<Arc<crate::local_ws::LocalWsHub>>>,
 }
 
@@ -303,6 +305,8 @@ impl AppState {
         };
 
         let endpoint_id = identity.endpoint_id.clone();
+        let captive_initial =
+            crate::captive_portal::CaptivePortalStatus::initial(vault_state.data.captive_portal.enabled);
 
         let state = Self {
             data_dir,
@@ -328,6 +332,8 @@ impl AppState {
             host_sessions: Mutex::new(HashMap::new()),
             auth_limiter: Mutex::new(AuthRateLimiter::new()),
             heartbeat_notify: Arc::new(tokio::sync::Notify::new()),
+            captive_status: RwLock::new(captive_initial),
+            captive_notify: Arc::new(tokio::sync::Notify::new()),
             local_ws: Mutex::new(None),
         };
 
@@ -585,7 +591,13 @@ impl AppState {
         }
         self.emit_network_status(&app);
 
-        // 2. Start HTTPS-443 tunnel host listener & heartbeat IMMEDIATELY (AnyDesk-style corporate firewall support!).
+        // 2. Start captive portal (FortiGate) auto-login monitor, HTTPS-443 tunnel host listener & heartbeat.
+        let cp_state = Arc::clone(&self);
+        let cp_app = app.clone();
+        tokio::spawn(async move {
+            crate::captive_portal::run_captive_portal_loop(cp_state, cp_app).await;
+        });
+
         let tun_state = Arc::clone(&self);
         let tun_app = app.clone();
         tokio::spawn(async move {
@@ -689,6 +701,7 @@ impl AppState {
                                 st.status_text = "Sunucuya ulaşılamıyor · Tekrar deneniyor...".to_string();
                             }
                             hb_state.emit_network_status(&hb_app);
+                            hb_state.captive_notify.notify_one();
                         }
                     }
                 }

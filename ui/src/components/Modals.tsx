@@ -1,9 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
 import type {
   AdminMessage,
   AliasCheckResult,
   AppSettings,
+  CaptivePortalStatus,
+  CaptivePortalView,
   ConnectErrorPayload,
   IdentityView,
   IncomingRequestPayload,
@@ -796,6 +799,99 @@ export const SettingsModal: React.FC<{
   const [checkingUpd, setCheckingUpd] = useState(false);
   const [updFeedback, setUpdFeedback] = useState<string | null>(null);
 
+  // Captive portal (FortiGate) auto-login state
+  const [cpEnabled, setCpEnabled] = useState(false);
+  const [cpUsername, setCpUsername] = useState("");
+  const [cpPassword, setCpPassword] = useState("");
+  const [cpHasPassword, setCpHasPassword] = useState(false);
+  const [cpPortalUrl, setCpPortalUrl] = useState("");
+  const [cpInterval, setCpInterval] = useState(60);
+  const [cpStatus, setCpStatus] = useState<CaptivePortalStatus | null>(null);
+  const [cpSaving, setCpSaving] = useState(false);
+  const [cpTesting, setCpTesting] = useState(false);
+  const [cpFeedback, setCpFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const applyView = (view: CaptivePortalView) => {
+      if (!active) return;
+      setCpEnabled(view.enabled);
+      setCpUsername(view.username);
+      setCpHasPassword(view.has_password);
+      setCpPortalUrl(view.portal_url);
+      setCpInterval(view.check_interval_secs || 60);
+      setCpStatus(view.status);
+    };
+    api
+      .getCaptivePortalState()
+      .then(applyView)
+      .catch(() => {});
+
+    let unlistenFn: (() => void) | null = null;
+    listen<CaptivePortalStatus>("captive-portal-status", (ev) => {
+      if (active) setCpStatus(ev.payload);
+    })
+      .then((fn) => {
+        if (active) unlistenFn = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      if (unlistenFn) unlistenFn();
+    };
+  }, []);
+
+  const handleSaveCaptive = async () => {
+    setCpSaving(true);
+    setCpFeedback(null);
+    try {
+      const view = await api.saveCaptivePortalConfig({
+        enabled: cpEnabled,
+        username: cpUsername,
+        password: cpPassword.length > 0 ? cpPassword : null,
+        portalUrl: cpPortalUrl.trim() || null,
+        checkIntervalSecs: Math.max(20, Math.min(600, Number(cpInterval) || 60)),
+      });
+      setCpEnabled(view.enabled);
+      setCpHasPassword(view.has_password);
+      setCpPortalUrl(view.portal_url);
+      setCpInterval(view.check_interval_secs);
+      setCpStatus(view.status);
+      setCpPassword("");
+      setCpFeedback("Şifreli kasaya kaydedildi.");
+    } catch (e) {
+      setCpFeedback(`Hata: ${String(e)}`);
+    } finally {
+      setCpSaving(false);
+    }
+  };
+
+  const handleTestCaptive = async () => {
+    setCpTesting(true);
+    setCpFeedback(null);
+    try {
+      // Save unsaved edits first so test always uses the visible form values.
+      await api.saveCaptivePortalConfig({
+        enabled: cpEnabled,
+        username: cpUsername,
+        password: cpPassword.length > 0 ? cpPassword : null,
+        portalUrl: cpPortalUrl.trim() || null,
+        checkIntervalSecs: Math.max(20, Math.min(600, Number(cpInterval) || 60)),
+      });
+      if (cpPassword.length > 0) setCpPassword("");
+      const view = await api.testCaptivePortalNow();
+      setCpHasPassword(view.has_password);
+      setCpStatus(view.status);
+      setCpFeedback(view.status.message);
+    } catch (e) {
+      setCpFeedback(`Test hatası: ${String(e)}`);
+    } finally {
+      setCpTesting(false);
+    }
+  };
+
   const patch = (partial: Partial<AppSettings>) =>
     void onUpdateSettings({ ...settings, ...partial });
 
@@ -968,7 +1064,7 @@ export const SettingsModal: React.FC<{
               <div className="text-slate-200 font-medium">
                 MYL AI DESK{" "}
                 <span className="font-mono text-sky-300">
-                  v{updateInfo?.current_version ?? "0.2.0"}
+                  v{updateInfo?.current_version ?? "0.2.15"}
                 </span>
               </div>
               <div className="text-[11px] text-slate-500 mt-0.5">
@@ -1065,6 +1161,167 @@ export const SettingsModal: React.FC<{
           </div>
 
           {feedback && <div className="text-xs text-emerald-400">{feedback}</div>}
+        </section>
+
+        {/* Corporate Captive Portal (FortiGate) Auto-Login */}
+        <section className="space-y-3 border-b border-slate-800 pb-4 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              Kurumsal Ağ / Captive Portal Otomatik Giriş (FortiGate)
+            </h3>
+            {cpStatus && (
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                  cpStatus.state === "online" || cpStatus.state === "authenticated"
+                    ? "bg-emerald-500/15 text-emerald-300"
+                    : cpStatus.state === "disabled"
+                      ? "bg-slate-700/60 text-slate-400"
+                      : cpStatus.state === "paused_lockout" ||
+                          cpStatus.state === "auth_failed" ||
+                          cpStatus.state === "captcha_blocked"
+                        ? "bg-red-500/15 text-red-300"
+                        : "bg-amber-500/15 text-amber-300"
+                }`}
+              >
+                {cpStatus.state === "online"
+                  ? "İnternet Açık"
+                  : cpStatus.state === "authenticated"
+                    ? "Otomatik Giriş OK"
+                    : cpStatus.state === "disabled"
+                      ? "Kapalı"
+                      : cpStatus.state === "paused_lockout"
+                        ? "Duraklatıldı"
+                        : cpStatus.state === "captcha_blocked"
+                          ? "CAPTCHA"
+                          : cpStatus.state === "auth_failed"
+                            ? "Giriş Reddedildi"
+                            : "Kontrol Ediliyor"}
+              </span>
+            )}
+          </div>
+
+          <div className="bg-slate-950 border border-slate-800 rounded-lg p-3.5 space-y-3">
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <div>
+                <div className="text-slate-200 font-medium">
+                  Otomatik Oturum Açmayı Etkinleştir
+                </div>
+                <div className="text-[10.5px] text-slate-500 mt-0.5">
+                  12 saatlik FortiGate / kurum ağı kesintilerinde bağlantıyı otomatik yeniler.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={cpEnabled}
+                onChange={(e) => setCpEnabled(e.target.checked)}
+                className="setting-check"
+              />
+            </label>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span className="text-slate-400">Kullanıcı Adı / T.C. Kimlik No</span>
+                <input
+                  value={cpUsername}
+                  onChange={(e) => setCpUsername(e.target.value)}
+                  placeholder="Örn: 12345678901"
+                  autoComplete="off"
+                  className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-slate-100"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">Portal Şifresi</span>
+                <input
+                  type="password"
+                  value={cpPassword}
+                  onChange={(e) => setCpPassword(e.target.value)}
+                  placeholder={
+                    cpHasPassword
+                      ? "Kayıtlı şifre korunuyor (değiştirmek için yazın)"
+                      : "Portal şifreniz"
+                  }
+                  autoComplete="new-password"
+                  className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-slate-100"
+                />
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <label className="space-y-1 sm:col-span-2">
+                <span className="text-slate-400">
+                  Özel Portal Adresi (Boş = Otomatik Algıla)
+                </span>
+                <input
+                  value={cpPortalUrl}
+                  onChange={(e) => setCpPortalUrl(e.target.value)}
+                  placeholder="http://10.10.18.254:1000/login?"
+                  className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-slate-100 font-mono text-[11px]"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-slate-400">Kontrol Aralığı (sn)</span>
+                <input
+                  type="number"
+                  min={20}
+                  max={600}
+                  value={cpInterval}
+                  onChange={(e) => setCpInterval(Number(e.target.value))}
+                  className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-slate-100 font-mono"
+                />
+              </label>
+            </div>
+
+            {cpStatus && (
+              <div className="rounded bg-slate-900/90 border border-slate-800 px-2.5 py-2 space-y-1 text-[10.5px]">
+                <div className="text-slate-300">{cpStatus.message}</div>
+                <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-slate-500 font-mono">
+                  <span>Başarılı giriş: {cpStatus.auth_count}</span>
+                  {cpStatus.last_auth_ms && (
+                    <span>
+                      Son giriş:{" "}
+                      {new Date(cpStatus.last_auth_ms).toLocaleTimeString("tr-TR")}
+                    </span>
+                  )}
+                  {cpStatus.keepalive_active && (
+                    <span className="text-emerald-400">Keepalive aktif</span>
+                  )}
+                </div>
+                {cpStatus.last_portal_url && (
+                  <div className="text-[10px] text-slate-500 font-mono break-all">
+                    Portal: {cpStatus.last_portal_url}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <span className="text-[10px] text-slate-500">
+                Bilgiler yalnızca bu cihazda AES-256-GCM şifreli kasada saklanır; hiçbir sunucuya gönderilmez.
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={cpTesting || cpSaving}
+                  onClick={() => void handleTestCaptive()}
+                  className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {cpTesting ? "Test ediliyor..." : "Şimdi Test Et / Giriş Yap"}
+                </button>
+                <button
+                  type="button"
+                  disabled={cpSaving || cpTesting}
+                  onClick={() => void handleSaveCaptive()}
+                  className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {cpSaving ? "Kaydediliyor..." : "Şifreli Kaydet"}
+                </button>
+              </div>
+            </div>
+
+            {cpFeedback && (
+              <div className="text-[11px] text-emerald-400">{cpFeedback}</div>
+            )}
+          </div>
         </section>
 
         {/* TOFU Trusted Peers */}

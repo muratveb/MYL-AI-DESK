@@ -1079,3 +1079,69 @@ pub async fn install_app_update(
     )
     .await
 }
+
+#[tauri::command]
+pub async fn get_captive_portal_state(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::captive_portal::CaptivePortalView, String> {
+    Ok(crate::captive_portal::build_view(&state))
+}
+
+#[tauri::command]
+pub async fn save_captive_portal_config(
+    enabled: bool,
+    username: String,
+    password: Option<String>,
+    portal_url: Option<String>,
+    check_interval_secs: Option<u64>,
+    clear_password: Option<bool>,
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<crate::captive_portal::CaptivePortalView, String> {
+    let trimmed_url = portal_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    if let Some(ref u) = trimmed_url {
+        let parsed = reqwest::Url::parse(u)
+            .map_err(|_| "Portal adresi geçerli bir HTTP/HTTPS URL olmalıdır.".to_string())?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("Portal adresi http:// veya https:// ile başlamalıdır.".into());
+        }
+    }
+
+    let interval = check_interval_secs.unwrap_or(60).clamp(20, 600);
+    let trimmed_user = username.trim().to_string();
+
+    {
+        let mut v = state.vault.write().map_err(|_| "Vault lock error".to_string())?;
+        if v.locked {
+            return Err("Kasa kilitli.".into());
+        }
+        let cp = &mut v.data.captive_portal;
+        cp.enabled = enabled;
+        cp.username = trimmed_user;
+        cp.portal_url = trimmed_url;
+        cp.check_interval_secs = interval;
+        if clear_password == Some(true) {
+            cp.password = None;
+        } else if let Some(pw) = password
+            && !pw.is_empty()
+        {
+            cp.password = Some(pw);
+        }
+    }
+    state.save_vault()?;
+    crate::captive_portal::reset_lockout_and_emit(&state, &app, enabled);
+    state.captive_notify.notify_one();
+    Ok(crate::captive_portal::build_view(&state))
+}
+
+#[tauri::command]
+pub async fn test_captive_portal_now(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<crate::captive_portal::CaptivePortalView, String> {
+    Ok(crate::captive_portal::run_captive_portal_check_now(&state, &app).await)
+}

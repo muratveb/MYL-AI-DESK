@@ -3,8 +3,8 @@ pub mod identity;
 pub mod protocol;
 
 pub use addressbook::{
-    AppSettings, DiscoveredPeer, Folder, LookMode, RecentSession, SavedDevice, ThemeMode,
-    TrustedPeer, VaultData,
+    AppSettings, CaptivePortalConfig, DiscoveredPeer, Folder, LookMode, RecentSession, SavedDevice,
+    ThemeMode, TrustedPeer, VaultData,
 };
 pub use identity::{
     ALIAS_DOMAIN, ConnectTarget, DeviceAlias, DeviceId, DeviceIdentity, IdentityError,

@@ -124,6 +124,37 @@ export interface AppSettings {
   registry_url: string;
 }
 
+export interface CaptivePortalStatus {
+  state:
+    | "disabled"
+    | "idle"
+    | "online"
+    | "authenticated"
+    | "portal_detected"
+    | "auth_failed"
+    | "paused_lockout"
+    | "captcha_blocked"
+    | "error"
+    | string;
+  message: string;
+  last_check_ms: number | null;
+  last_auth_ms: number | null;
+  last_portal_url: string | null;
+  auth_count: number;
+  consecutive_auth_failures: number;
+  paused_for_lockout: boolean;
+  keepalive_active: boolean;
+}
+
+export interface CaptivePortalView {
+  enabled: boolean;
+  username: string;
+  has_password: boolean;
+  portal_url: string;
+  check_interval_secs: number;
+  status: CaptivePortalStatus;
+}
+
 export interface AliasCheckResult {
   normalized: string | null;
   valid: boolean;

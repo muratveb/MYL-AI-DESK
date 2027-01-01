@@ -153,6 +153,38 @@ impl Default for AppSettings {
     }
 }
 
+fn default_captive_interval() -> u64 {
+    60
+}
+
+/// Encrypted local captive-portal (e.g. FortiGate /fgtauth) auto-login configuration.
+/// Stored strictly inside `vault.myldesk` (AES-256-GCM) and never transmitted to any server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptivePortalConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub portal_url: Option<String>,
+    #[serde(default = "default_captive_interval")]
+    pub check_interval_secs: u64,
+}
+
+impl Default for CaptivePortalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            username: String::new(),
+            password: None,
+            portal_url: None,
+            check_interval_secs: default_captive_interval(),
+        }
+    }
+}
+
 /// Complete encrypted local vault contents (never leaves the user's disk).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultData {
@@ -169,6 +201,8 @@ pub struct VaultData {
     pub recent: Vec<RecentSession>,
     #[serde(default)]
     pub settings: AppSettings,
+    #[serde(default)]
+    pub captive_portal: CaptivePortalConfig,
 }
 
 impl Default for VaultData {
@@ -181,6 +215,7 @@ impl Default for VaultData {
             trusted_peers: HashMap::new(),
             recent: Vec::new(),
             settings: AppSettings::default(),
+            captive_portal: CaptivePortalConfig::default(),
         }
     }
 }

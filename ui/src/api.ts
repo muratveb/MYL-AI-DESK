@@ -4,6 +4,7 @@ import type {
   AliasCheckResult,
   AppSettings,
   BootstrapState,
+  CaptivePortalView,
   ClaimAliasResponse,
   DeviceOnlineStatus,
   IdentityView,
@@ -126,4 +127,24 @@ export const api = {
     }),
   replyAdminMessage: (body: string) =>
     invoke<AdminMessage>("reply_admin_message", { body }),
+  getCaptivePortalState: () =>
+    invoke<CaptivePortalView>("get_captive_portal_state"),
+  saveCaptivePortalConfig: (params: {
+    enabled: boolean;
+    username: string;
+    password?: string | null;
+    portalUrl?: string | null;
+    checkIntervalSecs?: number;
+    clearPassword?: boolean;
+  }) =>
+    invoke<CaptivePortalView>("save_captive_portal_config", {
+      enabled: params.enabled,
+      username: params.username,
+      password: params.password ?? null,
+      portalUrl: params.portalUrl ?? null,
+      checkIntervalSecs: params.checkIntervalSecs ?? 60,
+      clearPassword: params.clearPassword ?? false,
+    }),
+  testCaptivePortalNow: () =>
+    invoke<CaptivePortalView>("test_captive_portal_now"),
 };
