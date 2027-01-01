@@ -161,4 +161,6 @@ export const api = {
     }),
   testCaptivePortalNow: () =>
     invoke<CaptivePortalView>("test_captive_portal_now"),
+  openExternalUrl: (url: string) =>
+    invoke<void>("open_external_url", { url }),
 };

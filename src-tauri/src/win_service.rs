@@ -22,7 +22,7 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{
     AdjustTokenPrivileges, DuplicateTokenEx, LUID_AND_ATTRIBUTES, PSECURITY_DESCRIPTOR,
-    SECURITY_ATTRIBUTES, SE_PRIVILEGE_ENABLED, SecurityIdentification, SetTokenInformation,
+    SECURITY_ATTRIBUTES, SE_PRIVILEGE_ENABLED, SecurityImpersonation, SetTokenInformation,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
     TOKEN_PRIVILEGES, TOKEN_QUERY, TokenPrimary, TokenSessionId,
 };
@@ -52,9 +52,41 @@ pub const SERVICE_DISPLAY_NAME: &str = "MYL AI DESK Sistem Servisi";
 const NO_WINDOW_FLAG: u32 = 0x0800_0000;
 const MAX_CAPTURE_MONITOR: u32 = 16;
 const MAX_INPUT_PAYLOAD: usize = 64 * 1024;
+const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)";
+const MAX_SVC_LOG_BYTES: u64 = 256 * 1024;
 
 static SERVICE_STOP: AtomicBool = AtomicBool::new(false);
 static SERVICE_STATUS_HANDLE_RAW: AtomicIsize = AtomicIsize::new(0);
+
+fn build_sc_bin_path_value(exe_path: &Path) -> String {
+    format!("\"{}\" --service", exe_path.display())
+}
+
+fn log_svc(msg: &str) {
+    use std::io::Write;
+    let dir = std::path::PathBuf::from(r"C:\ProgramData\MYL AI DESK");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("service.log");
+    let truncate = std::fs::metadata(&path)
+        .map(|m| m.len() > MAX_SVC_LOG_BYTES)
+        .unwrap_or(false);
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(truncate)
+        .append(!truncate)
+        .open(&path)
+    else {
+        return;
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = writeln!(f, "[{ts}] {msg}");
+}
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -135,21 +167,22 @@ pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
 
     stop_service();
 
-    let bin_path = format!("\"{}\" --service", exe_path.display());
-    let bin_arg = format!("binPath= {bin_path}");
-    let display_arg = format!("DisplayName= {SERVICE_DISPLAY_NAME}");
+    let bin_path = build_sc_bin_path_value(exe_path);
+    let already_exists = is_service_installed();
 
-    let status = if is_service_installed() {
+    let status = if already_exists {
         hidden_cmd("sc.exe")
             .args([
                 "config",
                 SERVICE_NAME,
-                &bin_arg,
+                "binPath=",
+                &bin_path,
                 "start=",
                 "auto",
                 "obj=",
                 "LocalSystem",
-                &display_arg,
+                "DisplayName=",
+                SERVICE_DISPLAY_NAME,
             ])
             .output()
     } else {
@@ -157,12 +190,14 @@ pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
             .args([
                 "create",
                 SERVICE_NAME,
-                &bin_arg,
+                "binPath=",
+                &bin_path,
                 "start=",
                 "auto",
                 "obj=",
                 "LocalSystem",
-                &display_arg,
+                "DisplayName=",
+                SERVICE_DISPLAY_NAME,
             ])
             .output()
     }
@@ -170,6 +205,7 @@ pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
 
     if !status.status.success() {
         let msg = String::from_utf8_lossy(&status.stdout).trim().to_string();
+        log_svc(&format!("sc create/config failed: {msg}"));
         return Err(format!("MYLAIDeskService kaydedilemedi: {msg}"));
     }
 
@@ -198,17 +234,20 @@ pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
     if !start_out.status.success() {
         let txt = String::from_utf8_lossy(&start_out.stdout);
         if !txt.contains("RUNNING") && !txt.contains("1056") {
+            log_svc(&format!("sc start failed: {}", txt.trim()));
             return Err(format!("MYLAIDeskService başlatılamadı: {}", txt.trim()));
         }
     }
 
-    for _ in 0..15 {
+    for _ in 0..20 {
         if is_service_running() {
+            log_svc("MYLAIDeskService verified RUNNING");
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    Ok(())
+    log_svc("MYLAIDeskService did not reach RUNNING within 4s");
+    Err("MYLAIDeskService başlatıldı ancak RUNNING durumuna geçemedi.".to_string())
 }
 
 // ============================================================================
@@ -323,7 +362,7 @@ fn spawn_helper_in_session(session_id: u32) -> Option<HelperChild> {
             cur_token,
             TOKEN_ALL_ACCESS,
             None,
-            SecurityIdentification,
+            SecurityImpersonation,
             TokenPrimary,
             &mut dup_token,
         );
@@ -393,6 +432,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
         0,
         0,
     );
+    log_svc("service_main RUNNING");
 
     let mut child: Option<HelperChild> = None;
     while !SERVICE_STOP.load(Ordering::SeqCst) {
@@ -407,6 +447,11 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
                     old.terminate();
                 }
                 child = spawn_helper_in_session(active_session);
+                if child.is_some() {
+                    log_svc(&format!("spawned --desktop-helper in session {active_session}"));
+                } else {
+                    log_svc(&format!("failed to spawn --desktop-helper in session {active_session}"));
+                }
             }
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -415,6 +460,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     if let Some(old) = child.take() {
         old.terminate();
     }
+    log_svc("service_main STOPPED");
     report_service_status(SERVICE_STOPPED.0, 0, 0, 0);
 }
 
@@ -436,7 +482,8 @@ pub fn run_windows_service() -> i32 {
 // ============================================================================
 
 fn normalize_path_cmp(s: &str) -> String {
-    s.replace('/', "\\")
+    s.trim_start_matches(r"\\?\")
+        .replace('/', "\\")
         .trim_end_matches('\\')
         .to_ascii_lowercase()
 }
@@ -624,9 +671,10 @@ pub fn run_desktop_helper() -> i32 {
     };
 
     let pipe_name = to_wide_null(PIPE_NAME);
-    // Allow SYSTEM (full), Built-in Administrators (full), and Interactive Users (RW).
-    // Plus explicit executable-path verification after every ConnectNamedPipe!
-    let sddl = to_wide_null("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+    // Allow SYSTEM (full), Built-in Administrators (full), and Interactive Users (RW),
+    // with Medium Mandatory Integrity Label so user-session MYL-AI-DESK.exe can connect!
+    // Every connection is additionally verified by full executable path.
+    let sddl = to_wide_null(PIPE_SDDL);
     let mut sd = PSECURITY_DESCRIPTOR::default();
     let sd_ok = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -637,6 +685,7 @@ pub fn run_desktop_helper() -> i32 {
         )
         .is_ok()
     };
+    log_svc(&format!("helper pipe listening (sd_ok={sd_ok})"));
 
     loop {
         let sa = if sd_ok {
@@ -676,12 +725,14 @@ pub fn run_desktop_helper() -> i32 {
         }
 
         if !verify_pipe_client_exe(pipe, &expected_exe) {
+            log_svc("helper rejected unauthorized pipe client");
             unsafe {
                 let _ = DisconnectNamedPipe(pipe);
                 let _ = CloseHandle(pipe);
             }
             continue;
         }
+        log_svc("helper accepted pipe client");
 
         let raw = pipe.0 as isize;
         let _ = std::thread::Builder::new()
@@ -698,5 +749,18 @@ pub fn run_desktop_helper() -> i32 {
         }
         let _ = ptr::null::<u8>();
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sc_bin_path_has_no_leading_space() {
+        let val = build_sc_bin_path_value(Path::new(r"C:\Program Files\MYL AI DESK\MYL-AI-DESK.exe"));
+        assert!(!val.starts_with(' '));
+        assert_eq!(val, r#""C:\Program Files\MYL AI DESK\MYL-AI-DESK.exe" --service"#);
+        assert!(PIPE_SDDL.contains("S:(ML;;NW;;;ME)"));
     }
 }

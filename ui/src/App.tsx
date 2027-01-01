@@ -815,6 +815,7 @@ export default function App() {
 
       <StatusBar
         lang={boot.settings.language}
+        appVersion={boot.app_version}
         network={boot.network}
         activeTab={activeTab}
         tabCount={tabs.length}

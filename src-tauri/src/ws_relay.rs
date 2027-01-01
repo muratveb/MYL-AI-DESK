@@ -319,6 +319,7 @@ pub async fn try_run_ws_host_session(
         let mut refined_sent = false;
         let mut last_sent_was_native = false;
         let mut last_mon_refresh = Instant::now() - Duration::from_secs(10);
+        let mut last_cap_err_log = Instant::now() - Duration::from_secs(10);
         let mut last_cursor: Option<&'static str> = None;
 
         // Auto picks the highest crisp native quality the WSS link can carry and steps down only on congestion.
@@ -499,22 +500,30 @@ pub async fn try_run_ws_host_session(
                 let _ = s.send(Message::Text(pkt.into())).await;
             }
 
-            if let Ok(tiles) = res
-                && !tiles.is_empty()
-            {
-                let first_hash = tiles[0].hash;
-                last_sent_was_native = opts.max_width.is_none();
-                if need_refine {
-                    refined_sent = true;
-                } else {
-                    if last_hash != Some(first_hash) {
-                        last_change_at = Instant::now();
-                        refined_sent = false;
+            match res {
+                Ok(tiles) if !tiles.is_empty() => {
+                    let first_hash = tiles[0].hash;
+                    last_sent_was_native = opts.max_width.is_none();
+                    if need_refine {
+                        refined_sent = true;
+                    } else {
+                        if last_hash != Some(first_hash) {
+                            last_change_at = Instant::now();
+                            refined_sent = false;
+                        }
+                        last_hash = Some(first_hash);
                     }
-                    last_hash = Some(first_hash);
+                    if frame_tx.send(Some(Arc::new(tiles))).is_err() {
+                        break;
+                    }
                 }
-                if frame_tx.send(Some(Arc::new(tiles))).is_err() {
-                    break;
+                Ok(_) => {}
+                Err(e) => {
+                    if last_cap_err_log.elapsed() >= Duration::from_secs(3) {
+                        last_cap_err_log = Instant::now();
+                        warn!("WSS capture error: {e}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
                 }
             }
 

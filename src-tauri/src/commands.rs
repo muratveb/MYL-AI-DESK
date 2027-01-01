@@ -26,6 +26,7 @@ pub struct IdentityView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BootstrapState {
+    pub app_version: String,
     pub identity: IdentityView,
     pub network: NetworkStatus,
     pub install_status: crate::installer::InstallStatus,
@@ -69,6 +70,7 @@ pub async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Boot
 
     let v = state.vault.read().unwrap();
     Ok(BootstrapState {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
         identity,
         network,
         install_status,
@@ -1178,4 +1180,37 @@ pub async fn test_captive_portal_now(
     app: AppHandle,
 ) -> Result<crate::captive_portal::CaptivePortalView, String> {
     Ok(crate::captive_portal::run_captive_portal_check_now(&state, &app).await)
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("Yalnızca HTTP/HTTPS bağlantıları açılabilir.".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Bağlantı açılamadı: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Bağlantı açılamadı: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Bağlantı açılamadı: {e}"))?;
+    }
+    Ok(())
 }

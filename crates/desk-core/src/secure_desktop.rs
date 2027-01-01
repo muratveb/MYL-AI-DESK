@@ -4,10 +4,12 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, DESKTOP_ACCESS_FLAGS, GetUserObjectInformationW, HDESK, OpenInputDesktop,
-    SetThreadDesktop, UOI_NAME,
+    CloseDesktop, DESKTOP_ACCESS_FLAGS, GetThreadDesktop, GetUserObjectInformationW, HDESK,
+    OpenInputDesktop, SetThreadDesktop, UOI_NAME,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::core::{PCSTR, PCWSTR};
 
 use crate::protocol::{InputEvent, MonitorRect};
@@ -118,7 +120,17 @@ pub fn sync_thread_to_input_desktop(
     };
 
     let name = read_desktop_name(hdesk).unwrap_or_default();
-    if !current_name.is_empty() && !name.is_empty() && current_name.eq_ignore_ascii_case(&name) {
+    let thread_desk_name = unsafe {
+        GetThreadDesktop(GetCurrentThreadId())
+            .ok()
+            .and_then(read_desktop_name)
+            .unwrap_or_default()
+    };
+    if !thread_desk_name.is_empty()
+        && !name.is_empty()
+        && thread_desk_name.eq_ignore_ascii_case(&name)
+    {
+        *current_name = name;
         unsafe {
             let _ = CloseDesktop(hdesk);
         }
@@ -225,11 +237,30 @@ impl SecurePipeClient {
         {
             return Err("Sistem servisi henüz hazır değil.".to_string());
         }
-        match OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
+        let open_pipe = || OpenOptions::new().read(true).write(true).open(PIPE_NAME);
+        match open_pipe() {
             Ok(f) => {
                 self.retry_after = None;
                 self.pipe = Some(f);
                 Ok(self.pipe.as_mut().unwrap())
+            }
+            Err(e) if e.raw_os_error() == Some(231) => {
+                // ERROR_PIPE_BUSY: wait briefly for next pipe instance and retry immediately.
+                let wide: Vec<u16> = PIPE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    let _ = WaitNamedPipeW(PCWSTR(wide.as_ptr()), 1000);
+                }
+                match open_pipe() {
+                    Ok(f) => {
+                        self.retry_after = None;
+                        self.pipe = Some(f);
+                        Ok(self.pipe.as_mut().unwrap())
+                    }
+                    Err(e2) => {
+                        self.retry_after = Some(Instant::now() + CONNECT_RETRY_BACKOFF);
+                        Err(format!("Güvenli masaüstü servisi meşgul: {e2}"))
+                    }
+                }
             }
             Err(e) => {
                 self.retry_after = Some(Instant::now() + CONNECT_RETRY_BACKOFF);

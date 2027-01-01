@@ -590,6 +590,7 @@ pub fn run() {
             commands::get_captive_portal_state,
             commands::save_captive_portal_config,
             commands::test_captive_portal_now,
+            commands::open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MYL AI DESK");

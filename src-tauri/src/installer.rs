@@ -198,8 +198,7 @@ mod win {
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
             REG_RUN_NAME,
         );
-        let service_installed =
-            crate::win_service::is_service_running() || crate::win_service::is_service_installed();
+        let service_installed = crate::win_service::is_service_running();
         let autostart_enabled = run_hklm || run_hkcu || task_exists(TASK_NAME) || service_installed;
 
         InstallStatus {
@@ -498,8 +497,9 @@ mod win {
         if system_scope {
             if let Err(e) = crate::win_service::install_and_start_service(&target) {
                 tracing::warn!("MYLAIDeskService kurulamadı: {e}");
+                service_installed = false;
             } else {
-                service_installed = true;
+                service_installed = crate::win_service::is_service_running();
             }
         }
 

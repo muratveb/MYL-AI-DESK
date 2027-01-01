@@ -222,6 +222,7 @@ export interface UpdateProgress {
 }
 
 export interface BootstrapState {
+  app_version: string;
   identity: IdentityView;
   network: NetworkStatus;
   install_status: InstallStatus;

@@ -477,9 +477,8 @@ try {{
     Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command',$cmd
 }}
 if ($target -like '*\Program Files\*') {{
-    try {{
-        Start-Process -FilePath $target -ArgumentList '--ensure-service' -Wait -WindowStyle Hidden
-    }} catch {{
+    $svcProc = Start-Process -FilePath $target -ArgumentList '--ensure-service' -Wait -PassThru -WindowStyle Hidden
+    if (-not $svcProc -or $svcProc.ExitCode -ne 0) {{
         Start-Process -FilePath $target -ArgumentList '--ensure-service' -Verb RunAs -Wait -WindowStyle Hidden
     }}
 }}
