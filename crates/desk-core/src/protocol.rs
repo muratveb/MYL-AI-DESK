@@ -166,6 +166,35 @@ pub enum ControlMessage {
     CursorShape {
         shape: String,
     },
+    SwitchSidesRequest {
+        requester_target: String,
+        requester_label: String,
+    },
+    RemoteRestart,
+    FileClipStart {
+        batch_id: String,
+        file_idx: u32,
+        file_count: u32,
+        filename: String,
+        total_size: u64,
+    },
+    FileClipChunk {
+        batch_id: String,
+        file_idx: u32,
+        offset: u64,
+        data_b64: String,
+    },
+    FileClipCommit {
+        batch_id: String,
+        file_idx: u32,
+        blake3_hex: String,
+        auto_paste: bool,
+    },
+    FileClipAck {
+        batch_id: String,
+        ok: bool,
+        message: String,
+    },
     Disconnect {
         reason: String,
     },

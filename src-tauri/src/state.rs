@@ -140,6 +140,9 @@ pub struct AppState {
     pub captive_status: RwLock<crate::captive_portal::CaptivePortalStatus>,
     pub captive_notify: Arc<tokio::sync::Notify>,
     pub local_ws: Mutex<Option<Arc<crate::local_ws::LocalWsHub>>>,
+    pub pending_switch_accept: Mutex<Option<(String, Instant)>>,
+    pub last_clip_sig: Mutex<HashMap<String, String>>,
+    pub recordings: Mutex<HashMap<String, (std::fs::File, PathBuf)>>,
 }
 
 fn migrate_legacy_registry_url(data: &mut VaultData) -> bool {
@@ -335,6 +338,9 @@ impl AppState {
             captive_status: RwLock::new(captive_initial),
             captive_notify: Arc::new(tokio::sync::Notify::new()),
             local_ws: Mutex::new(None),
+            pending_switch_accept: Mutex::new(None),
+            last_clip_sig: Mutex::new(HashMap::new()),
+            recordings: Mutex::new(HashMap::new()),
         };
 
         if need_save {
@@ -542,6 +548,7 @@ impl AppState {
     }
 
     pub async fn start_networking(self: Arc<Self>, app: AppHandle) {
+        crate::clipboard_files::cleanup_stale_staging_dirs();
         if let Some(hub) = crate::local_ws::start_local_ws_hub().await {
             *self.local_ws.lock().await = Some(hub);
         }
@@ -897,6 +904,29 @@ impl AppState {
         }
         let _ = self.save_vault();
         Ok(())
+    }
+
+    /// Checks (and consumes) a pending reverse-connection auto-accept from `request_switch_sides`.
+    pub async fn take_switch_accept(&self, caller_id: &str, caller_alias: Option<&str>) -> bool {
+        let mut guard = self.pending_switch_accept.lock().await;
+        let Some((expected, expires_at)) = guard.as_ref() else {
+            return false;
+        };
+        if Instant::now() > *expires_at {
+            *guard = None;
+            return false;
+        }
+        let exp_norm = norm_peer_key(expected);
+        let id_match = norm_peer_key(caller_id) == exp_norm;
+        let alias_match = caller_alias
+            .map(norm_peer_key)
+            .is_some_and(|a| a == exp_norm);
+        if id_match || alias_match {
+            *guard = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub async fn disconnect_all_sessions(&self) {

@@ -19,6 +19,7 @@ import type {
   SessionClosedEvent,
   SessionCursorEvent,
   SessionStatsEvent,
+  SwitchSidesEvent,
   UpdateInfo,
   UpdateProgress,
 } from "./types";
@@ -358,6 +359,17 @@ export default function App() {
 
     void listen<UpdateProgress>("update-progress", (ev) => {
       setUpdateProgress(ev.payload);
+    }).then((u) => unsubs.push(u));
+
+    void listen<SwitchSidesEvent>("switch-sides-requested", (ev) => {
+      const { session_id, target, label } = ev.payload;
+      if (session_id) {
+        void api.disconnectHostSession(session_id);
+        setHostSession((prev) => (prev?.session_id === session_id ? null : prev));
+      }
+      if (target) {
+        void handleConnect(target, label || target, "#38bdf8", null, false);
+      }
     }).then((u) => unsubs.push(u));
 
     void listen("tray-new-connection", () => {
@@ -781,6 +793,7 @@ export default function App() {
             <RemoteView
               tab={tab}
               lang={boot.settings.language}
+              clipboardFileTransfer={boot.settings.clipboard_file_transfer ?? true}
               registerCanvas={registerCanvas}
               onSendInput={sendFastInput}
               onChangeMonitor={(tabId, idx) => {

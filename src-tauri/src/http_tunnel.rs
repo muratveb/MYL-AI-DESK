@@ -159,6 +159,9 @@ async fn handle_tunnel_session(
     let mut reject_reason: Option<String> = None;
 
     match &req.auth {
+        _ if state.take_switch_accept(&req.caller_id, req.caller_alias.as_deref()).await => {
+            accepted = true;
+        }
         AuthPayload::UnattendedPassword { password } => {
             let mut limiter = state.auth_limiter.lock().await;
             if limiter.is_locked() {
@@ -321,6 +324,8 @@ async fn handle_tunnel_session(
         settings.default_quality,
         permissions,
         stop_rx.clone(),
+        app.clone(),
+        Arc::clone(&state),
     )
     .await?;
     if ws_handled {

@@ -1064,7 +1064,7 @@ export const SettingsModal: React.FC<{
               <div className="text-slate-200 font-medium">
                 MYL AI DESK{" "}
                 <span className="font-mono text-sky-300">
-                  v{updateInfo?.current_version ?? "0.2.18"}
+                  v{updateInfo?.current_version ?? "0.2.19"}
                 </span>
               </div>
               <div className="text-[11px] text-slate-500 mt-0.5">
@@ -1122,6 +1122,22 @@ export const SettingsModal: React.FC<{
               type="checkbox"
               checked={settings.require_consent}
               onChange={(e) => patch({ require_consent: e.target.checked })}
+              className="setting-check"
+            />
+          </label>
+          <label className="flex items-center justify-between gap-3 cursor-pointer">
+            <div>
+              <span className="text-slate-200">
+                Dosya Kopyala-Yapıştır Transferi (Ctrl+C / Ctrl+V)
+              </span>
+              <div className="text-[10.5px] text-slate-500">
+                Varsayılan açık: bir dosyayı kopyalayıp karşı bilgisayarda doğrudan yapıştırabilirsiniz.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.clipboard_file_transfer ?? true}
+              onChange={(e) => patch({ clipboard_file_transfer: e.target.checked })}
               className="setting-check"
             />
           </label>

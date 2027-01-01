@@ -172,3 +172,46 @@ export const IconArrowRight: React.FC<P> = ({ className = "w-3.5 h-3.5" }) => (
     <path d="M5 12h14M13 6l6 6-6 6" />
   </svg>
 );
+
+export const IconBolt: React.FC<P> = ({ className = "w-3.5 h-3.5" }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z" />
+  </svg>
+);
+
+export const IconSwitch: React.FC<P> = ({ className = "w-3.5 h-3.5" }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <path d="m17 3 4 4-4 4" />
+    <path d="M3 7h18" />
+    <path d="m7 21-4-4 4-4" />
+    <path d="M21 17H3" />
+  </svg>
+);
+
+export const IconCamera: React.FC<P> = ({ className = "w-3.5 h-3.5" }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z" />
+    <circle cx="12" cy="13" r="3" />
+  </svg>
+);
+
+export const IconRecord: React.FC<P & { active?: boolean }> = ({ className = "w-3.5 h-3.5", active }) => (
+  <svg viewBox="0 0 24 24" fill={active ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.9" className={className}>
+    <circle cx="12" cy="12" r="8" />
+    {!active && <circle cx="12" cy="12" r="3.2" fill="currentColor" />}
+  </svg>
+);
+
+export const IconPower: React.FC<P> = ({ className = "w-3.5 h-3.5" }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <path d="M12 2v10" />
+    <path d="M18.4 6.6a9 9 0 1 1-12.77.04" />
+  </svg>
+);
+
+export const IconTerminal: React.FC<P> = ({ className = "w-3.5 h-3.5" }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" className={className}>
+    <rect x="3" y="4" width="18" height="16" rx="2" />
+    <path d="m7 9 3 3-3 3M13 15h4" />
+  </svg>
+);

@@ -202,6 +202,8 @@ pub async fn try_run_ws_host_session(
     initial_quality: QualityPreset,
     permissions: SessionPermissions,
     stop_rx: watch::Receiver<bool>,
+    app: AppHandle,
+    state: Arc<AppState>,
 ) -> Result<(bool, Option<Box<dyn ScreenCapturer>>), String> {
     let c_topic = ctrl_topic(&tunnel_id);
     let v_topic = vid_topic(&tunnel_id);
@@ -649,6 +651,7 @@ pub async fn try_run_ws_host_session(
 
     // Main control receiver loop (independent WebSocket -> instant clicks & keys!)
     let mut injector = create_injector();
+    let mut file_rx = crate::clipboard_files::FileClipReceiver::new();
     let mut ctrl_stop = stop_rx.clone();
     loop {
         let ws_item = tokio::select! {
@@ -716,6 +719,165 @@ pub async fn try_run_ws_host_session(
                                 let _ = cb.set_text(text);
                             }
                         });
+                    }
+                }
+                ControlMessage::SwitchSidesRequest {
+                    requester_target,
+                    requester_label,
+                } => {
+                    if permissions.allow_input {
+                        let _ = app.emit(
+                            "switch-sides-requested",
+                            serde_json::json!({
+                                "session_id": format!("tun-{tunnel_id}"),
+                                "target": requester_target,
+                                "label": requester_label,
+                            }),
+                        );
+                    }
+                }
+                ControlMessage::RemoteRestart => {
+                    if permissions.allow_input {
+                        tokio::task::spawn_blocking(|| {
+                            if let Err(e) = crate::clipboard_files::perform_local_restart() {
+                                warn!("WSS remote restart failed: {e}");
+                            }
+                        });
+                    }
+                }
+                ControlMessage::FileClipStart {
+                    batch_id,
+                    file_idx,
+                    file_count,
+                    filename,
+                    total_size,
+                } => {
+                    if permissions.allow_clipboard
+                        && state.current_settings().clipboard_file_transfer
+                        && let Err(e) = file_rx.handle_start(
+                            &batch_id,
+                            file_idx,
+                            file_count,
+                            &filename,
+                            total_size,
+                        )
+                    {
+                        let ack = CtrlBatchPayload {
+                            msgs: vec![ControlMessage::FileClipAck {
+                                batch_id,
+                                ok: false,
+                                message: e,
+                            }],
+                        };
+                        let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "fack");
+                        let mut s = ctrl_sink.lock().await;
+                        let _ = s.send(Message::Text(pkt.into())).await;
+                    }
+                }
+                ControlMessage::FileClipChunk {
+                    batch_id,
+                    file_idx,
+                    offset,
+                    data_b64,
+                } => {
+                    if permissions.allow_clipboard
+                        && state.current_settings().clipboard_file_transfer
+                        && let Err(e) = file_rx.handle_chunk(&batch_id, file_idx, offset, &data_b64)
+                    {
+                        let ack = CtrlBatchPayload {
+                            msgs: vec![ControlMessage::FileClipAck {
+                                batch_id,
+                                ok: false,
+                                message: e,
+                            }],
+                        };
+                        let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "fack");
+                        let mut s = ctrl_sink.lock().await;
+                        let _ = s.send(Message::Text(pkt.into())).await;
+                    }
+                }
+                ControlMessage::FileClipCommit {
+                    batch_id,
+                    file_idx,
+                    blake3_hex,
+                    auto_paste,
+                } => {
+                    if permissions.allow_clipboard
+                        && state.current_settings().clipboard_file_transfer
+                    {
+                        match file_rx.handle_commit(
+                            &batch_id,
+                            file_idx,
+                            &blake3_hex,
+                            auto_paste,
+                            true,
+                        ) {
+                            Ok(Some(ready)) => {
+                                let count = ready.paths.len();
+                                let ack = CtrlBatchPayload {
+                                    msgs: vec![ControlMessage::FileClipAck {
+                                        batch_id: ready.batch_id,
+                                        ok: true,
+                                        message: format!("{count} dosya panoya kopyalandı."),
+                                    }],
+                                };
+                                let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "fack");
+                                {
+                                    let mut s = ctrl_sink.lock().await;
+                                    let _ = s.send(Message::Text(pkt.into())).await;
+                                }
+                                if ready.auto_paste && permissions.allow_input {
+                                    let bounds = *active_bounds.read().await;
+                                    let mod_key = if cfg!(target_os = "macos") {
+                                        "MetaLeft"
+                                    } else {
+                                        "ControlLeft"
+                                    };
+                                    let _ = injector.inject(
+                                        &InputEvent::Key {
+                                            code: mod_key.into(),
+                                            down: true,
+                                        },
+                                        bounds,
+                                    );
+                                    let _ = injector.inject(
+                                        &InputEvent::Key {
+                                            code: "KeyV".into(),
+                                            down: true,
+                                        },
+                                        bounds,
+                                    );
+                                    let _ = injector.inject(
+                                        &InputEvent::Key {
+                                            code: "KeyV".into(),
+                                            down: false,
+                                        },
+                                        bounds,
+                                    );
+                                    let _ = injector.inject(
+                                        &InputEvent::Key {
+                                            code: mod_key.into(),
+                                            down: false,
+                                        },
+                                        bounds,
+                                    );
+                                    input_wake.notify_one();
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                let ack = CtrlBatchPayload {
+                                    msgs: vec![ControlMessage::FileClipAck {
+                                        batch_id,
+                                        ok: false,
+                                        message: e,
+                                    }],
+                                };
+                                let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "fack");
+                                let mut s = ctrl_sink.lock().await;
+                                let _ = s.send(Message::Text(pkt.into())).await;
+                            }
+                        }
                     }
                 }
                 ControlMessage::SelectMonitor { index } => {
@@ -1036,6 +1198,21 @@ pub async fn try_connect_ws_client_session(
                                 SessionCursorEvent {
                                     session_id: sid_cursor.clone(),
                                     cursor: shape,
+                                },
+                            );
+                        }
+                        ControlMessage::FileClipAck {
+                            batch_id,
+                            ok,
+                            message,
+                        } => {
+                            let _ = app_cursor.emit(
+                                "file-transfer-ack",
+                                crate::clipboard_files::FileTransferAckEvent {
+                                    session_id: sid_cursor.clone(),
+                                    batch_id,
+                                    ok,
+                                    message,
                                 },
                             );
                         }

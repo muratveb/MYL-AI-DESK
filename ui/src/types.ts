@@ -121,7 +121,46 @@ export interface AppSettings {
   unattended_password_hash: string | null;
   alias_prompt_done: boolean;
   lan_discovery_enabled: boolean;
+  clipboard_file_transfer: boolean;
   registry_url: string;
+}
+
+export interface SyncFilesResult {
+  has_files: boolean;
+  already_synced: boolean;
+  file_count: number;
+  total_bytes: number;
+  skipped_large: boolean;
+}
+
+export interface FileTransferProgressEvent {
+  session_id: string;
+  batch_id: string;
+  filename: string;
+  sent_bytes: number;
+  total_bytes: number;
+  file_idx: number;
+  file_count: number;
+  done: boolean;
+  error: string | null;
+}
+
+export interface FileTransferAckEvent {
+  session_id: string;
+  batch_id: string;
+  ok: boolean;
+  message: string;
+}
+
+export interface SwitchSidesEvent {
+  session_id: string;
+  target: string;
+  label: string;
+}
+
+export interface StartRecordingResult {
+  recording_id: string;
+  path: string;
 }
 
 export interface CaptivePortalStatus {

@@ -1,5 +1,6 @@
 pub mod captive_portal;
 pub mod client;
+pub mod clipboard_files;
 pub mod commands;
 pub mod host;
 pub mod http_tunnel;
@@ -591,6 +592,14 @@ pub fn run() {
             commands::save_captive_portal_config,
             commands::test_captive_portal_now,
             commands::open_external_url,
+            commands::request_switch_sides,
+            commands::restart_remote_host,
+            commands::sync_clipboard_files,
+            commands::save_remote_screenshot,
+            commands::start_recording_file,
+            commands::append_recording_chunk,
+            commands::finish_recording_file,
+            commands::open_file_location,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MYL AI DESK");

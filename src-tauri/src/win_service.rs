@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use desk_capture::WindowsCapturer;
 use desk_core::secure_desktop::{
-    OP_CAPTURE, OP_INPUT, OP_PING, OP_SEND_SAS, PIPE_NAME, RESP_ERR, RESP_NO_CHANGE, RESP_OK,
-    decode_input_payload, send_sas_local,
+    OP_CAPTURE, OP_INPUT, OP_PING, OP_REBOOT, OP_SEND_SAS, PIPE_NAME, RESP_ERR, RESP_NO_CHANGE,
+    RESP_OK, decode_input_payload, send_sas_local,
 };
 use desk_input::{InputInjector, WindowsInjector};
 use windows::Win32::Foundation::{
@@ -41,9 +41,10 @@ use windows::Win32::System::Services::{
     SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CreateEventW, CreateProcessAsUserW, EVENT_MODIFY_STATE, GetCurrentProcess,
+    OpenEventW, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, STARTUPINFOW, SetEvent,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -53,6 +54,8 @@ const NO_WINDOW_FLAG: u32 = 0x0800_0000;
 const MAX_CAPTURE_MONITOR: u32 = 16;
 const MAX_INPUT_PAYLOAD: usize = 64 * 1024;
 const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)";
+const SEND_SAS_EVENT: &str = "Global\\MYL-AI-DESK-SendSAS-v1";
+const SAS_EVENT_SDDL: &str = "D:(A;;GA;;;SY)";
 const MAX_SVC_LOG_BYTES: u64 = 256 * 1024;
 
 static SERVICE_STOP: AtomicBool = AtomicBool::new(false);
@@ -150,7 +153,7 @@ pub fn stop_and_delete_service() {
 /// Installs (or reconfigures) and starts the `LocalSystem` Windows service so MYL AI DESK
 /// can capture & control the `Winlogon` Lock Screen / PIN / UAC Secure Desktop.
 pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
-    // Enable SoftwareSASGeneration=1 so SendSAS works for Ctrl+Alt+Del from LocalSystem.
+    // Enable SoftwareSASGeneration=3 so SendSAS works for Ctrl+Alt+Del from LocalSystem service & apps.
     let _ = hidden_cmd("reg.exe")
         .args([
             "add",
@@ -160,7 +163,7 @@ pub fn install_and_start_service(exe_path: &Path) -> Result<(), String> {
             "/t",
             "REG_DWORD",
             "/d",
-            "1",
+            "3",
             "/f",
         ])
         .output();
@@ -434,6 +437,65 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     );
     log_svc("service_main RUNNING");
 
+    // Create a Session 0 SYSTEM-only event so `--desktop-helper` (Session 1) can trigger
+    // `sas.dll!SendSAS(FALSE)` directly inside the Session 0 SCM service process (Windows requirement).
+    let sas_event_raw = unsafe {
+        let ev_name = to_wide_null(SEND_SAS_EVENT);
+        let sddl = to_wide_null(SAS_EVENT_SDDL);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let sd_ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .is_ok();
+        let sa = if sd_ok {
+            Some(SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: false.into(),
+            })
+        } else {
+            None
+        };
+        let h_ev = CreateEventW(
+            sa.as_ref().map(|s| s as *const SECURITY_ATTRIBUTES),
+            false,
+            false,
+            PCWSTR(ev_name.as_ptr()),
+        )
+        .ok();
+        if sd_ok && !sd.0.is_null() {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        h_ev.map(|h| h.0 as isize).unwrap_or(0)
+    };
+
+    let sas_thread = if sas_event_raw != 0 {
+        Some(std::thread::spawn(move || {
+            let h_ev = HANDLE(sas_event_raw as *mut _);
+            while !SERVICE_STOP.load(Ordering::SeqCst) {
+                let wait = unsafe { WaitForSingleObject(h_ev, 1000) };
+                if SERVICE_STOP.load(Ordering::SeqCst) {
+                    break;
+                }
+                if wait == WAIT_OBJECT_0 {
+                    match send_sas_local() {
+                        Ok(()) => log_svc("Session 0 SendSAS(FALSE) fired"),
+                        Err(e) => log_svc(&format!("Session 0 SendSAS failed: {e}")),
+                    }
+                }
+            }
+            unsafe {
+                let _ = CloseHandle(h_ev);
+            }
+        }))
+    } else {
+        log_svc("failed to create SEND_SAS_EVENT");
+        None
+    };
+
     let mut child: Option<HelperChild> = None;
     while !SERVICE_STOP.load(Ordering::SeqCst) {
         let active_session = unsafe { WTSGetActiveConsoleSessionId() };
@@ -459,6 +521,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
 
     if let Some(old) = child.take() {
         old.terminate();
+    }
+    if let Some(th) = sas_thread {
+        let _ = th.join();
     }
     log_svc("service_main STOPPED");
     report_service_status(SERVICE_STOPPED.0, 0, 0, 0);
@@ -639,18 +704,66 @@ fn serve_pipe_client(pipe_raw: isize) {
                     }
                 }
             }
-            OP_SEND_SAS => match send_sas_local() {
-                Ok(()) => {
+            OP_SEND_SAS => {
+                // Signal the Session 0 SCM service to invoke SendSAS(FALSE) reliably.
+                let signaled = unsafe {
+                    let ev_name = to_wide_null(SEND_SAS_EVENT);
+                    if let Ok(h_ev) =
+                        OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(ev_name.as_ptr()))
+                    {
+                        let ok = SetEvent(h_ev).is_ok();
+                        let _ = CloseHandle(h_ev);
+                        ok
+                    } else {
+                        false
+                    }
+                };
+                if signaled {
+                    log_svc("helper signaled Session 0 SendSAS");
                     if pipe_write_all(pipe, &[RESP_OK]).is_err() {
                         break;
                     }
-                }
-                Err(e) => {
-                    if pipe_write_err(pipe, &e).is_err() {
-                        break;
+                } else {
+                    match send_sas_local() {
+                        Ok(()) => {
+                            if pipe_write_all(pipe, &[RESP_OK]).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            if pipe_write_err(pipe, &e).is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
-            },
+            }
+            OP_REBOOT => {
+                log_svc("helper received OP_REBOOT");
+                let res = hidden_cmd("shutdown.exe")
+                    .args(["/r", "/t", "3", "/c", "MYL AI DESK uzaktan yeniden baslatma"])
+                    .output();
+                match res {
+                    Ok(out) if out.status.success() => {
+                        if pipe_write_all(pipe, &[RESP_OK]).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(out) => {
+                        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        if pipe_write_err(pipe, &format!("Yeniden başlatma başarısız: {msg}"))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        if pipe_write_err(pipe, &format!("shutdown.exe hatası: {e}")).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
             _ => {
                 let _ = pipe_write_err(pipe, "Bilinmeyen işlem kodu");
                 break;

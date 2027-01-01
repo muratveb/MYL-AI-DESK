@@ -116,6 +116,9 @@ async fn handle_incoming_connection(
     let mut reject_reason: Option<String> = None;
 
     match &auth {
+        _ if state.take_switch_accept(&caller_id, caller_alias.as_deref()).await => {
+            accepted = true;
+        }
         AuthPayload::UnattendedPassword { password } => {
             let mut limiter = state.auth_limiter.lock().await;
             if limiter.is_locked() {
@@ -742,6 +745,7 @@ async fn handle_incoming_connection(
 
     // Control receiver loop
     let mut injector = create_injector();
+    let mut file_rx = crate::clipboard_files::FileClipReceiver::new();
     let mut ctrl_stop = stop_rx.clone();
     loop {
         use std::sync::atomic::Ordering;
@@ -792,6 +796,154 @@ async fn handle_incoming_connection(
                             let _ = cb.set_text(text);
                         }
                     });
+                }
+            }
+            ControlMessage::SwitchSidesRequest {
+                requester_target,
+                requester_label,
+            } => {
+                if permissions.allow_input {
+                    let _ = app.emit(
+                        "switch-sides-requested",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "target": requester_target,
+                            "label": requester_label,
+                        }),
+                    );
+                }
+            }
+            ControlMessage::RemoteRestart => {
+                if permissions.allow_input {
+                    tokio::task::spawn_blocking(|| {
+                        if let Err(e) = crate::clipboard_files::perform_local_restart() {
+                            warn!("Remote restart failed: {e}");
+                        }
+                    });
+                }
+            }
+            ControlMessage::FileClipStart {
+                batch_id,
+                file_idx,
+                file_count,
+                filename,
+                total_size,
+            } => {
+                if permissions.allow_clipboard
+                    && state.current_settings().clipboard_file_transfer
+                    && let Err(e) =
+                        file_rx.handle_start(&batch_id, file_idx, file_count, &filename, total_size)
+                {
+                    let mut s = send_lock.lock().await;
+                    let _ = write_control_message(
+                        &mut s,
+                        &ControlMessage::FileClipAck {
+                            batch_id,
+                            ok: false,
+                            message: e,
+                        },
+                    )
+                    .await;
+                }
+            }
+            ControlMessage::FileClipChunk {
+                batch_id,
+                file_idx,
+                offset,
+                data_b64,
+            } => {
+                if permissions.allow_clipboard
+                    && state.current_settings().clipboard_file_transfer
+                    && let Err(e) = file_rx.handle_chunk(&batch_id, file_idx, offset, &data_b64)
+                {
+                    let mut s = send_lock.lock().await;
+                    let _ = write_control_message(
+                        &mut s,
+                        &ControlMessage::FileClipAck {
+                            batch_id,
+                            ok: false,
+                            message: e,
+                        },
+                    )
+                    .await;
+                }
+            }
+            ControlMessage::FileClipCommit {
+                batch_id,
+                file_idx,
+                blake3_hex,
+                auto_paste,
+            } => {
+                if permissions.allow_clipboard && state.current_settings().clipboard_file_transfer {
+                    match file_rx.handle_commit(&batch_id, file_idx, &blake3_hex, auto_paste, true) {
+                        Ok(Some(ready)) => {
+                            let count = ready.paths.len();
+                            let msg = format!("{count} dosya panoya kopyalandı.");
+                            {
+                                let mut s = send_lock.lock().await;
+                                let _ = write_control_message(
+                                    &mut s,
+                                    &ControlMessage::FileClipAck {
+                                        batch_id: ready.batch_id,
+                                        ok: true,
+                                        message: msg,
+                                    },
+                                )
+                                .await;
+                            }
+                            if ready.auto_paste && permissions.allow_input {
+                                let bounds =
+                                    active_bounds.read().map(|b| *b).unwrap_or(initial_bounds);
+                                let mod_key = if cfg!(target_os = "macos") {
+                                    "MetaLeft"
+                                } else {
+                                    "ControlLeft"
+                                };
+                                let _ = injector.inject(
+                                    &desk_core::InputEvent::Key {
+                                        code: mod_key.into(),
+                                        down: true,
+                                    },
+                                    bounds,
+                                );
+                                let _ = injector.inject(
+                                    &desk_core::InputEvent::Key {
+                                        code: "KeyV".into(),
+                                        down: true,
+                                    },
+                                    bounds,
+                                );
+                                let _ = injector.inject(
+                                    &desk_core::InputEvent::Key {
+                                        code: "KeyV".into(),
+                                        down: false,
+                                    },
+                                    bounds,
+                                );
+                                let _ = injector.inject(
+                                    &desk_core::InputEvent::Key {
+                                        code: mod_key.into(),
+                                        down: false,
+                                    },
+                                    bounds,
+                                );
+                                signal_wake(&wake_cv);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            let mut s = send_lock.lock().await;
+                            let _ = write_control_message(
+                                &mut s,
+                                &ControlMessage::FileClipAck {
+                                    batch_id,
+                                    ok: false,
+                                    message: e,
+                                },
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
             ControlMessage::SelectMonitor { index } => {

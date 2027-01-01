@@ -23,6 +23,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 arboard.workspace = true
 base64.workspace = true
+blake3.workspace = true
 desk-capture.workspace = true
 desk-core.workspace = true
 desk-crypto.workspace = true

@@ -651,6 +651,21 @@ pub async fn connect_to_peer(
                             },
                         );
                     }
+                    Ok(ControlMessage::FileClipAck {
+                        batch_id,
+                        ok,
+                        message,
+                    }) => {
+                        let _ = app_cursor.emit(
+                            "file-transfer-ack",
+                            crate::clipboard_files::FileTransferAckEvent {
+                                session_id: sid_cursor.clone(),
+                                batch_id,
+                                ok,
+                                message,
+                            },
+                        );
+                    }
                     Ok(ControlMessage::Disconnect { reason }) => {
                         return reason;
                     }

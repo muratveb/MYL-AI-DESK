@@ -20,6 +20,7 @@ pub const OP_CAPTURE: u8 = 1;
 pub const OP_INPUT: u8 = 2;
 pub const OP_SEND_SAS: u8 = 3;
 pub const OP_PING: u8 = 4;
+pub const OP_REBOOT: u8 = 5;
 
 pub const RESP_OK: u8 = 0;
 pub const RESP_NO_CHANGE: u8 = 1;
@@ -379,6 +380,27 @@ impl SecurePipeClient {
             other => {
                 self.pipe = None;
                 Err(format!("Beklenmeyen SAS yanıt kodu: {other}"))
+            }
+        }
+    }
+
+    pub fn request_reboot(&mut self) -> Result<(), String> {
+        let f = self.ensure_connected()?;
+        if let Err(e) = f.write_all(&[OP_REBOOT]).and_then(|_| f.flush()) {
+            self.pipe = None;
+            return Err(format!("Yeniden başlatma isteği gönderilemedi: {e}"));
+        }
+        let mut status = [0u8; 1];
+        if let Err(e) = f.read_exact(&mut status) {
+            self.pipe = None;
+            return Err(format!("Yeniden başlatma yanıtı okunamadı: {e}"));
+        }
+        match status[0] {
+            RESP_OK => Ok(()),
+            RESP_ERR => Err(Self::read_err_message(f)),
+            other => {
+                self.pipe = None;
+                Err(format!("Beklenmeyen yeniden başlatma yanıt kodu: {other}"))
             }
         }
     }

@@ -119,6 +119,9 @@ pub struct AppSettings {
     pub alias_prompt_done: bool,
     #[serde(default = "default_true")]
     pub lan_discovery_enabled: bool,
+    /// If true, allow copy-pasting files (Ctrl+C / Ctrl+V) across remote sessions.
+    #[serde(default = "default_true")]
+    pub clipboard_file_transfer: bool,
     /// Registry server URL (local dev default; set to `https://mylaidesk.muratyalcin.com.tr` in production).
     #[serde(default = "default_registry_url")]
     pub registry_url: String,
@@ -148,6 +151,7 @@ impl Default for AppSettings {
             unattended_password_hash: None,
             alias_prompt_done: false,
             lan_discovery_enabled: true,
+            clipboard_file_transfer: true,
             registry_url: default_registry_url(),
         }
     }

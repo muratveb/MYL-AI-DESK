@@ -1214,3 +1214,158 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[tauri::command]
+pub async fn request_switch_sides(
+    session_id: String,
+    peer_target: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let (my_id, my_alias, my_host) = {
+        let id = state.identity.read().unwrap();
+        (
+            id.device_id.as_str().to_string(),
+            id.alias.as_ref().map(|a| a.to_string()),
+            id.hostname.clone(),
+        )
+    };
+    let requester_target = my_alias.clone().unwrap_or(my_id);
+    let requester_label = my_alias.unwrap_or(my_host);
+    *state.pending_switch_accept.lock().await = Some((
+        peer_target,
+        std::time::Instant::now() + std::time::Duration::from_secs(20),
+    ));
+    let guard = state.client_sessions.lock().await;
+    if let Some(sess) = guard.get(&session_id) {
+        let _ = sess
+            .control_tx
+            .try_send(ControlMessage::SwitchSidesRequest {
+                requester_target,
+                requester_label,
+            });
+        Ok(())
+    } else {
+        Err("Aktif oturum bulunamadı.".into())
+    }
+}
+
+#[tauri::command]
+pub async fn restart_remote_host(
+    session_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let guard = state.client_sessions.lock().await;
+    if let Some(sess) = guard.get(&session_id) {
+        sess.control_tx
+            .try_send(ControlMessage::RemoteRestart)
+            .map_err(|_| "Yeniden başlatma komutu gönderilemedi.".into())
+    } else {
+        Err("Aktif oturum bulunamadı.".into())
+    }
+}
+
+#[tauri::command]
+pub async fn sync_clipboard_files(
+    session_id: String,
+    auto_paste: bool,
+    prestage_only: bool,
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<crate::clipboard_files::SyncFilesResult, String> {
+    crate::clipboard_files::sync_clipboard_files_to_session(
+        session_id,
+        auto_paste,
+        prestage_only,
+        Arc::clone(&state),
+        app,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn save_remote_screenshot(
+    peer_label: String,
+    png_base64: String,
+) -> Result<String, String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(png_base64.trim())
+        .map_err(|_| "Ekran görüntüsü verisi çözümlenemedi.".to_string())?;
+    tokio::task::spawn_blocking(move || {
+        crate::clipboard_files::save_screenshot_png(&peer_label, &bytes)
+    })
+    .await
+    .map_err(|e| format!("Kayıt görevi hatası: {e}"))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StartRecordingResult {
+    pub recording_id: String,
+    pub path: String,
+}
+
+#[tauri::command]
+pub async fn start_recording_file(
+    peer_label: String,
+    ext: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<StartRecordingResult, String> {
+    let (file, path) = tokio::task::spawn_blocking(move || {
+        crate::clipboard_files::create_recording_file(&peer_label, &ext)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let rec_id = Uuid::new_v4().to_string();
+    let path_str = path.display().to_string();
+    state
+        .recordings
+        .lock()
+        .await
+        .insert(rec_id.clone(), (file, path));
+    Ok(StartRecordingResult {
+        recording_id: rec_id,
+        path: path_str,
+    })
+}
+
+#[tauri::command]
+pub async fn append_recording_chunk(
+    recording_id: String,
+    chunk_base64: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    use std::io::Write as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(chunk_base64.trim())
+        .map_err(|_| "Video parçası çözümlenemedi.".to_string())?;
+    let mut guard = state.recordings.lock().await;
+    if let Some((file, _)) = guard.get_mut(&recording_id) {
+        file.write_all(&bytes)
+            .map_err(|e| format!("Kayıt yazılamadı: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn finish_recording_file(
+    recording_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    use std::io::Write as _;
+    let entry = state.recordings.lock().await.remove(&recording_id);
+    if let Some((mut file, path)) = entry {
+        let _ = file.flush();
+        drop(file);
+        Ok(path.display().to_string())
+    } else {
+        Err("Aktif kayıt bulunamadı.".into())
+    }
+}
+
+#[tauri::command]
+pub async fn open_file_location(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || crate::clipboard_files::open_path_in_explorer(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}

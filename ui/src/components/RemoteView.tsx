@@ -1,14 +1,34 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import type { InputEvent, QualityPreset, RemoteTab } from "../types";
+import { listen } from "@tauri-apps/api/event";
+import type {
+  FileTransferAckEvent,
+  FileTransferProgressEvent,
+  InputEvent,
+  QualityPreset,
+  RemoteTab,
+} from "../types";
 import { api } from "../api";
 import { dict } from "../i18n";
-import { IconClipboard, IconMaximize, IconMonitor, IconRefresh, IconX } from "./Icons";
+import {
+  IconBolt,
+  IconCamera,
+  IconClipboard,
+  IconMaximize,
+  IconMonitor,
+  IconPower,
+  IconRecord,
+  IconRefresh,
+  IconSwitch,
+  IconTerminal,
+  IconX,
+} from "./Icons";
 
 type ViewMode = "original" | "shrink" | "stretch";
 
 interface Props {
   tab: RemoteTab;
   lang: string;
+  clipboardFileTransfer: boolean;
   registerCanvas: (tabId: string, canvas: HTMLCanvasElement | null) => void;
   onSendInput: (sessionId: string, ev: InputEvent) => void;
   onChangeMonitor: (tabId: string, index: number) => void;
@@ -17,9 +37,42 @@ interface Props {
   onDisconnect: (tabId: string) => void;
 }
 
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function formatBytesShort(b: number): string {
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function pickRecordingMime(): { mime: string; ext: "mp4" | "webm" } {
+  const candidates: Array<{ mime: string; ext: "mp4" | "webm" }> = [
+    { mime: "video/mp4;codecs=avc1.42E01E", ext: "mp4" },
+    { mime: "video/mp4", ext: "mp4" },
+    { mime: "video/webm;codecs=vp9", ext: "webm" },
+    { mime: "video/webm;codecs=vp8", ext: "webm" },
+    { mime: "video/webm", ext: "webm" },
+  ];
+  for (const c of candidates) {
+    if (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(c.mime)) {
+      return c;
+    }
+  }
+  return { mime: "video/webm", ext: "webm" };
+}
+
 export const RemoteView: React.FC<Props> = ({
   tab,
   lang,
+  clipboardFileTransfer,
   registerCanvas,
   onSendInput,
   onChangeMonitor,
@@ -32,9 +85,25 @@ export const RemoteView: React.FC<Props> = ({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const actionsMenuRef = useRef<HTMLDivElement | null>(null);
   const lastMoveRef = useRef<number>(0);
+  const lastPrestageRef = useRef<number>(0);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recIdRef = useRef<string | null>(null);
+  const recChainRef = useRef<Promise<void>>(Promise.resolve());
 
   const [menuOpen, setMenuOpen] = useState(false);
+  const [actionsOpen, setActionsOpen] = useState(false);
+  const [confirmRestart, setConfirmRestart] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [recSecs, setRecSecs] = useState(0);
+  const [toast, setToast] = useState<{
+    message: string;
+    tone: "info" | "ok" | "err";
+    filePath?: string;
+    progress?: number;
+  } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>("shrink");
   const [adaptResolution, setAdaptResolution] = useState(false);
   const [autoDetectLink, setAutoDetectLink] = useState(true);
@@ -42,6 +111,157 @@ export const RemoteView: React.FC<Props> = ({
   const [followRemoteCursor, setFollowRemoteCursor] = useState(false);
   const [dragAssist, setDragAssist] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const showToast = useCallback(
+    (
+      message: string,
+      tone: "info" | "ok" | "err" = "ok",
+      filePath?: string,
+      autoHideMs = 4500,
+      progress?: number,
+    ) => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      setToast({ message, tone, filePath, progress });
+      if (autoHideMs > 0) {
+        toastTimerRef.current = setTimeout(() => setToast(null), autoHideMs);
+      }
+    },
+    [],
+  );
+
+  // Stop recording timer & auto-finalize recording on unmount.
+  useEffect(() => {
+    if (!recording) {
+      setRecSecs(0);
+      return;
+    }
+    const id = setInterval(() => setRecSecs((s) => s + 1), 1000);
+    return () => clearInterval(id);
+  }, [recording]);
+
+  const stopRecording = useCallback(async () => {
+    const rec = recorderRef.current;
+    const recId = recIdRef.current;
+    recorderRef.current = null;
+    recIdRef.current = null;
+    setRecording(false);
+    if (rec && rec.state !== "inactive") {
+      await new Promise<void>((resolve) => {
+        rec.addEventListener("stop", () => resolve(), { once: true });
+        try {
+          rec.stop();
+        } catch {
+          resolve();
+        }
+      });
+    }
+    await recChainRef.current;
+    if (recId) {
+      try {
+        const savedPath = await api.finishRecordingFile(recId);
+        showToast("Ekran kaydı kaydedildi.", "ok", savedPath, 8000);
+      } catch (e) {
+        showToast(`Kayıt sonlandırılamadı: ${String(e)}`, "err", undefined, 5000);
+      }
+    }
+  }, [showToast]);
+
+  const startRecording = useCallback(async () => {
+    const canvas = canvasRef.current;
+    if (!canvas || tab.status !== "connected") return;
+    if (typeof MediaRecorder === "undefined" || !("captureStream" in canvas)) {
+      showToast("Bu tarayıcıda ekran kaydı desteklenmiyor.", "err");
+      return;
+    }
+    try {
+      const { mime, ext } = pickRecordingMime();
+      const started = await api.startRecordingFile(tab.title || tab.target, ext);
+      const stream = canvas.captureStream(30);
+      const recorder = new MediaRecorder(stream, {
+        mimeType: mime,
+        videoBitsPerSecond: 3_500_000,
+      });
+      recIdRef.current = started.recording_id;
+      recChainRef.current = Promise.resolve();
+
+      recorder.ondataavailable = (ev) => {
+        if (!ev.data || ev.data.size === 0 || !recIdRef.current) return;
+        const targetId = recIdRef.current;
+        const blob = ev.data;
+        recChainRef.current = recChainRef.current.then(async () => {
+          try {
+            const buf = await blob.arrayBuffer();
+            await api.appendRecordingChunk(targetId, arrayBufferToBase64(buf));
+          } catch {
+            // ignore chunk failure on closed recorder
+          }
+        });
+      };
+
+      recorder.start(1000);
+      recorderRef.current = recorder;
+      setRecording(true);
+      showToast(
+        `Ekran kaydı başladı (${ext.toUpperCase()}). Durdurmak için kırmızı REC butonuna basın.`,
+        "info",
+        undefined,
+        3500,
+      );
+    } catch (e) {
+      showToast(`Ekran kaydı başlatılamadı: ${String(e)}`, "err", undefined, 5000);
+    }
+  }, [tab.status, tab.title, tab.target, showToast]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (recorderRef.current || recIdRef.current) {
+        void stopRecording();
+      }
+    };
+  }, [stopRecording]);
+
+  // Listen for clipboard file transfer progress & host acknowledgement.
+  useEffect(() => {
+    if (!tab.sessionId) return;
+    const sid = tab.sessionId;
+    const unsubs: Array<() => void> = [];
+    void listen<FileTransferProgressEvent>("file-transfer-progress", (ev) => {
+      if (ev.payload.session_id !== sid) return;
+      if (ev.payload.error) {
+        showToast(`Dosya aktarım hatası: ${ev.payload.error}`, "err", undefined, 6000);
+        return;
+      }
+      const pct =
+        ev.payload.total_bytes > 0
+          ? Math.min(100, Math.round((ev.payload.sent_bytes * 100) / ev.payload.total_bytes))
+          : 100;
+      showToast(
+        ev.payload.done
+          ? `Aktarıldı: ${ev.payload.filename} (${formatBytesShort(ev.payload.total_bytes)})`
+          : `Gönderiliyor: ${ev.payload.filename} (%${pct})`,
+        ev.payload.done ? "ok" : "info",
+        undefined,
+        ev.payload.done ? 3500 : 0,
+        ev.payload.done ? undefined : pct,
+      );
+    }).then((u) => unsubs.push(u));
+    void listen<FileTransferAckEvent>("file-transfer-ack", (ev) => {
+      if (ev.payload.session_id !== sid) return;
+      showToast(
+        ev.payload.ok ? ev.payload.message : `Aktarım reddedildi: ${ev.payload.message}`,
+        ev.payload.ok ? "ok" : "err",
+        undefined,
+        4500,
+      );
+    }).then((u) => unsubs.push(u));
+    return () => {
+      for (const u of unsubs) u();
+    };
+  }, [tab.sessionId, showToast]);
 
   const fitCanvas = useCallback(() => {
     const stage = stageRef.current;
@@ -78,16 +298,22 @@ export const RemoteView: React.FC<Props> = ({
     };
   }, [tab.tabId, tab.status, registerCanvas, fitCanvas]);
 
-  // Close monitor display popover on outside click or Escape.
+  // Close display / actions popovers on outside click or Escape.
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen && !actionsOpen) return;
     const onDocDown = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setMenuOpen(false);
       }
+      if (actionsMenuRef.current && !actionsMenuRef.current.contains(e.target as Node)) {
+        setActionsOpen(false);
+      }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMenuOpen(false);
+      if (e.key === "Escape") {
+        setMenuOpen(false);
+        setActionsOpen(false);
+      }
     };
     document.addEventListener("mousedown", onDocDown);
     document.addEventListener("keydown", onKey);
@@ -95,7 +321,7 @@ export const RemoteView: React.FC<Props> = ({
       document.removeEventListener("mousedown", onDocDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [menuOpen]);
+  }, [menuOpen, actionsOpen]);
 
   useEffect(() => {
     const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -159,8 +385,26 @@ export const RemoteView: React.FC<Props> = ({
     }
   };
 
+  const prestageClipboardFiles = useCallback(() => {
+    if (
+      !clipboardFileTransfer ||
+      !tab.sessionId ||
+      tab.status !== "connected" ||
+      !tab.permissions.allow_clipboard
+    ) {
+      return;
+    }
+    const now = performance.now();
+    if (now - lastPrestageRef.current < 1500) return;
+    lastPrestageRef.current = now;
+    void api.syncClipboardFiles(tab.sessionId, false, true).catch(() => {});
+  }, [clipboardFileTransfer, tab.sessionId, tab.status, tab.permissions.allow_clipboard]);
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     canvasRef.current?.focus();
+    if (e.button === 2) {
+      prestageClipboardFiles();
+    }
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -196,6 +440,27 @@ export const RemoteView: React.FC<Props> = ({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
     if (!tab.sessionId || tab.status !== "connected" || !tab.permissions.allow_input) return;
     e.preventDefault();
+    if (
+      clipboardFileTransfer &&
+      tab.permissions.allow_clipboard &&
+      (e.ctrlKey || e.metaKey) &&
+      e.code === "KeyV" &&
+      !e.repeat
+    ) {
+      const sid = tab.sessionId;
+      void api
+        .syncClipboardFiles(sid, true, false)
+        .then((res) => {
+          if (!res.has_files || res.already_synced) {
+            onSendInput(sid, { kind: "key", code: "KeyV", down: true });
+          }
+          // When transferring new files, host auto-pastes once the transfer finishes!
+        })
+        .catch(() => {
+          onSendInput(sid, { kind: "key", code: "KeyV", down: true });
+        });
+      return;
+    }
     sendInput({ kind: "key", code: e.code, down: true });
   };
 
@@ -254,6 +519,47 @@ export const RemoteView: React.FC<Props> = ({
           : tab.quality === "balanced"
             ? "Eşitlendi"
             : "Hızlı";
+
+  const handleTakeScreenshot = async () => {
+    const canvas = canvasRef.current;
+    if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
+      showToast("Henüz yakalanacak ekran görüntüsü yok.", "err");
+      return;
+    }
+    try {
+      const dataUrl = canvas.toDataURL("image/png");
+      const b64 = dataUrl.split(",")[1] || "";
+      const savedPath = await api.saveRemoteScreenshot(tab.title || tab.target, b64);
+      showToast("Ekran resmi kaydedildi.", "ok", savedPath, 8000);
+    } catch (e) {
+      showToast(`Ekran resmi kaydedilemedi: ${String(e)}`, "err", undefined, 5000);
+    }
+  };
+
+  const handleSwitchSides = async () => {
+    if (!tab.sessionId || tab.status !== "connected") return;
+    try {
+      await api.requestSwitchSides(tab.sessionId, tab.hostId || tab.target);
+      showToast("Erişim yönü değiştirme isteği karşı tarafa gönderildi.", "info", undefined, 5000);
+    } catch (e) {
+      showToast(`İstek gönderilemedi: ${String(e)}`, "err", undefined, 5000);
+    }
+  };
+
+  const handleConfirmRestart = async () => {
+    setConfirmRestart(false);
+    if (!tab.sessionId || tab.status !== "connected") return;
+    try {
+      await api.restartRemoteHost(tab.sessionId);
+      showToast("Yeniden başlatma komutu gönderildi.", "info", undefined, 6000);
+    } catch (e) {
+      showToast(`Komut gönderilemedi: ${String(e)}`, "err", undefined, 5000);
+    }
+  };
+
+  const recTimerText = `${String(Math.floor(recSecs / 60)).padStart(2, "0")}:${String(
+    recSecs % 60,
+  ).padStart(2, "0")}`;
 
   return (
     <div ref={containerRef} className="flex-1 flex flex-col min-h-0 bg-black relative">
@@ -479,14 +785,119 @@ export const RemoteView: React.FC<Props> = ({
             )}
           </div>
 
-          <button
-            onClick={() => sendInput({ kind: "send_sas" })}
-            disabled={!tab.permissions.allow_input || tab.status !== "connected"}
-            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[10.5px] font-mono disabled:opacity-40 cursor-pointer"
-            title="Kilit ekranını uyandır (Ctrl+Alt+Del)"
-          >
-            Ctrl+Alt+Del
-          </button>
+          {/* Live Recording Pill */}
+          {recording && (
+            <button
+              type="button"
+              onClick={() => void stopRecording()}
+              className="px-2 py-1 rounded bg-red-600/90 hover:bg-red-500 text-white text-[10.5px] font-mono font-semibold flex items-center gap-1.5 cursor-pointer animate-pulse"
+              title="Ekran kaydını durdur ve kaydet"
+            >
+              <span className="w-2 h-2 rounded-full bg-white" />
+              REC {recTimerText}
+            </button>
+          )}
+
+          {/* AnyDesk-style Actions Dropdown (⚡ Eylemler) */}
+          <div ref={actionsMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setMenuOpen(false);
+                setActionsOpen((o) => !o);
+              }}
+              disabled={tab.status !== "connected"}
+              title="Eylemler (Yön değiştir, Ctrl+Alt+Del, Ekran resmi, Kayıt, Yeniden başlat)"
+              className={`px-2 py-1 rounded border text-[11px] flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-40 ${
+                actionsOpen
+                  ? "bg-amber-500/20 border-amber-400/60 text-amber-200"
+                  : "bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700"
+              }`}
+            >
+              <IconBolt className="w-3.5 h-3.5 text-amber-300" />
+              <span className="hidden md:inline">Eylemler</span>
+            </button>
+
+            {actionsOpen && (
+              <div className="absolute right-0 top-[calc(100%+6px)] z-50 w-60 rounded-xl bg-slate-900/98 border border-slate-700/90 shadow-2xl p-1.5 text-xs text-slate-200 backdrop-blur-md">
+                <div className="px-2.5 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                  Eylemler
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActionsOpen(false);
+                    void handleSwitchSides();
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg hover:bg-white/[0.08] flex items-center gap-2.5 text-left cursor-pointer"
+                >
+                  <IconSwitch className="w-4 h-4 text-sky-400 shrink-0" />
+                  <span>Erişim yönünü değiştir</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!tab.permissions.allow_input}
+                  onClick={() => {
+                    setActionsOpen(false);
+                    sendInput({ kind: "send_sas" });
+                    showToast("Ctrl + Alt + Delete sinyali gönderildi.", "info", undefined, 2500);
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg hover:bg-white/[0.08] flex items-center gap-2.5 text-left cursor-pointer disabled:opacity-40"
+                >
+                  <IconTerminal className="w-4 h-4 text-cyan-300 shrink-0" />
+                  <span>Ctrl + Alt + Delete</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActionsOpen(false);
+                    void handleTakeScreenshot();
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg hover:bg-white/[0.08] flex items-center gap-2.5 text-left cursor-pointer"
+                >
+                  <IconCamera className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>Ekran resmi oluştur</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActionsOpen(false);
+                    if (recording) {
+                      void stopRecording();
+                    } else {
+                      void startRecording();
+                    }
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg hover:bg-white/[0.08] flex items-center gap-2.5 text-left cursor-pointer"
+                >
+                  <IconRecord
+                    active={recording}
+                    className={`w-4 h-4 shrink-0 ${recording ? "text-red-400" : "text-rose-400"}`}
+                  />
+                  <span>{recording ? "Ekran kaydını durdur" : "Ekran kaydı başlat"}</span>
+                </button>
+
+                <div className="my-1 border-t border-slate-800" />
+
+                <button
+                  type="button"
+                  disabled={!tab.permissions.allow_input}
+                  onClick={() => {
+                    setActionsOpen(false);
+                    setConfirmRestart(true);
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg hover:bg-red-900/40 text-red-200 flex items-center gap-2.5 text-left cursor-pointer disabled:opacity-40"
+                >
+                  <IconPower className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>Bilgisayarı yeniden başlat</span>
+                </button>
+              </div>
+            )}
+          </div>
 
           <button
             onClick={handleSendClipboard}
@@ -538,6 +949,7 @@ export const RemoteView: React.FC<Props> = ({
         <canvas
           ref={canvasRef}
           tabIndex={0}
+          onFocus={prestageClipboardFiles}
           onPointerMove={handlePointerMove}
           onPointerDown={handlePointerDown}
           onPointerUp={handlePointerUp}
@@ -585,6 +997,79 @@ export const RemoteView: React.FC<Props> = ({
                 Kapat
               </button>
             </div>
+          </div>
+        )}
+
+        {/* Restart Confirmation Overlay */}
+        {confirmRestart && (
+          <div className="absolute inset-0 z-40 bg-black/65 flex items-center justify-center p-4">
+            <div className="w-full max-w-sm rounded-xl bg-slate-900 border border-red-500/50 p-5 shadow-2xl space-y-4">
+              <div className="flex items-center gap-2.5 text-red-300 font-semibold text-sm">
+                <IconPower className="w-5 h-5 text-red-400" />
+                <span>Uzak Bilgisayarı Yeniden Başlat</span>
+              </div>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                <strong className="font-mono text-sky-300">{tab.title}</strong> bilgisayarı yeniden
+                başlatılsın mı? Mevcut oturum birkaç saniye içinde kesilecektir.
+              </p>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmRestart(false)}
+                  className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs cursor-pointer"
+                >
+                  İptal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleConfirmRestart()}
+                  className="px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Yeniden Başlat
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Action & File Transfer Toast */}
+        {toast && (
+          <div
+            className={`absolute bottom-3 right-3 z-30 max-w-xs rounded-xl border px-3.5 py-2.5 shadow-xl text-xs space-y-1.5 backdrop-blur-md ${
+              toast.tone === "err"
+                ? "bg-red-950/95 border-red-500/50 text-red-100"
+                : toast.tone === "ok"
+                  ? "bg-emerald-950/95 border-emerald-500/50 text-emerald-100"
+                  : "bg-slate-900/95 border-sky-500/50 text-sky-100"
+            }`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <span className="leading-snug">{toast.message}</span>
+              <button
+                type="button"
+                onClick={() => setToast(null)}
+                className="text-slate-400 hover:text-white cursor-pointer shrink-0"
+              >
+                <IconX className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {typeof toast.progress === "number" && (
+              <div className="w-full h-1 rounded-full bg-white/15 overflow-hidden">
+                <div
+                  className="h-full bg-sky-400 transition-all duration-150"
+                  style={{ width: `${toast.progress}%` }}
+                />
+              </div>
+            )}
+            {toast.filePath && (
+              <button
+                type="button"
+                onClick={() => void api.openFileLocation(toast.filePath!)}
+                className="text-[11px] font-semibold underline text-emerald-300 hover:text-emerald-100 cursor-pointer"
+              >
+                Klasörü Aç
+              </button>
+            )}
           </div>
         )}
       </div>

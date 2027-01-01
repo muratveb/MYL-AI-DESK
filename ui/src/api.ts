@@ -18,6 +18,8 @@ import type {
   RecoveryChallengeResponse,
   SavedDevice,
   SessionStarted,
+  StartRecordingResult,
+  SyncFilesResult,
   TrustedPeer,
   UpdateInfo,
 } from "./types";
@@ -163,4 +165,28 @@ export const api = {
     invoke<CaptivePortalView>("test_captive_portal_now"),
   openExternalUrl: (url: string) =>
     invoke<void>("open_external_url", { url }),
+  requestSwitchSides: (sessionId: string, peerTarget: string) =>
+    invoke<void>("request_switch_sides", { sessionId, peerTarget }),
+  restartRemoteHost: (sessionId: string) =>
+    invoke<void>("restart_remote_host", { sessionId }),
+  syncClipboardFiles: (
+    sessionId: string,
+    autoPaste: boolean,
+    prestageOnly = false,
+  ) =>
+    invoke<SyncFilesResult>("sync_clipboard_files", {
+      sessionId,
+      autoPaste,
+      prestageOnly,
+    }),
+  saveRemoteScreenshot: (peerLabel: string, pngBase64: string) =>
+    invoke<string>("save_remote_screenshot", { peerLabel, pngBase64 }),
+  startRecordingFile: (peerLabel: string, ext: string) =>
+    invoke<StartRecordingResult>("start_recording_file", { peerLabel, ext }),
+  appendRecordingChunk: (recordingId: string, chunkBase64: string) =>
+    invoke<void>("append_recording_chunk", { recordingId, chunkBase64 }),
+  finishRecordingFile: (recordingId: string) =>
+    invoke<string>("finish_recording_file", { recordingId }),
+  openFileLocation: (path: string) =>
+    invoke<void>("open_file_location", { path }),
 };
