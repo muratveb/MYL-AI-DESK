@@ -114,7 +114,6 @@ export const RemoteView: React.FC<Props> = ({
   } | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>("shrink");
-  const [adaptResolution, setAdaptResolution] = useState(false);
   const [autoDetectLink, setAutoDetectLink] = useState(true);
   const [showRemoteCursor, setShowRemoteCursor] = useState(true);
   const [followRemoteCursor, setFollowRemoteCursor] = useState(false);
@@ -366,8 +365,12 @@ export const RemoteView: React.FC<Props> = ({
     const sw = stage.clientWidth;
     const sh = stage.clientHeight;
     if (sw <= 0 || sh <= 0) return;
-    const rawScale = Math.min(sw / canvas.width, sh / canvas.height);
-    const scale = viewMode === "shrink" ? Math.min(1, rawScale) : rawScale;
+    if (viewMode === "stretch") {
+      canvas.style.width = `${sw}px`;
+      canvas.style.height = `${sh}px`;
+      return;
+    }
+    const scale = Math.min(1, sw / canvas.width, sh / canvas.height);
     canvas.style.width = `${Math.max(1, Math.floor(canvas.width * scale))}px`;
     canvas.style.height = `${Math.max(1, Math.floor(canvas.height * scale))}px`;
   }, [viewMode]);
@@ -380,10 +383,12 @@ export const RemoteView: React.FC<Props> = ({
     fitCanvas();
     const ro = stage ? new ResizeObserver(fitCanvas) : null;
     if (ro && stage) ro.observe(stage);
+    window.addEventListener("resize", fitCanvas);
     canvas?.addEventListener("myl-resize", fitCanvas);
 
     return () => {
       ro?.disconnect();
+      window.removeEventListener("resize", fitCanvas);
       canvas?.removeEventListener("myl-resize", fitCanvas);
       registerCanvas(tab.tabId, null);
     };
@@ -415,10 +420,14 @@ export const RemoteView: React.FC<Props> = ({
   }, [menuOpen, actionsOpen]);
 
   useEffect(() => {
-    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    const onFs = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+      fitCanvas();
+      requestAnimationFrame(() => fitCanvas());
+    };
     document.addEventListener("fullscreenchange", onFs);
     return () => document.removeEventListener("fullscreenchange", onFs);
-  }, []);
+  }, [fitCanvas]);
 
   const toNormalized = (
     e: React.PointerEvent<HTMLCanvasElement> | React.MouseEvent<HTMLCanvasElement>,
@@ -583,15 +592,6 @@ export const RemoteView: React.FC<Props> = ({
     } else {
       void document.exitFullscreen();
     }
-  };
-
-  const handleToggleAdaptResolution = (next: boolean) => {
-    setAdaptResolution(next);
-    if (!tab.sessionId || tab.status !== "connected") return;
-    const st = stageRef.current;
-    const w = Math.max(800, Math.floor(st?.clientWidth || window.innerWidth));
-    const h = Math.max(600, Math.floor(st?.clientHeight || window.innerHeight));
-    void api.adaptRemoteResolution(tab.sessionId, w, h, !next);
   };
 
   const handleToggleAutoDetectLink = (next: boolean) => {
@@ -763,7 +763,7 @@ export const RemoteView: React.FC<Props> = ({
                   [
                     ["original", "Orijinal boyut"],
                     ["shrink", "Küçültüldü"],
-                    ["stretch", "Uyarlandı"],
+                    ["stretch", "Uyarla"],
                   ] as Array<[ViewMode, string]>
                 ).map(([mode, label]) => (
                   <button
@@ -782,21 +782,6 @@ export const RemoteView: React.FC<Props> = ({
                     <span>{label}</span>
                   </button>
                 ))}
-
-                <label className="w-full px-2 py-1.5 rounded-lg hover:bg-white/[0.07] flex items-center justify-between gap-2 cursor-pointer">
-                  <span className="flex items-center gap-2.5">
-                    <input
-                      type="checkbox"
-                      checked={adaptResolution}
-                      disabled={tab.status !== "connected"}
-                      onChange={(e) => handleToggleAdaptResolution(e.target.checked)}
-                      className="setting-check"
-                    />
-                    <span className={tab.status !== "connected" ? "text-slate-500" : ""}>
-                      Çözünürlüğü uyarla
-                    </span>
-                  </span>
-                </label>
 
                 <div className="my-1.5 border-t border-slate-800" />
 
