@@ -292,14 +292,25 @@ mod os_clip {
 
     pub fn read_files() -> Vec<PathBuf> {
         let script = r#"
-try
-  set theClip to the clipboard as «class furl»
-  return POSIX path of theClip
-on error
-  return ""
-end try"#;
+ObjC.import('AppKit');
+ObjC.import('Foundation');
+var pb = $.NSPasteboard.generalPasteboard;
+var objs = pb.readObjectsForClassesOptions($([$.NSURL]), $.NSDictionary.dictionary);
+var out = [];
+if (objs) {
+  var count = objs.count;
+  for (var i = 0; i < count; i++) {
+    var u = objs.objectAtIndex(i);
+    if (u && u.isFileURL) {
+      var p = ObjC.unwrap(u.path);
+      if (p) out.push(p);
+    }
+  }
+}
+JSON.stringify(out);
+"#;
         let Ok(out) = std::process::Command::new("/usr/bin/osascript")
-            .args(["-e", script])
+            .args(["-l", "JavaScript", "-e", script])
             .output()
         else {
             return Vec::new();
@@ -307,25 +318,45 @@ end try"#;
         if !out.status.success() {
             return Vec::new();
         }
-        let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if txt.is_empty() {
-            return Vec::new();
-        }
-        let p = PathBuf::from(txt);
-        if p.is_file() { vec![p] } else { Vec::new() }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let parsed: Vec<String> = serde_json::from_str(txt.trim()).unwrap_or_default();
+        parsed
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .take(MAX_FILES_PER_BATCH as usize)
+            .collect()
     }
 
     pub fn write_files(paths: &[PathBuf]) -> Result<(), String> {
-        let Some(first) = paths.first() else {
+        if paths.is_empty() {
             return Ok(());
-        };
-        let esc = first
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        let script = format!("set the clipboard to POSIX file \"{esc}\"");
+        }
+        let raw_list: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        let json = serde_json::to_string(&raw_list)
+            .map_err(|e| format!("Dosya listesi hazırlanamadı: {e}"))?;
+        let script = r#"
+ObjC.import('AppKit');
+ObjC.import('Foundation');
+var env = $.NSProcessInfo.processInfo.environment;
+var raw = ObjC.unwrap(env.objectForKey('MYL_CLIP_PATHS_JSON')) || '[]';
+var paths = JSON.parse(raw);
+var arr = $.NSMutableArray.array;
+for (var i = 0; i < paths.length; i++) {
+  arr.addObject($.NSURL.fileURLWithPath(paths[i]));
+}
+var pb = $.NSPasteboard.generalPasteboard;
+pb.clearContents;
+if (!pb.writeObjects(arr)) {
+  throw new Error('NSPasteboard writeObjects failed');
+}
+"#;
         let status = std::process::Command::new("/usr/bin/osascript")
-            .args(["-e", &script])
+            .env("MYL_CLIP_PATHS_JSON", json)
+            .args(["-l", "JavaScript", "-e", script])
             .status()
             .map_err(|e| format!("macOS panosu güncellenemedi: {e}"))?;
         if status.success() {
