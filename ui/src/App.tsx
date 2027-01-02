@@ -27,6 +27,7 @@ import { TitleTabBar } from "./components/TitleTabBar";
 import { HubView } from "./components/HubView";
 import { RemoteView } from "./components/RemoteView";
 import { StatusBar } from "./components/StatusBar";
+import { getThemeMeta } from "./themes";
 import {
   AdminMessageModal,
   AliasModal,
@@ -315,7 +316,10 @@ export default function App() {
   useEffect(() => {
     if (!boot) return;
     const html = document.documentElement;
-    html.setAttribute("data-mode", boot.settings.theme);
+    const meta = getThemeMeta(boot.settings.theme);
+    html.setAttribute("data-mode", meta.mode);
+    html.setAttribute("data-theme", meta.id);
+    html.setAttribute("data-look", boot.settings.look);
     html.setAttribute("data-fresh", "1");
     if (boot.settings.look === "neon") {
       html.setAttribute("data-glow", "1");

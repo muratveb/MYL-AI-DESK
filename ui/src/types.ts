@@ -1,4 +1,16 @@
-export type ThemeMode = "dark" | "light";
+export type ThemeMode =
+  | "dark"
+  | "obsidian_violet"
+  | "emerald_matrix"
+  | "crimson_carbon"
+  | "amber_graphite"
+  | "nord_arctic"
+  | "light"
+  | "porcelain_indigo"
+  | "mint_breeze"
+  | "sand_latte"
+  | "rose_quartz"
+  | "slate_mist";
 export type LookMode = "classic" | "neon" | "cabin";
 export type QualityPreset = "auto" | "ultra" | "high" | "balanced" | "low_bandwidth";
 export type TransportKind = "p2p" | "relay" | "lan";

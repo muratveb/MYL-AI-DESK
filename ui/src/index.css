@@ -1,14 +1,25 @@
 @import "tailwindcss";
 @import "./looks.css";
 
+/* ---------- Base Dark Palette (default: Gece Mavisi) ---------- */
 :root {
   --surface-canvas: #070b13;
   --surface-chrome: #090e18;
+  --surface-rail: linear-gradient(180deg, rgba(14, 22, 38, 0.96) 0%, rgba(9, 14, 24, 0.98) 100%);
   --surface-card: #0c1220;
   --surface-card-hover: #10182b;
   --surface-input: #060a11;
-  --hairline: rgba(255, 255, 255, 0.065);
-  --hairline-strong: rgba(255, 255, 255, 0.12);
+  --surface-subtle: rgba(255, 255, 255, 0.045);
+  --surface-subtle-hover: rgba(255, 255, 255, 0.09);
+  --hairline: rgba(255, 255, 255, 0.075);
+  --hairline-strong: rgba(255, 255, 255, 0.14);
+  --accent-on-solid: #06101c;
+  --glow-a: rgba(56, 189, 248, 0.16);
+  --glow-b: rgba(45, 212, 191, 0.11);
+  --accent-glow: rgba(56, 189, 248, 0.38);
+  --specular: rgba(255, 255, 255, 0.1);
+  --brand-grad-from: #7dd3fc;
+  --brand-grad-to: #a5f3fc;
 }
 
 html {
@@ -16,40 +27,298 @@ html {
   background: var(--surface-canvas);
 }
 
+/* ---------- Base Light Palette (default: Saf Beyaz) ---------- */
 html[data-mode="light"] {
   color-scheme: light;
-  --surface-canvas: #f5f7fb;
-  --surface-chrome: #edf1f7;
+  --surface-canvas: #f4f7fb;
+  --surface-chrome: #e9eff7;
+  --surface-rail: linear-gradient(180deg, #eef3fa 0%, #e5ecf6 100%);
   --surface-card: #ffffff;
-  --surface-card-hover: #f8fafc;
+  --surface-card-hover: #f8fafd;
   --surface-input: #f1f5f9;
-  --hairline: rgba(15, 23, 42, 0.08);
-  --hairline-strong: rgba(15, 23, 42, 0.14);
-  --color-slate-50: oklch(12.9% 0.042 264.695);
-  --color-slate-100: oklch(20.8% 0.042 265.755);
-  --color-slate-200: oklch(27.9% 0.041 260.031);
-  --color-slate-300: oklch(37.2% 0.044 257.287);
-  --color-slate-400: oklch(42% 0.043 257.281);
-  --color-slate-500: oklch(50% 0.046 257.417);
-  --color-slate-600: oklch(70.4% 0.04 256.788);
-  --color-slate-700: oklch(86.9% 0.022 252.894);
-  --color-slate-800: oklch(92.9% 0.013 255.508);
-  --color-slate-900: oklch(96.8% 0.007 247.896);
-  --color-slate-950: oklch(98.4% 0.003 247.858);
-  --color-sky-200: oklch(39.1% 0.09 240.876);
-  --color-sky-300: oklch(44.3% 0.11 240.79);
-  --color-sky-400: oklch(50% 0.134 242.749);
-  --color-sky-900: oklch(90.1% 0.058 230.902);
-  --color-sky-950: oklch(95.1% 0.026 236.824);
-  --color-emerald-300: oklch(43.2% 0.095 166.913);
-  --color-emerald-400: oklch(50.8% 0.118 165.612);
-  --color-emerald-900: oklch(95% 0.052 163.051);
-  --color-amber-300: oklch(55.5% 0.163 48.998);
-  --color-amber-400: oklch(55.5% 0.163 48.998);
-  --color-red-300: oklch(44.4% 0.177 26.899);
-  --color-red-400: oklch(50.5% 0.213 27.518);
-  --color-red-900: oklch(93.6% 0.032 17.717);
-  --color-red-950: oklch(97.1% 0.013 17.38);
+  --surface-subtle: rgba(15, 23, 42, 0.045);
+  --surface-subtle-hover: rgba(15, 23, 42, 0.09);
+  --hairline: rgba(15, 23, 42, 0.1);
+  --hairline-strong: rgba(15, 23, 42, 0.18);
+  --accent-on-solid: #ffffff;
+  --glow-a: rgba(14, 165, 233, 0.15);
+  --glow-b: rgba(20, 184, 166, 0.12);
+  --accent-glow: rgba(2, 132, 199, 0.28);
+  --specular: rgba(255, 255, 255, 0.88);
+  --brand-grad-from: #0284c7;
+  --brand-grad-to: #0e7490;
+
+  /* High-contrast slate inversion */
+  --color-slate-50: #0b1120;
+  --color-slate-100: #0f172a;
+  --color-slate-200: #1e293b;
+  --color-slate-300: #334155;
+  --color-slate-400: #475569;
+  --color-slate-500: #64748b;
+  --color-slate-600: #94a3b8;
+  --color-slate-700: #cbd5e1;
+  --color-slate-800: #e2e8f0;
+  --color-slate-900: #f1f5f9;
+  --color-slate-950: #f8fafc;
+
+  /* High-contrast accent & semantic inversion */
+  --color-sky-100: #0c4a6e;
+  --color-sky-200: #075985;
+  --color-sky-300: #0369a1;
+  --color-sky-400: #0284c7;
+  --color-sky-500: #0284c7;
+  --color-sky-600: #0369a1;
+  --color-sky-900: #e0f2fe;
+  --color-sky-950: #f0f9ff;
+
+  --color-cyan-200: #155e75;
+  --color-cyan-300: #0e7490;
+  --color-cyan-400: #0891b2;
+
+  --color-emerald-100: #064e3b;
+  --color-emerald-200: #065f46;
+  --color-emerald-300: #047857;
+  --color-emerald-400: #059669;
+  --color-emerald-900: #d1fae5;
+  --color-emerald-950: #ecfdf5;
+
+  --color-amber-100: #78350f;
+  --color-amber-200: #92400e;
+  --color-amber-300: #b45309;
+  --color-amber-400: #d97706;
+  --color-amber-900: #fef3c7;
+  --color-amber-950: #fffbeb;
+
+  --color-red-100: #7f1d1d;
+  --color-red-200: #991b1b;
+  --color-red-300: #b91c1c;
+  --color-red-400: #dc2626;
+  --color-red-900: #fee2e2;
+  --color-red-950: #fef2f2;
+}
+
+/* ---------- 5 New Dark Themes ---------- */
+
+html[data-theme="obsidian_violet"] {
+  --surface-canvas: #090712;
+  --surface-chrome: #0d0a1a;
+  --surface-rail: linear-gradient(180deg, #16112b 0%, #0d0a1a 100%);
+  --surface-card: #131024;
+  --surface-card-hover: #1a1532;
+  --surface-input: #080610;
+  --accent-on-solid: #0f0820;
+  --glow-a: rgba(167, 139, 250, 0.19);
+  --glow-b: rgba(232, 121, 249, 0.11);
+  --accent-glow: rgba(167, 139, 250, 0.42);
+  --brand-grad-from: #c4b5fd;
+  --brand-grad-to: #f0abfc;
+  --color-sky-200: #ddd6fe;
+  --color-sky-300: #c4b5fd;
+  --color-sky-400: #a78bfa;
+  --color-sky-500: #a78bfa;
+  --color-sky-600: #7c3aed;
+  --color-sky-900: #2e1065;
+  --color-sky-950: #1b0c3b;
+}
+
+html[data-theme="emerald_matrix"] {
+  --surface-canvas: #05110d;
+  --surface-chrome: #071712;
+  --surface-rail: linear-gradient(180deg, #0d261e 0%, #071712 100%);
+  --surface-card: #0b1e17;
+  --surface-card-hover: #102920;
+  --surface-input: #040d0a;
+  --accent-on-solid: #03150e;
+  --glow-a: rgba(52, 211, 153, 0.18);
+  --glow-b: rgba(45, 212, 191, 0.12);
+  --accent-glow: rgba(52, 211, 153, 0.4);
+  --brand-grad-from: #6ee7b7;
+  --brand-grad-to: #5eead4;
+  --color-sky-200: #a7f3d0;
+  --color-sky-300: #6ee7b7;
+  --color-sky-400: #34d399;
+  --color-sky-500: #34d399;
+  --color-sky-600: #059669;
+  --color-sky-900: #064e3b;
+  --color-sky-950: #042f22;
+}
+
+html[data-theme="crimson_carbon"] {
+  --surface-canvas: #11090c;
+  --surface-chrome: #160c10;
+  --surface-rail: linear-gradient(180deg, #241319 0%, #150b0f 100%);
+  --surface-card: #1d1115;
+  --surface-card-hover: #27171d;
+  --surface-input: #0c0608;
+  --accent-on-solid: #1a060c;
+  --glow-a: rgba(251, 113, 133, 0.18);
+  --glow-b: rgba(249, 115, 22, 0.11);
+  --accent-glow: rgba(251, 113, 133, 0.4);
+  --brand-grad-from: #fda4af;
+  --brand-grad-to: #fdba74;
+  --color-sky-200: #fecdd3;
+  --color-sky-300: #fda4af;
+  --color-sky-400: #fb7185;
+  --color-sky-500: #fb7185;
+  --color-sky-600: #e11d48;
+  --color-sky-900: #4c0519;
+  --color-sky-950: #2b0611;
+}
+
+html[data-theme="amber_graphite"] {
+  --surface-canvas: #110f0a;
+  --surface-chrome: #17140d;
+  --surface-rail: linear-gradient(180deg, #241f14 0%, #16130c 100%);
+  --surface-card: #1c1810;
+  --surface-card-hover: #262015;
+  --surface-input: #0c0a06;
+  --accent-on-solid: #1a1203;
+  --glow-a: rgba(251, 191, 36, 0.17);
+  --glow-b: rgba(245, 158, 11, 0.11);
+  --accent-glow: rgba(251, 191, 36, 0.38);
+  --brand-grad-from: #fde68a;
+  --brand-grad-to: #fdba74;
+  --color-sky-200: #fde68a;
+  --color-sky-300: #fcd34d;
+  --color-sky-400: #fbbf24;
+  --color-sky-500: #fbbf24;
+  --color-sky-600: #d97706;
+  --color-sky-900: #451a03;
+  --color-sky-950: #291103;
+}
+
+html[data-theme="nord_arctic"] {
+  --surface-canvas: #131922;
+  --surface-chrome: #171e29;
+  --surface-rail: linear-gradient(180deg, #202938 0%, #161d28 100%);
+  --surface-card: #1c2431;
+  --surface-card-hover: #242e3f;
+  --surface-input: #0f141c;
+  --accent-on-solid: #06181e;
+  --glow-a: rgba(103, 232, 249, 0.16);
+  --glow-b: rgba(129, 140, 248, 0.12);
+  --accent-glow: rgba(103, 232, 249, 0.36);
+  --brand-grad-from: #a5f3fc;
+  --brand-grad-to: #a5b4fc;
+  --color-sky-200: #cffafe;
+  --color-sky-300: #a5f3fc;
+  --color-sky-400: #67e8f9;
+  --color-sky-500: #67e8f9;
+  --color-sky-600: #0891b2;
+  --color-sky-900: #164e63;
+  --color-sky-950: #0d303d;
+}
+
+/* ---------- 5 New Light Themes ---------- */
+
+html[data-theme="porcelain_indigo"] {
+  --surface-canvas: #f5f4fc;
+  --surface-chrome: #ebe9f8;
+  --surface-rail: linear-gradient(180deg, #efedfa 0%, #e4e1f5 100%);
+  --surface-card: #ffffff;
+  --surface-card-hover: #f9f8fe;
+  --surface-input: #f1effa;
+  --accent-on-solid: #ffffff;
+  --glow-a: rgba(99, 102, 241, 0.15);
+  --glow-b: rgba(168, 85, 247, 0.11);
+  --accent-glow: rgba(79, 70, 229, 0.28);
+  --brand-grad-from: #4f46e5;
+  --brand-grad-to: #7c3aed;
+  --color-sky-200: #3730a3;
+  --color-sky-300: #4338ca;
+  --color-sky-400: #4f46e5;
+  --color-sky-500: #4f46e5;
+  --color-sky-600: #4338ca;
+  --color-sky-900: #e0e7ff;
+  --color-sky-950: #eef2ff;
+}
+
+html[data-theme="mint_breeze"] {
+  --surface-canvas: #f0f9f5;
+  --surface-chrome: #e4f3ec;
+  --surface-rail: linear-gradient(180deg, #e8f5ee 0%, #dceddf 100%);
+  --surface-card: #ffffff;
+  --surface-card-hover: #f6fcf9;
+  --surface-input: #e9f4ee;
+  --accent-on-solid: #ffffff;
+  --glow-a: rgba(16, 185, 129, 0.15);
+  --glow-b: rgba(20, 184, 166, 0.11);
+  --accent-glow: rgba(5, 150, 105, 0.27);
+  --brand-grad-from: #059669;
+  --brand-grad-to: #0d9488;
+  --color-sky-200: #065f46;
+  --color-sky-300: #047857;
+  --color-sky-400: #059669;
+  --color-sky-500: #059669;
+  --color-sky-600: #047857;
+  --color-sky-900: #d1fae5;
+  --color-sky-950: #ecfdf5;
+}
+
+html[data-theme="sand_latte"] {
+  --surface-canvas: #faf6f0;
+  --surface-chrome: #f1ebe1;
+  --surface-rail: linear-gradient(180deg, #f4eee5 0%, #ebe2d5 100%);
+  --surface-card: #fffdf9;
+  --surface-card-hover: #fbf7f1;
+  --surface-input: #f2ece2;
+  --accent-on-solid: #ffffff;
+  --glow-a: rgba(217, 119, 6, 0.15);
+  --glow-b: rgba(234, 88, 12, 0.1);
+  --accent-glow: rgba(217, 119, 6, 0.28);
+  --brand-grad-from: #b45309;
+  --brand-grad-to: #c2410c;
+  --color-sky-200: #92400e;
+  --color-sky-300: #b45309;
+  --color-sky-400: #d97706;
+  --color-sky-500: #d97706;
+  --color-sky-600: #b45309;
+  --color-sky-900: #fef3c7;
+  --color-sky-950: #fffbeb;
+}
+
+html[data-theme="rose_quartz"] {
+  --surface-canvas: #fdf4f6;
+  --surface-chrome: #f7e9ed;
+  --surface-rail: linear-gradient(180deg, #faedf1 0%, #f3e1e6 100%);
+  --surface-card: #ffffff;
+  --surface-card-hover: #fef8fa;
+  --surface-input: #f6eaee;
+  --accent-on-solid: #ffffff;
+  --glow-a: rgba(225, 29, 72, 0.13);
+  --glow-b: rgba(219, 39, 119, 0.1);
+  --accent-glow: rgba(225, 29, 72, 0.27);
+  --brand-grad-from: #e11d48;
+  --brand-grad-to: #be123c;
+  --color-sky-200: #9f1239;
+  --color-sky-300: #be123c;
+  --color-sky-400: #e11d48;
+  --color-sky-500: #e11d48;
+  --color-sky-600: #be123c;
+  --color-sky-900: #ffe4e6;
+  --color-sky-950: #fff1f2;
+}
+
+html[data-theme="slate_mist"] {
+  --surface-canvas: #edf1f6;
+  --surface-chrome: #e2e8f0;
+  --surface-rail: linear-gradient(180deg, #e7ecf3 0%, #dce3ed 100%);
+  --surface-card: #ffffff;
+  --surface-card-hover: #f5f8fc;
+  --surface-input: #e8edf4;
+  --accent-on-solid: #ffffff;
+  --glow-a: rgba(37, 99, 235, 0.14);
+  --glow-b: rgba(71, 85, 105, 0.11);
+  --accent-glow: rgba(37, 99, 235, 0.27);
+  --brand-grad-from: #2563eb;
+  --brand-grad-to: #1d4ed8;
+  --color-sky-200: #1e40af;
+  --color-sky-300: #1d4ed8;
+  --color-sky-400: #2563eb;
+  --color-sky-500: #2563eb;
+  --color-sky-600: #1d4ed8;
+  --color-sky-900: #dbeafe;
+  --color-sky-950: #eff6ff;
 }
 
 html,
@@ -90,9 +359,9 @@ body,
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.2);
+  background: rgba(148, 163, 184, 0.28);
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.35);
+  background: rgba(148, 163, 184, 0.45);
 }

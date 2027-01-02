@@ -83,20 +83,36 @@ export const StatusBar: React.FC<Props> = ({
 
       {/* Centered Modern Glass Branding Pill */}
       <div className="flex items-center justify-center whitespace-nowrap font-sans">
-        <div className="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-full bg-slate-900/80 border border-slate-700/60 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
+        <div className="status-brand-pill inline-flex items-center gap-2 px-2.5 py-0.5 rounded-full">
           <button
             type="button"
             onClick={() => void api.openExternalUrl("https://www.muratyalcin.com.tr")}
             title="https://www.muratyalcin.com.tr"
             className="group inline-flex items-center gap-1.5 cursor-pointer"
           >
-            <span className="w-1.5 h-1.5 rounded-full bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.85)] shrink-0" />
+            <span
+              className="w-1.5 h-1.5 rounded-full shrink-0"
+              style={{
+                background: "var(--color-sky-400)",
+                boxShadow: "0 0 6px var(--accent-glow)",
+              }}
+            />
             <span className="text-[10px] text-slate-400 font-normal">Powered by</span>
-            <span className="text-[10.5px] font-semibold bg-gradient-to-r from-sky-300 to-cyan-200 bg-clip-text text-transparent group-hover:brightness-125 transition-all">
+            <span
+              className="text-[10.5px] font-semibold bg-clip-text text-transparent group-hover:brightness-125 transition-all"
+              style={{
+                backgroundImage:
+                  "linear-gradient(90deg, var(--brand-grad-from), var(--brand-grad-to))",
+              }}
+            >
               Murat Yalçın
             </span>
           </button>
-          <span className="w-px h-3 bg-slate-700/80 select-none" aria-hidden="true" />
+          <span
+            className="w-px h-3 select-none"
+            style={{ background: "var(--hairline-strong)" }}
+            aria-hidden="true"
+          />
           <span className="text-[10px] font-semibold tracking-wider text-slate-200">
             MYL AI DESK
           </span>

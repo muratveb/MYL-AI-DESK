@@ -9,7 +9,17 @@ use crate::protocol::QualityPreset;
 pub enum ThemeMode {
     #[default]
     Dark,
+    ObsidianViolet,
+    EmeraldMatrix,
+    CrimsonCarbon,
+    AmberGraphite,
+    NordArctic,
     Light,
+    PorcelainIndigo,
+    MintBreeze,
+    SandLatte,
+    RoseQuartz,
+    SlateMist,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -224,6 +234,47 @@ impl Default for VaultData {
             recent: Vec::new(),
             settings: AppSettings::default(),
             captive_portal: CaptivePortalConfig::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_and_look_modes_roundtrip_json() {
+        let themes = [
+            (ThemeMode::Dark, "\"dark\""),
+            (ThemeMode::ObsidianViolet, "\"obsidian_violet\""),
+            (ThemeMode::EmeraldMatrix, "\"emerald_matrix\""),
+            (ThemeMode::CrimsonCarbon, "\"crimson_carbon\""),
+            (ThemeMode::AmberGraphite, "\"amber_graphite\""),
+            (ThemeMode::NordArctic, "\"nord_arctic\""),
+            (ThemeMode::Light, "\"light\""),
+            (ThemeMode::PorcelainIndigo, "\"porcelain_indigo\""),
+            (ThemeMode::MintBreeze, "\"mint_breeze\""),
+            (ThemeMode::SandLatte, "\"sand_latte\""),
+            (ThemeMode::RoseQuartz, "\"rose_quartz\""),
+            (ThemeMode::SlateMist, "\"slate_mist\""),
+        ];
+        for (variant, expected) in themes {
+            let enc = serde_json::to_string(&variant).expect("serialize theme");
+            assert_eq!(enc, expected);
+            let dec: ThemeMode = serde_json::from_str(&enc).expect("deserialize theme");
+            assert_eq!(dec, variant);
+        }
+
+        let looks = [
+            (LookMode::Classic, "\"classic\""),
+            (LookMode::Neon, "\"neon\""),
+            (LookMode::Cabin, "\"cabin\""),
+        ];
+        for (variant, expected) in looks {
+            let enc = serde_json::to_string(&variant).expect("serialize look");
+            assert_eq!(enc, expected);
+            let dec: LookMode = serde_json::from_str(&enc).expect("deserialize look");
+            assert_eq!(dec, variant);
         }
     }
 }

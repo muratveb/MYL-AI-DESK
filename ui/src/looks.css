@@ -1,4 +1,4 @@
-/* Lightweight, GPU-friendly styling for MYL AI DESK (no multi-pass drop-shadow blurs). */
+/* Theme-aware surface helpers & 3 genuinely distinct styles (neon / classic / cabin). */
 
 .setting-check {
   position: relative;
@@ -48,14 +48,72 @@
   box-shadow: inset 0 0 0 1.5px #ef4444;
 }
 
-/* Subtle single-canvas background glow (zero heavy filter cost) */
-[data-glow][data-mode="dark"] .hub-canvas {
-  background-image:
-    radial-gradient(640px 300px at 18% 0%, rgba(56, 189, 248, 0.085), transparent 72%),
-    radial-gradient(560px 280px at 86% 6%, rgba(45, 212, 191, 0.055), transparent 70%);
+/* ---------- Reusable Theme-Aware Surface Primitives ---------- */
+
+.theme-rail {
+  background: var(--surface-rail);
+  border-right: 1px solid var(--hairline);
 }
 
-/* Minimal tab underline */
+.surface-subtle {
+  background: var(--surface-subtle);
+  border: 1px solid var(--hairline);
+}
+
+.surface-subtle-btn {
+  background: var(--surface-subtle);
+  border: 1px solid var(--hairline-strong);
+  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+.surface-subtle-btn:hover {
+  background: var(--surface-subtle-hover);
+}
+
+.chrome-btn:hover {
+  background: var(--surface-subtle-hover);
+}
+
+.btn-accent {
+  background: var(--color-sky-500);
+  color: var(--accent-on-solid);
+  transition: background-color 140ms ease, box-shadow 160ms ease, filter 140ms ease;
+}
+.btn-accent:hover {
+  background: var(--color-sky-400);
+  filter: brightness(1.06);
+}
+
+.theme-divider-t {
+  border-top: 1px solid var(--hairline);
+}
+
+.theme-divider-r {
+  border-right: 1px solid var(--hairline);
+}
+
+.hero-card {
+  background: var(--surface-card);
+  border: 1px solid var(--hairline);
+  transition: box-shadow 180ms ease, border-color 180ms ease, background-color 180ms ease;
+}
+
+.hub-card {
+  background: var(--surface-card);
+  border: 1px solid var(--hairline);
+  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 160ms ease;
+}
+.hub-card:hover {
+  background: var(--surface-card-hover);
+  border-color: var(--hairline-strong);
+}
+
+.status-brand-pill {
+  background: var(--surface-card);
+  border: 1px solid var(--hairline-strong);
+  transition: box-shadow 160ms ease, border-color 160ms ease, background-color 160ms ease;
+}
+
+/* ---------- Tab Indicator ---------- */
 .tab-line {
   position: absolute;
   left: 10px;
@@ -66,10 +124,7 @@
   background: transparent;
 }
 .look-tab[data-on] > .tab-line {
-  background: var(--tone, #38bdf8);
-}
-[data-glow][data-mode="dark"] .look-tab[data-on][data-status="connected"] > .tab-line {
-  box-shadow: 0 0 8px rgba(56, 189, 248, 0.6);
+  background: var(--tone, var(--color-sky-400));
 }
 .look-tab[data-status="connecting"] > .tab-line {
   background: #f59e0b;
@@ -78,29 +133,121 @@
   background: #ef4444;
 }
 
-/* Brand icon */
+/* ---------- Brand Mark ---------- */
 .brand-mark {
   fill: none;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 .brand-mark .mark-accent {
-  stroke: #38bdf8;
+  stroke: var(--color-sky-400);
 }
 .brand-mark .mark-core {
   stroke: #e0f2fe;
 }
 [data-mode="light"] .brand-mark .mark-core {
-  stroke: #0284c7;
+  stroke: var(--color-sky-600);
 }
 
-/* Unified surface cards */
-.hub-card {
-  background: var(--surface-card);
-  border: 1px solid var(--hairline);
-  transition: background-color 140ms ease, border-color 140ms ease;
+/* =====================================================================
+ * STYLE 1: CLASSIC (Sade / Minimal) — flat, crisp borders, zero glows
+ * ===================================================================== */
+html[data-look="classic"] .hub-canvas,
+html[data-look="classic"] .theme-rail {
+  background-image: none;
 }
-.hub-card:hover {
-  background: var(--surface-card-hover);
-  border-color: var(--hairline-strong);
+html[data-look="classic"][data-mode="light"] .hub-card,
+html[data-look="classic"][data-mode="light"] .hero-card {
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+html[data-look="classic"] .btn-accent,
+html[data-look="classic"] .lamp[data-level="online"],
+html[data-look="classic"] .look-tab[data-on] > .tab-line {
+  box-shadow: none;
+}
+
+/* =====================================================================
+ * STYLE 2: NEON (Işıltılı) — ambient glows, halos, luminous accents
+ * ===================================================================== */
+html[data-look="neon"] .hub-canvas {
+  background-image:
+    radial-gradient(760px 360px at 16% -4%, var(--glow-a), transparent 70%),
+    radial-gradient(640px 320px at 88% 8%, var(--glow-b), transparent 68%),
+    radial-gradient(520px 260px at 50% 102%, var(--glow-a), transparent 72%);
+}
+html[data-look="neon"] .theme-rail {
+  background-image:
+    radial-gradient(300px 240px at 15% 0%, var(--glow-a), transparent 75%),
+    var(--surface-rail);
+}
+html[data-look="neon"] .hero-card {
+  border-color: color-mix(in srgb, var(--color-sky-400) 42%, transparent);
+  box-shadow:
+    0 0 32px -12px var(--accent-glow),
+    inset 0 1px 0 var(--accent-glow);
+}
+html[data-look="neon"] .hub-card:hover {
+  border-color: color-mix(in srgb, var(--color-sky-400) 48%, transparent);
+  box-shadow: 0 8px 24px -10px var(--accent-glow);
+}
+html[data-look="neon"] .btn-accent {
+  box-shadow: 0 4px 16px -3px var(--accent-glow);
+}
+html[data-look="neon"] .lamp[data-level="online"] {
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.75);
+}
+html[data-look="neon"] .status-brand-pill {
+  border-color: color-mix(in srgb, var(--color-sky-400) 36%, transparent);
+  box-shadow: 0 0 16px -6px var(--accent-glow), inset 0 1px 0 var(--specular);
+}
+html[data-look="neon"] .look-tab[data-on] {
+  background-image: linear-gradient(
+    180deg,
+    transparent 0%,
+    color-mix(in srgb, var(--color-sky-400) 14%, transparent) 100%
+  );
+}
+html[data-look="neon"] .look-tab[data-on] > .tab-line {
+  height: 2.5px;
+  box-shadow: 0 0 10px var(--accent-glow);
+}
+
+/* =====================================================================
+ * STYLE 3: CABIN (Cam / Glass) — translucent frosted glass & soft mesh
+ * ===================================================================== */
+html[data-look="cabin"] .hub-canvas {
+  background-image:
+    radial-gradient(900px 520px at 8% 12%, var(--glow-a), transparent 65%),
+    radial-gradient(780px 480px at 92% 85%, var(--glow-b), transparent 65%),
+    linear-gradient(135deg, var(--surface-canvas) 0%, var(--surface-chrome) 100%);
+}
+html[data-look="cabin"] .theme-rail {
+  background-image:
+    radial-gradient(320px 320px at 0% 90%, var(--glow-b), transparent 72%),
+    var(--surface-rail);
+  backdrop-filter: blur(14px) saturate(130%);
+}
+html[data-look="cabin"] .hero-card,
+html[data-look="cabin"] .hub-card,
+html[data-look="cabin"] .status-brand-pill {
+  background: color-mix(in srgb, var(--surface-card) 74%, transparent);
+  backdrop-filter: blur(14px) saturate(135%);
+  border-color: color-mix(in srgb, var(--hairline-strong) 92%, transparent);
+  box-shadow:
+    inset 0 1px 0 var(--specular),
+    0 10px 30px -14px rgba(0, 0, 0, 0.34);
+}
+html[data-look="cabin"][data-mode="light"] .hero-card,
+html[data-look="cabin"][data-mode="light"] .hub-card,
+html[data-look="cabin"][data-mode="light"] .status-brand-pill {
+  background: color-mix(in srgb, var(--surface-card) 78%, transparent);
+  box-shadow:
+    inset 0 1px 0 var(--specular),
+    0 10px 26px -14px rgba(15, 23, 42, 0.16);
+}
+html[data-look="cabin"] .hub-card:hover {
+  background: color-mix(in srgb, var(--surface-card-hover) 84%, transparent);
+}
+html[data-look="cabin"] .look-tab[data-on] {
+  background: color-mix(in srgb, var(--surface-card) 60%, transparent);
 }

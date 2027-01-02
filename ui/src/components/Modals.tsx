@@ -21,6 +21,7 @@ import type {
   UpdateInfo,
 } from "../types";
 import { dict } from "../i18n";
+import { LOOK_CATALOG, THEME_CATALOG } from "../themes";
 import {
   IconCopy,
   IconLogo,
@@ -238,7 +239,7 @@ export const AliasModal: React.FC<{
                     : `⚠ E-posta gönderimi başarısız oldu; lütfen aşağıdaki PDF'i indirin.`}
           </div>
 
-          <div className="bg-slate-950 border border-white/10 rounded-xl p-4 space-y-2">
+          <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2">
             <div className="text-[10px] uppercase tracking-wider text-slate-500">
               64 Haneli Kurtarma Anahtarınız
             </div>
@@ -246,7 +247,7 @@ export const AliasModal: React.FC<{
               {groups.map((g, i) => (
                 <div
                   key={i}
-                  className="bg-white/[0.03] border border-white/[0.06] rounded-lg px-3 py-2 text-center"
+                  className="surface-subtle rounded-lg px-3 py-2 text-center"
                 >
                   {g}
                 </div>
@@ -319,7 +320,7 @@ export const AliasModal: React.FC<{
         </div>
 
         {/* Mode Switcher */}
-        <div className="grid grid-cols-2 p-1 rounded-xl bg-slate-950 border border-white/[0.07] text-xs">
+        <div className="grid grid-cols-2 p-1 rounded-xl bg-slate-950 border border-slate-800 text-xs">
           <button
             type="button"
             onClick={() => setMode("claim")}
@@ -975,7 +976,7 @@ export const SettingsModal: React.FC<{
       onClick={onClose}
     >
       <div
-        className="w-full max-w-[880px] h-[540px] max-h-[86vh] bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden flex flex-col sm:flex-row"
+        className="w-full max-w-[920px] h-[560px] max-h-[88vh] bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden flex flex-col sm:flex-row"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Left Navigation Rail */}
@@ -1021,7 +1022,7 @@ export const SettingsModal: React.FC<{
           <div className="hidden sm:flex items-center justify-between px-2.5 py-2 rounded-xl bg-slate-900/90 border border-slate-800/80 text-[10.5px]">
             <span className="text-slate-500 font-medium">MYL AI DESK</span>
             <span className="font-mono text-sky-300">
-              v{updateInfo?.current_version ?? "0.2.31"}
+              v{updateInfo?.current_version ?? "0.2.32"}
             </span>
           </div>
         </aside>
@@ -1046,87 +1047,183 @@ export const SettingsModal: React.FC<{
           <div className="flex-1 p-5 overflow-y-auto">
             {/* TAB: GENEL & GÖRÜNÜM */}
             {activeTab === "genel" && (
-              <div className="space-y-4">
-                <section className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-4 space-y-3.5">
-                  <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    Görünüm ve Dil
-                  </h4>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
-                    <label className="space-y-1.5">
-                      <span className="text-slate-400">Tema</span>
-                      <select
-                        value={settings.theme}
-                        onChange={(e) => patch({ theme: e.target.value as ThemeMode })}
-                        className="w-full bg-slate-900 border border-slate-700/90 rounded-lg px-3 py-2 text-slate-100"
-                      >
-                        <option value="dark">Koyu</option>
-                        <option value="light">Açık</option>
-                      </select>
-                    </label>
-                    <label className="space-y-1.5">
-                      <span className="text-slate-400">Stil</span>
-                      <select
-                        value={settings.look}
-                        onChange={(e) => patch({ look: e.target.value as LookMode })}
-                        className="w-full bg-slate-900 border border-slate-700/90 rounded-lg px-3 py-2 text-slate-100"
-                      >
-                        <option value="neon">Modern (Işıltılı)</option>
-                        <option value="classic">Sade</option>
-                      </select>
-                    </label>
-                    <label className="space-y-1.5">
-                      <span className="text-slate-400">Dil</span>
-                      <select
-                        value={settings.language}
-                        onChange={(e) => patch({ language: e.target.value })}
-                        className="w-full bg-slate-900 border border-slate-700/90 rounded-lg px-3 py-2 text-slate-100"
-                      >
-                        <option value="tr">Türkçe</option>
-                        <option value="en">English</option>
-                      </select>
-                    </label>
-                    <label className="space-y-1.5">
-                      <span className="text-slate-400">Varsayılan Görüntü Kalitesi</span>
-                      <select
-                        value={settings.default_quality}
-                        onChange={(e) => patch({ default_quality: e.target.value as QualityPreset })}
-                        className="w-full bg-slate-900 border border-slate-700/90 rounded-lg px-3 py-2 text-slate-100"
-                      >
-                        <option value="auto">Otomatik</option>
-                        <option value="ultra">En Yüksek (Orijinal)</option>
-                        <option value="high">Yüksek</option>
-                        <option value="balanced">Dengeli</option>
-                        <option value="low_bandwidth">Düşük Bant</option>
-                      </select>
-                    </label>
+              <div className="space-y-3.5 text-xs">
+                {/* 12 Modern Theme Swatches */}
+                <section className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Tema Seçimi (12 Modern Tema)
+                    </h4>
+                    <span className="text-[10px] text-slate-500">
+                      Tıkladığınızda anında uygulanır
+                    </span>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div>
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+                        Koyu Temalar (6)
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        {THEME_CATALOG.filter((th) => th.mode === "dark").map((th) => {
+                          const selected = settings.theme === th.id;
+                          return (
+                            <button
+                              key={th.id}
+                              type="button"
+                              onClick={() => patch({ theme: th.id as ThemeMode })}
+                              className={`flex items-center gap-2 px-2.5 py-2 rounded-xl border text-left transition-all cursor-pointer ${
+                                selected
+                                  ? "bg-sky-500/15 border-sky-400/60 text-slate-100"
+                                  : "bg-slate-900/80 border-slate-800 text-slate-300 hover:border-slate-700"
+                              }`}
+                            >
+                              <span className="flex items-center shrink-0 rounded-full overflow-hidden border border-slate-700/60">
+                                {th.swatches.map((hex, i) => (
+                                  <span
+                                    key={i}
+                                    className="w-3 h-4"
+                                    style={{ backgroundColor: hex }}
+                                  />
+                                ))}
+                              </span>
+                              <span className="text-[11px] font-medium truncate">{th.name}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+                        Açık Temalar (6)
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        {THEME_CATALOG.filter((th) => th.mode === "light").map((th) => {
+                          const selected = settings.theme === th.id;
+                          return (
+                            <button
+                              key={th.id}
+                              type="button"
+                              onClick={() => patch({ theme: th.id as ThemeMode })}
+                              className={`flex items-center gap-2 px-2.5 py-2 rounded-xl border text-left transition-all cursor-pointer ${
+                                selected
+                                  ? "bg-sky-500/15 border-sky-400/60 text-slate-100"
+                                  : "bg-slate-900/80 border-slate-800 text-slate-300 hover:border-slate-700"
+                              }`}
+                            >
+                              <span className="flex items-center shrink-0 rounded-full overflow-hidden border border-slate-700/50">
+                                {th.swatches.map((hex, i) => (
+                                  <span
+                                    key={i}
+                                    className="w-3 h-4"
+                                    style={{ backgroundColor: hex }}
+                                  />
+                                ))}
+                              </span>
+                              <span className="text-[11px] font-medium truncate">{th.name}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                   </div>
                 </section>
 
-                <section className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-4 space-y-2.5 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                      Direkt P2P Anahtarı (Yedek Adres / EndpointId)
-                    </span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await navigator.clipboard.writeText(identity.endpoint_id);
-                        setCopiedEid(true);
-                        setTimeout(() => setCopiedEid(false), 1600);
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-[11px] flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <IconCopy className="w-3 h-3" />
-                      {copiedEid ? "Kopyalandı" : "Kopyala"}
-                    </button>
+                {/* 3 Distinct Style Modes */}
+                <section className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-3.5 space-y-2.5">
+                  <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Görsel Stil
+                  </h4>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {LOOK_CATALOG.map((lk) => {
+                      const selected = settings.look === lk.id;
+                      return (
+                        <button
+                          key={lk.id}
+                          type="button"
+                          onClick={() => patch({ look: lk.id as LookMode })}
+                          className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                            selected
+                              ? "bg-sky-500/15 border-sky-400/60 text-slate-100"
+                              : "bg-slate-900/80 border-slate-800 text-slate-300 hover:border-slate-700"
+                          }`}
+                        >
+                          <div className="text-xs font-semibold flex items-center justify-between gap-1">
+                            <span>{lk.name}</span>
+                            {selected && (
+                              <span className="w-2 h-2 rounded-full bg-sky-400 shrink-0" />
+                            )}
+                          </div>
+                          <div className="text-[10px] text-slate-500 mt-0.5 leading-snug">
+                            {lk.desc}
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
-                  <div className="font-mono text-[11px] text-slate-200 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2.5 break-all selectable">
-                    {identity.endpoint_id}
-                  </div>
-                  <p className="text-[11px] text-slate-500">
-                    Kurumsal ağlarda DHT engellenirse karşı bilgisayardan doğrudan bu adresle bağlanabilirsiniz.
-                  </p>
                 </section>
+
+                {/* Language, Default Quality & P2P Key */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  <section className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-3.5 space-y-2.5">
+                    <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Dil &amp; Görüntü Kalitesi
+                    </h4>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <label className="space-y-1">
+                        <span className="text-slate-400">Dil</span>
+                        <select
+                          value={settings.language}
+                          onChange={(e) => patch({ language: e.target.value })}
+                          className="w-full bg-slate-900 border border-slate-700/90 rounded-lg px-2.5 py-1.5 text-slate-100"
+                        >
+                          <option value="tr">Türkçe</option>
+                          <option value="en">English</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-slate-400">Varsayılan Kalite</span>
+                        <select
+                          value={settings.default_quality}
+                          onChange={(e) =>
+                            patch({ default_quality: e.target.value as QualityPreset })
+                          }
+                          className="w-full bg-slate-900 border border-slate-700/90 rounded-lg px-2.5 py-1.5 text-slate-100"
+                        >
+                          <option value="auto">Otomatik</option>
+                          <option value="ultra">En Yüksek (Orijinal)</option>
+                          <option value="high">Yüksek</option>
+                          <option value="balanced">Dengeli</option>
+                          <option value="low_bandwidth">Düşük Bant</option>
+                        </select>
+                      </label>
+                    </div>
+                  </section>
+
+                  <section className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-3.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                        Direkt P2P Anahtarı
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await navigator.clipboard.writeText(identity.endpoint_id);
+                          setCopiedEid(true);
+                          setTimeout(() => setCopiedEid(false), 1600);
+                        }}
+                        className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-[10.5px] flex items-center gap-1 cursor-pointer"
+                      >
+                        <IconCopy className="w-3 h-3" />
+                        {copiedEid ? "Kopyalandı" : "Kopyala"}
+                      </button>
+                    </div>
+                    <div className="font-mono text-[10px] text-slate-200 bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 break-all selectable">
+                      {identity.endpoint_id}
+                    </div>
+                  </section>
+                </div>
               </div>
             )}
 
@@ -1337,7 +1434,7 @@ export const SettingsModal: React.FC<{
                         <div className="text-slate-100 font-semibold">
                           MYL AI DESK{" "}
                           <span className="font-mono text-sky-300">
-                            v{updateInfo?.current_version ?? "0.2.31"}
+                            v{updateInfo?.current_version ?? "0.2.32"}
                           </span>
                         </div>
                         <div className="text-[11px] text-slate-500 mt-0.5">
@@ -1661,7 +1758,7 @@ export const InstallModal: React.FC<{
           </button>
         </div>
 
-        <div className="bg-slate-950 border border-white/[0.08] rounded-xl p-3 space-y-1">
+        <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-1">
           <div className="text-[10px] uppercase tracking-wider text-slate-500">
             Kurulum Dizini
           </div>
@@ -1671,7 +1768,7 @@ export const InstallModal: React.FC<{
         </div>
 
         <div className="space-y-2.5 text-xs text-slate-200">
-          <label className="flex items-start justify-between gap-3 cursor-pointer p-2.5 rounded-xl bg-white/[0.025] border border-white/[0.06]">
+          <label className="surface-subtle flex items-start justify-between gap-3 cursor-pointer p-2.5 rounded-xl">
             <div>
               <div className="font-medium">Bilgisayar açılınca otomatik başlat</div>
               <div className="text-[11px] text-slate-400">
@@ -1686,7 +1783,7 @@ export const InstallModal: React.FC<{
             />
           </label>
 
-          <label className="flex items-start justify-between gap-3 cursor-pointer p-2.5 rounded-xl bg-white/[0.025] border border-white/[0.06]">
+          <label className="surface-subtle flex items-start justify-between gap-3 cursor-pointer p-2.5 rounded-xl">
             <div>
               <div className="font-medium">Yönetici servisi / yüksek öncelikli görevle kur</div>
               <div className="text-[11px] text-slate-400">
@@ -1701,7 +1798,7 @@ export const InstallModal: React.FC<{
             />
           </label>
 
-          <label className="flex items-center justify-between gap-3 cursor-pointer p-2.5 rounded-xl bg-white/[0.025] border border-white/[0.06]">
+          <label className="surface-subtle flex items-center justify-between gap-3 cursor-pointer p-2.5 rounded-xl">
             <span className="font-medium">Masaüstü kısayolu oluştur</span>
             <input
               type="checkbox"
@@ -1966,7 +2063,7 @@ export const AdminMessageModal: React.FC<{
   return (
     <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
       <div className="w-full max-w-md bg-slate-900 border border-sky-500/50 rounded-2xl shadow-2xl flex flex-col max-h-[82vh] overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-white/[0.08] flex items-center justify-between gap-3 shrink-0 bg-slate-950/60">
+        <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0 bg-slate-950/60">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-8 h-8 rounded-full bg-sky-500/20 border border-sky-400/40 flex items-center justify-center text-sky-300 text-xs font-bold shrink-0">
               A
@@ -1989,7 +2086,7 @@ export const AdminMessageModal: React.FC<{
           <button
             type="button"
             onClick={onClose}
-            className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+            className="chrome-btn p-1 rounded-lg text-slate-400 hover:text-slate-100 cursor-pointer"
           >
             <IconX />
           </button>
@@ -2011,7 +2108,7 @@ export const AdminMessageModal: React.FC<{
                   className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed break-words selectable border ${
                     isAdmin
                       ? "bg-sky-950/80 border-sky-500/35 text-slate-100 rounded-tl-sm"
-                      : "bg-emerald-950/80 border-emerald-500/35 text-emerald-50 rounded-tr-sm"
+                      : "bg-emerald-950/80 border-emerald-500/35 text-emerald-100 rounded-tr-sm"
                   }`}
                 >
                   <div className="flex items-center justify-between gap-3 text-[10px] mb-1 opacity-80">
@@ -2028,7 +2125,7 @@ export const AdminMessageModal: React.FC<{
           <div ref={endRef} />
         </div>
 
-        <form onSubmit={send} className="p-3.5 border-t border-white/[0.08] bg-slate-900 space-y-2 shrink-0">
+        <form onSubmit={send} className="p-3.5 border-t border-slate-800 bg-slate-900 space-y-2 shrink-0">
           {err && <div className="text-[11px] text-red-400 break-words">{err}</div>}
           <div className="flex items-center gap-2">
             <input

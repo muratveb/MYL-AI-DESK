@@ -74,7 +74,10 @@ export const TitleTabBar: React.FC<Props> = ({
           </span>
         </div>
 
-        <div className="w-px h-4 bg-white/[0.08] mr-1.5 shrink-0" />
+        <div
+          className="w-px h-4 mr-1.5 shrink-0"
+          style={{ background: "var(--hairline-strong)" }}
+        />
 
         <button
           onClick={() => onSelectTab("home")}
@@ -102,7 +105,9 @@ export const TitleTabBar: React.FC<Props> = ({
               data-status={tab.status}
               style={{ "--tone": tab.tone } as React.CSSProperties}
               className={`look-tab relative h-full pl-3 pr-2 flex items-center gap-2 text-xs shrink-0 max-w-[190px] cursor-pointer transition-colors ${
-                active ? "text-slate-100 font-medium bg-white/[0.03]" : "text-slate-400 hover:text-slate-200"
+                active
+                  ? "text-slate-100 font-medium"
+                  : "text-slate-400 hover:text-slate-200"
               }`}
             >
               <span className="tab-line" />
@@ -123,7 +128,7 @@ export const TitleTabBar: React.FC<Props> = ({
                   e.stopPropagation();
                   onCloseTab(tab.tabId);
                 }}
-                className="p-0.5 rounded hover:bg-white/10 text-slate-500 hover:text-slate-100 cursor-pointer"
+                className="chrome-btn p-0.5 rounded text-slate-500 hover:text-slate-100 cursor-pointer"
                 title="Sekmeyi kapat"
               >
                 <IconX className="w-3 h-3" />
@@ -145,7 +150,7 @@ export const TitleTabBar: React.FC<Props> = ({
         <button
           onClick={onAddDevice}
           title={t.newDevice}
-          className="h-full px-2.5 flex items-center gap-1.5 text-[11px] text-slate-400 hover:text-slate-100 hover:bg-white/[0.05] cursor-pointer transition-colors"
+          className="chrome-btn h-full px-2.5 flex items-center gap-1.5 text-[11px] text-slate-400 hover:text-slate-100 cursor-pointer transition-colors"
         >
           <IconPlus className="w-3.5 h-3.5" />
           <span className="hidden md:inline">{t.newDevice}</span>
@@ -153,24 +158,27 @@ export const TitleTabBar: React.FC<Props> = ({
         <button
           onClick={onOpenSettings}
           title={t.settings}
-          className="h-full px-2.5 flex items-center justify-center text-slate-400 hover:text-slate-100 hover:bg-white/[0.05] cursor-pointer transition-colors"
+          className="chrome-btn h-full px-2.5 flex items-center justify-center text-slate-400 hover:text-slate-100 cursor-pointer transition-colors"
         >
           <IconSettings className="w-4 h-4" />
         </button>
 
-        <div className="w-px h-4 bg-white/[0.08] mx-1 shrink-0" />
+        <div
+          className="w-px h-4 mx-1 shrink-0"
+          style={{ background: "var(--hairline-strong)" }}
+        />
 
         <button
           onClick={handleMinimize}
           title="Küçült"
-          className="h-full w-11 flex items-center justify-center text-slate-400 hover:text-slate-100 hover:bg-white/[0.07] cursor-pointer transition-colors"
+          className="chrome-btn h-full w-11 flex items-center justify-center text-slate-400 hover:text-slate-100 cursor-pointer transition-colors"
         >
           <IconMinimize />
         </button>
         <button
           onClick={handleToggleMax}
           title={maximized ? "Geri yükle" : "Ekranı kapla"}
-          className="h-full w-11 flex items-center justify-center text-slate-400 hover:text-slate-100 hover:bg-white/[0.07] cursor-pointer transition-colors"
+          className="chrome-btn h-full w-11 flex items-center justify-center text-slate-400 hover:text-slate-100 cursor-pointer transition-colors"
         >
           <IconMaxWin maximized={maximized} />
         </button>
