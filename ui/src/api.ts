@@ -79,6 +79,8 @@ export const api = {
   checkAppUpdate: () => invoke<UpdateInfo>("check_app_update"),
   installAppUpdate: (downloadUrl: string, version: string) =>
     invoke<void>("install_app_update", { downloadUrl, version }),
+  cancelAutoUpdate: (version: string) =>
+    invoke<void>("cancel_auto_update", { version }),
   connectRemote: (
     target: string,
     password: string | null,

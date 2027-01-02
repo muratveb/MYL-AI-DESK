@@ -21,7 +21,17 @@ import type {
   UpdateInfo,
 } from "../types";
 import { dict } from "../i18n";
-import { IconCopy, IconLogo, IconShield, IconTrash, IconX } from "./Icons";
+import {
+  IconCopy,
+  IconLogo,
+  IconMonitor,
+  IconRefresh,
+  IconSettings,
+  IconShield,
+  IconTrash,
+  IconWifi,
+  IconX,
+} from "./Icons";
 
 function formatKey64(raw: string): string[] {
   const clean = raw.replace(/[\s_-]/g, "");
@@ -800,6 +810,15 @@ export const SettingsModal: React.FC<{
   const [copiedEid, setCopiedEid] = useState(false);
   const [checkingUpd, setCheckingUpd] = useState(false);
   const [updFeedback, setUpdFeedback] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<"genel" | "guvenlik" | "sistem" | "portal">("genel");
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
 
   // Captive portal (FortiGate) auto-login state
   const [cpEnabled, setCpEnabled] = useState(false);
@@ -897,500 +916,645 @@ export const SettingsModal: React.FC<{
   const patch = (partial: Partial<AppSettings>) =>
     void onUpdateSettings({ ...settings, ...partial });
 
+  const portalDotClass =
+    cpStatus?.state === "online" || cpStatus?.state === "authenticated"
+      ? "bg-emerald-400"
+      : cpStatus?.state === "paused_lockout" ||
+          cpStatus?.state === "auth_failed" ||
+          cpStatus?.state === "captcha_blocked"
+        ? "bg-red-400"
+        : cpStatus?.state && cpStatus.state !== "disabled"
+          ? "bg-amber-400"
+          : null;
+
+  const navItems: Array<{
+    id: "genel" | "guvenlik" | "sistem" | "portal";
+    label: string;
+    desc: string;
+    icon: React.ReactNode;
+    dot?: React.ReactNode;
+  }> = [
+    {
+      id: "genel",
+      label: "Genel & Görünüm",
+      desc: "Tema, dil, varsayılan kalite ve direkt P2P bağlantı anahtarı.",
+      icon: <IconMonitor className="w-4 h-4 shrink-0" />,
+    },
+    {
+      id: "guvenlik",
+      label: "Güvenlik & Erişim",
+      desc: "Bağlantı onayları, pano dosya aktarımı, gözetimsiz erişim ve TOFU güven listesi.",
+      icon: <IconShield className="w-4 h-4 shrink-0" />,
+    },
+    {
+      id: "sistem",
+      label: "Kurulum & Sürüm",
+      desc: "Sistem servisi, otomatik başlatma ve uygulama güncelleme ayarları.",
+      icon: <IconRefresh className="w-4 h-4 shrink-0" />,
+      dot: updateInfo?.update_available ? (
+        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+      ) : null,
+    },
+    {
+      id: "portal",
+      label: "Kurumsal Portal",
+      desc: "FortiGate ve kurumsal ağ captive portal otomatik oturum yenileme.",
+      icon: <IconWifi className="w-4 h-4 shrink-0" />,
+      dot: portalDotClass ? (
+        <span className={`w-2 h-2 rounded-full shrink-0 ${portalDotClass}`} />
+      ) : null,
+    },
+  ];
+
+  const activeMeta = navItems.find((n) => n.id === activeTab) ?? navItems[0];
+  const trustedList = Object.entries(trustedPeers);
+
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-      <div className="w-full max-w-xl max-h-[85vh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-xl p-6 shadow-2xl space-y-5">
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold text-slate-100">Ayarlar</h2>
-          <button onClick={onClose} className="text-slate-400 hover:text-slate-100 cursor-pointer">
-            <IconX />
-          </button>
-        </div>
-
-        {/* Appearance */}
-        <section className="space-y-3 border-b border-slate-800 pb-4">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Görünüm ve Dil
-          </h3>
-          <div className="grid grid-cols-3 gap-3 text-xs">
-            <label className="space-y-1">
-              <span className="text-slate-400">Tema</span>
-              <select
-                value={settings.theme}
-                onChange={(e) => patch({ theme: e.target.value as ThemeMode })}
-                className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-slate-100"
-              >
-                <option value="dark">Koyu</option>
-                <option value="light">Açık</option>
-              </select>
-            </label>
-            <label className="space-y-1">
-              <span className="text-slate-400">Stil</span>
-              <select
-                value={settings.look}
-                onChange={(e) => patch({ look: e.target.value as LookMode })}
-                className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-slate-100"
-              >
-                <option value="neon">Modern (Işıltılı)</option>
-                <option value="classic">Sade</option>
-              </select>
-            </label>
-            <label className="space-y-1">
-              <span className="text-slate-400">Dil</span>
-              <select
-                value={settings.language}
-                onChange={(e) => patch({ language: e.target.value })}
-                className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-slate-100"
-              >
-                <option value="tr">Türkçe</option>
-                <option value="en">English</option>
-              </select>
-            </label>
-          </div>
-          <label className="block text-xs space-y-1">
-            <span className="text-slate-400">Varsayılan Görüntü Kalitesi</span>
-            <select
-              value={settings.default_quality}
-              onChange={(e) => patch({ default_quality: e.target.value as QualityPreset })}
-              className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-slate-100"
-            >
-              <option value="auto">Otomatik</option>
-              <option value="ultra">En Yüksek (Orijinal)</option>
-              <option value="high">Yüksek</option>
-              <option value="balanced">Dengeli</option>
-              <option value="low_bandwidth">Düşük Bant</option>
-            </select>
-          </label>
-          <label className="block text-xs space-y-1">
-            <span className="text-slate-400">Kayıt & Admin Sunucusu URL (Registry)</span>
-            <input
-              value={settings.registry_url}
-              onChange={(e) => patch({ registry_url: e.target.value })}
-              placeholder="https://mylaidesk.muratyalcin.com.tr"
-              className="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-slate-100 font-mono"
-            />
-          </label>
-          <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-1.5 text-xs">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-slate-400">Direkt P2P Anahtarı (Yedek Adres / EndpointId)</span>
-              <button
-                type="button"
-                onClick={async () => {
-                  await navigator.clipboard.writeText(identity.endpoint_id);
-                  setCopiedEid(true);
-                  setTimeout(() => setCopiedEid(false), 1600);
-                }}
-                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 text-[11px] flex items-center gap-1 cursor-pointer"
-              >
-                <IconCopy className="w-3 h-3" />
-                {copiedEid ? "Kopyalandı" : "Kopyala"}
-              </button>
-            </div>
-            <div className="font-mono text-[10.5px] text-slate-300 break-all selectable">
-              {identity.endpoint_id}
-            </div>
-            <div className="text-[10.5px] text-slate-500">
-              Kurumsal ağlarda DHT engellenirse karşı bilgisayardan doğrudan bu adresle bağlanabilirsiniz.
-            </div>
-          </div>
-        </section>
-
-        {/* Installation & Service */}
-        <section className="space-y-3 border-b border-slate-800 pb-4 text-xs">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Kurulum ve Servis
-          </h3>
-          <div className="bg-slate-950 border border-slate-800 rounded-lg p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-slate-300">Çalışma Modu</span>
-              <span
-                className={`px-2 py-0.5 rounded-full text-[10.5px] font-medium ${
-                  installStatus.running_from_installed
-                    ? "bg-emerald-500/15 text-emerald-300"
-                    : "bg-amber-500/15 text-amber-300"
-                }`}
-              >
-                {installStatus.running_from_installed
-                  ? installStatus.scope === "system"
-                    ? "Kurulu (Sistem / Servis)"
-                    : "Kurulu (Kullanıcı)"
-                  : "Taşınabilir Tek Dosya"}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-slate-400">Otomatik Başlatma</span>
-              <span className={installStatus.autostart_enabled ? "text-emerald-400" : "text-slate-500"}>
-                {installStatus.autostart_enabled
-                  ? installStatus.service_installed
-                    ? "Etkin (Yönetici Görevi + Run)"
-                    : "Etkin (Açılışta --minimized)"
-                  : "Kapalı"}
-              </span>
-            </div>
-            {installStatus.install_path && (
-              <div className="font-mono text-[10px] text-slate-500 break-all">
-                Dizin: {installStatus.install_path}
+    <div
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-[880px] h-[540px] max-h-[86vh] bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden flex flex-col sm:flex-row"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Left Navigation Rail */}
+        <aside className="w-full sm:w-56 shrink-0 bg-slate-950/90 border-b sm:border-b-0 sm:border-r border-slate-800/90 p-3.5 flex flex-col justify-between gap-3">
+          <div className="space-y-3">
+            <div className="flex items-center gap-2.5 px-2 pt-0.5">
+              <div className="w-8 h-8 rounded-lg bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-300 shrink-0">
+                <IconSettings className="w-4 h-4" />
               </div>
-            )}
-            <div className="flex items-center justify-end gap-2 pt-1">
-              {installStatus.is_installed && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const msg = await onUninstall();
-                    if (msg) setFeedback(msg);
-                  }}
-                  className="px-3 py-1.5 rounded bg-red-900/60 hover:bg-red-700 text-red-100 text-[11px] font-medium cursor-pointer"
-                >
-                  Sistemden Kaldır
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={onOpenInstall}
-                className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold cursor-pointer"
-              >
-                {installStatus.is_installed ? "Kurulumu Güncelle" : "Bu Cihaza Kur..."}
-              </button>
-            </div>
-          </div>
-        </section>
-
-        {/* Version & GitHub Auto-Update */}
-        <section className="space-y-2.5 border-b border-slate-800 pb-4 text-xs">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Sürüm ve Otomatik Güncelleme
-          </h3>
-          <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="text-slate-200 font-medium">
-                  MYL AI DESK{" "}
-                  <span className="font-mono text-sky-300">
-                    v{updateInfo?.current_version ?? "0.2.29"}
-                  </span>
-                </div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
-                  {updFeedback ||
-                    (updateInfo?.update_available
-                      ? `Yeni sürüm hazır: v${updateInfo.latest_version}`
-                      : "GitHub Releases üzerinden tek tıkla güncelleme.")}
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-slate-100 leading-tight">Ayarlar</h2>
+                <div className="text-[10.5px] text-slate-500 font-medium tracking-wide">
+                  MYL AI DESK
                 </div>
               </div>
-              <div className="flex items-center gap-2">
-                {updateInfo?.update_available && updateInfo.download_url && (
+            </div>
+
+            <nav className="flex flex-row sm:flex-col flex-wrap gap-1">
+              {navItems.map((item) => {
+                const active = item.id === activeTab;
+                return (
                   <button
+                    key={item.id}
                     type="button"
-                    onClick={() => void onInstallUpdate(updateInfo)}
-                    className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer"
+                    onClick={() => setActiveTab(item.id)}
+                    className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-medium transition-colors cursor-pointer border ${
+                      active
+                        ? "bg-sky-500/15 text-sky-300 border-sky-500/35"
+                        : "text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 border-transparent"
+                    }`}
                   >
-                    v{updateInfo.latest_version} Kur
-                  </button>
-                )}
-                <button
-                  type="button"
-                  disabled={checkingUpd}
-                  onClick={async () => {
-                    setCheckingUpd(true);
-                    setUpdFeedback(null);
-                    try {
-                      const info = await onCheckUpdate();
-                      setUpdFeedback(
-                        info.update_available
-                          ? `Yeni sürüm bulundu: v${info.latest_version}`
-                          : `Uygulama güncel (v${info.current_version}).`,
-                      );
-                    } catch (e) {
-                      setUpdFeedback(`Kontrol edilemedi: ${String(e)}`);
-                    } finally {
-                      setCheckingUpd(false);
-                    }
-                  }}
-                  className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium cursor-pointer disabled:opacity-50"
-                >
-                  {checkingUpd ? "Kontrol..." : "Güncellemeleri Kontrol Et"}
-                </button>
-              </div>
-            </div>
-            <label className="flex items-center justify-between gap-3 pt-2.5 border-t border-slate-800/80 cursor-pointer">
-              <div>
-                <span className="text-slate-200 font-medium">Otomatik Güncelleme</span>
-                <div className="text-[10.5px] text-slate-500">
-                  Yeni sürüm algılandığında ekranda 20 saniye geri sayım bildirimi gösterilir; süre
-                  dolunca uygulama otomatik kapanıp güncellenir.
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.auto_update ?? false}
-                onChange={(e) => patch({ auto_update: e.target.checked })}
-                className="setting-check"
-              />
-            </label>
-          </div>
-        </section>
-
-        {/* Security & Unattended Access */}
-        <section className="space-y-3 border-b border-slate-800 pb-4 text-xs">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Güvenlik ve Erişim İzni
-          </h3>
-          <label className="flex items-center justify-between gap-3 cursor-pointer">
-            <span className="text-slate-200">Her gelen bağlantıda onay iste</span>
-            <input
-              type="checkbox"
-              checked={settings.require_consent}
-              onChange={(e) => patch({ require_consent: e.target.checked })}
-              className="setting-check"
-            />
-          </label>
-          <label className="flex items-center justify-between gap-3 cursor-pointer">
-            <div>
-              <span className="text-slate-200">
-                Dosya Kopyala-Yapıştır Transferi (Ctrl+C / Ctrl+V)
-              </span>
-              <div className="text-[10.5px] text-slate-500">
-                Varsayılan açık: bir dosyayı kopyalayıp karşı bilgisayarda doğrudan yapıştırabilirsiniz.
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              checked={settings.clipboard_file_transfer ?? true}
-              onChange={(e) => patch({ clipboard_file_transfer: e.target.checked })}
-              className="setting-check"
-            />
-          </label>
-          <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-2.5">
-            <label className="flex items-center justify-between gap-3 cursor-pointer">
-              <span className="text-slate-200 font-medium">Gözetimsiz Erişim (Şifre ile)</span>
-              <input
-                type="checkbox"
-                checked={unattEnabled}
-                onChange={(e) => setUnattEnabled(e.target.checked)}
-                className="setting-check"
-              />
-            </label>
-            <div className="flex gap-2">
-              <input
-                type="password"
-                value={unattPw}
-                onChange={(e) => setUnattPw(e.target.value)}
-                placeholder={
-                  settings.unattended_password_hash
-                    ? "Yeni şifre belirle (opsiyonel)"
-                    : "En az 6 karakterli şifre"
-                }
-                className="flex-1 px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-slate-100"
-              />
-              <button
-                onClick={async () => {
-                  const err = await onSetUnattended(unattPw, unattEnabled);
-                  setFeedback(err ?? "Gözetimsiz erişim güncellendi.");
-                  if (!err) setUnattPw("");
-                }}
-                className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white font-medium cursor-pointer"
-              >
-                Kaydet
-              </button>
-            </div>
-          </div>
-
-          {feedback && <div className="text-xs text-emerald-400">{feedback}</div>}
-        </section>
-
-        {/* Corporate Captive Portal (FortiGate) Auto-Login */}
-        <section className="space-y-3 border-b border-slate-800 pb-4 text-xs">
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Kurumsal Ağ / Captive Portal Otomatik Giriş (FortiGate)
-            </h3>
-            {cpStatus && (
-              <span
-                className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
-                  cpStatus.state === "online" || cpStatus.state === "authenticated"
-                    ? "bg-emerald-500/15 text-emerald-300"
-                    : cpStatus.state === "disabled"
-                      ? "bg-slate-700/60 text-slate-400"
-                      : cpStatus.state === "paused_lockout" ||
-                          cpStatus.state === "auth_failed" ||
-                          cpStatus.state === "captcha_blocked"
-                        ? "bg-red-500/15 text-red-300"
-                        : "bg-amber-500/15 text-amber-300"
-                }`}
-              >
-                {cpStatus.state === "online"
-                  ? "İnternet Açık"
-                  : cpStatus.state === "authenticated"
-                    ? "Otomatik Giriş OK"
-                    : cpStatus.state === "disabled"
-                      ? "Kapalı"
-                      : cpStatus.state === "paused_lockout"
-                        ? "Duraklatıldı"
-                        : cpStatus.state === "captcha_blocked"
-                          ? "CAPTCHA"
-                          : cpStatus.state === "auth_failed"
-                            ? "Giriş Reddedildi"
-                            : "Kontrol Ediliyor"}
-              </span>
-            )}
-          </div>
-
-          <div className="bg-slate-950 border border-slate-800 rounded-lg p-3.5 space-y-3">
-            <label className="flex items-center justify-between gap-3 cursor-pointer">
-              <div>
-                <div className="text-slate-200 font-medium">
-                  Otomatik Oturum Açmayı Etkinleştir
-                </div>
-                <div className="text-[10.5px] text-slate-500 mt-0.5">
-                  12 saatlik FortiGate / kurum ağı kesintilerinde bağlantıyı otomatik yeniler.
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={cpEnabled}
-                onChange={(e) => setCpEnabled(e.target.checked)}
-                className="setting-check"
-              />
-            </label>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <label className="space-y-1">
-                <span className="text-slate-400">Kullanıcı Adı / T.C. Kimlik No</span>
-                <input
-                  value={cpUsername}
-                  onChange={(e) => setCpUsername(e.target.value)}
-                  placeholder="Örn: 12345678901"
-                  autoComplete="off"
-                  className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-slate-100"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-slate-400">Portal Şifresi</span>
-                <input
-                  type="password"
-                  value={cpPassword}
-                  onChange={(e) => setCpPassword(e.target.value)}
-                  placeholder={
-                    cpHasPassword
-                      ? "Kayıtlı şifre korunuyor (değiştirmek için yazın)"
-                      : "Portal şifreniz"
-                  }
-                  autoComplete="new-password"
-                  className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-slate-100"
-                />
-              </label>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <label className="space-y-1 sm:col-span-2">
-                <span className="text-slate-400">
-                  Özel Portal Adresi (Boş = Otomatik Algıla)
-                </span>
-                <input
-                  value={cpPortalUrl}
-                  onChange={(e) => setCpPortalUrl(e.target.value)}
-                  placeholder="http://10.10.18.254:1000/login?"
-                  className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-slate-100 font-mono text-[11px]"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-slate-400">Kontrol Aralığı (sn)</span>
-                <input
-                  type="number"
-                  min={20}
-                  max={600}
-                  value={cpInterval}
-                  onChange={(e) => setCpInterval(Number(e.target.value))}
-                  className="w-full px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-slate-100 font-mono"
-                />
-              </label>
-            </div>
-
-            {cpStatus && (
-              <div className="rounded bg-slate-900/90 border border-slate-800 px-2.5 py-2 space-y-1 text-[10.5px]">
-                <div className="text-slate-300">{cpStatus.message}</div>
-                <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-slate-500 font-mono">
-                  <span>Başarılı giriş: {cpStatus.auth_count}</span>
-                  {cpStatus.last_auth_ms && (
-                    <span>
-                      Son giriş:{" "}
-                      {new Date(cpStatus.last_auth_ms).toLocaleTimeString("tr-TR")}
+                    <span className="flex items-center gap-2.5 truncate">
+                      {item.icon}
+                      <span className="truncate">{item.label}</span>
                     </span>
-                  )}
-                  {cpStatus.keepalive_active && (
-                    <span className="text-emerald-400">Keepalive aktif</span>
-                  )}
-                </div>
-                {cpStatus.last_portal_url && (
-                  <div className="text-[10px] text-slate-500 font-mono break-all">
-                    Portal: {cpStatus.last_portal_url}
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-              <span className="text-[10px] text-slate-500">
-                Bilgiler yalnızca bu cihazda AES-256-GCM şifreli kasada saklanır; hiçbir sunucuya gönderilmez.
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={cpTesting || cpSaving}
-                  onClick={() => void handleTestCaptive()}
-                  className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 text-[11px] font-medium cursor-pointer disabled:opacity-50"
-                >
-                  {cpTesting ? "Test ediliyor..." : "Şimdi Test Et / Giriş Yap"}
-                </button>
-                <button
-                  type="button"
-                  disabled={cpSaving || cpTesting}
-                  onClick={() => void handleSaveCaptive()}
-                  className="px-3 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
-                >
-                  {cpSaving ? "Kaydediliyor..." : "Şifreli Kaydet"}
-                </button>
-              </div>
-            </div>
-
-            {cpFeedback && (
-              <div className="text-[11px] text-emerald-400">{cpFeedback}</div>
-            )}
+                    {item.dot}
+                  </button>
+                );
+              })}
+            </nav>
           </div>
-        </section>
 
-        {/* TOFU Trusted Peers */}
-        <section className="space-y-2 text-xs">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Güvenilen Cihaz Parmak İzleri (TOFU)
-          </h3>
-          {Object.keys(trustedPeers).length === 0 ? (
-            <div className="text-slate-500">Henüz sabitlenmiş cihaz kimliği yok.</div>
-          ) : (
-            <div className="space-y-1.5">
-              {Object.entries(trustedPeers).map(([key, tp]) => (
-                <div
-                  key={key}
-                  className="flex items-center justify-between gap-2 px-3 py-2 rounded bg-slate-950 border border-slate-800"
-                >
-                  <div className="min-w-0">
-                    <div className="text-slate-200 font-mono truncate">{tp.target_key}</div>
-                    <div className="text-[10px] text-emerald-400 font-mono">
-                      İz: {tp.fingerprint} · ID: {tp.device_id}
+          <div className="hidden sm:flex items-center justify-between px-2.5 py-2 rounded-xl bg-slate-900/90 border border-slate-800/80 text-[10.5px]">
+            <span className="text-slate-500 font-medium">MYL AI DESK</span>
+            <span className="font-mono text-sky-300">
+              v{updateInfo?.current_version ?? "0.2.31"}
+            </span>
+          </div>
+        </aside>
+
+        {/* Right Content Pane */}
+        <div className="flex-1 min-w-0 flex flex-col">
+          <div className="px-6 py-4 border-b border-slate-800/80 flex items-center justify-between gap-3 shrink-0">
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-slate-100">{activeMeta.label}</h3>
+              <p className="text-[11px] text-slate-400 mt-0.5 truncate">{activeMeta.desc}</p>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800/70 transition-colors cursor-pointer shrink-0"
+              aria-label="Kapat"
+            >
+              <IconX className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex-1 p-5 overflow-y-auto">
+            {/* TAB: GENEL & GÖRÜNÜM */}
+            {activeTab === "genel" && (
+              <div className="space-y-4">
+                <section className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-4 space-y-3.5">
+                  <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Görünüm ve Dil
+                  </h4>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+                    <label className="space-y-1.5">
+                      <span className="text-slate-400">Tema</span>
+                      <select
+                        value={settings.theme}
+                        onChange={(e) => patch({ theme: e.target.value as ThemeMode })}
+                        className="w-full bg-slate-900 border border-slate-700/90 rounded-lg px-3 py-2 text-slate-100"
+                      >
+                        <option value="dark">Koyu</option>
+                        <option value="light">Açık</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1.5">
+                      <span className="text-slate-400">Stil</span>
+                      <select
+                        value={settings.look}
+                        onChange={(e) => patch({ look: e.target.value as LookMode })}
+                        className="w-full bg-slate-900 border border-slate-700/90 rounded-lg px-3 py-2 text-slate-100"
+                      >
+                        <option value="neon">Modern (Işıltılı)</option>
+                        <option value="classic">Sade</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1.5">
+                      <span className="text-slate-400">Dil</span>
+                      <select
+                        value={settings.language}
+                        onChange={(e) => patch({ language: e.target.value })}
+                        className="w-full bg-slate-900 border border-slate-700/90 rounded-lg px-3 py-2 text-slate-100"
+                      >
+                        <option value="tr">Türkçe</option>
+                        <option value="en">English</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1.5">
+                      <span className="text-slate-400">Varsayılan Görüntü Kalitesi</span>
+                      <select
+                        value={settings.default_quality}
+                        onChange={(e) => patch({ default_quality: e.target.value as QualityPreset })}
+                        className="w-full bg-slate-900 border border-slate-700/90 rounded-lg px-3 py-2 text-slate-100"
+                      >
+                        <option value="auto">Otomatik</option>
+                        <option value="ultra">En Yüksek (Orijinal)</option>
+                        <option value="high">Yüksek</option>
+                        <option value="balanced">Dengeli</option>
+                        <option value="low_bandwidth">Düşük Bant</option>
+                      </select>
+                    </label>
+                  </div>
+                </section>
+
+                <section className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-4 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Direkt P2P Anahtarı (Yedek Adres / EndpointId)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(identity.endpoint_id);
+                        setCopiedEid(true);
+                        setTimeout(() => setCopiedEid(false), 1600);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-[11px] flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <IconCopy className="w-3 h-3" />
+                      {copiedEid ? "Kopyalandı" : "Kopyala"}
+                    </button>
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-200 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2.5 break-all selectable">
+                    {identity.endpoint_id}
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Kurumsal ağlarda DHT engellenirse karşı bilgisayardan doğrudan bu adresle bağlanabilirsiniz.
+                  </p>
+                </section>
+              </div>
+            )}
+
+            {/* TAB: GÜVENLİK & ERİŞİM */}
+            {activeTab === "guvenlik" && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 h-full text-xs">
+                <div className="space-y-4">
+                  <section className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-4 space-y-3.5">
+                    <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Erişim &amp; Pano İzinleri
+                    </h4>
+                    <label className="flex items-center justify-between gap-3 cursor-pointer">
+                      <div>
+                        <span className="text-slate-200 font-medium">
+                          Her gelen bağlantıda onay iste
+                        </span>
+                        <div className="text-[10.5px] text-slate-500 mt-0.5">
+                          Gelen istekleri kabul etmeden önce ekranda onay penceresi gösterilir.
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.require_consent}
+                        onChange={(e) => patch({ require_consent: e.target.checked })}
+                        className="setting-check shrink-0"
+                      />
+                    </label>
+                    <label className="flex items-center justify-between gap-3 pt-3 border-t border-slate-800/80 cursor-pointer">
+                      <div>
+                        <span className="text-slate-200 font-medium">
+                          Dosya Kopyala-Yapıştır Transferi
+                        </span>
+                        <div className="text-[10.5px] text-slate-500 mt-0.5">
+                          Ctrl+C / Ctrl+V ile kopyalanan dosyaları doğrudan karşı tarafa yapıştırır.
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.clipboard_file_transfer ?? true}
+                        onChange={(e) => patch({ clipboard_file_transfer: e.target.checked })}
+                        className="setting-check shrink-0"
+                      />
+                    </label>
+                  </section>
+
+                  <section className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-4 space-y-3">
+                    <label className="flex items-center justify-between gap-3 cursor-pointer">
+                      <div>
+                        <span className="text-slate-200 font-medium">
+                          Gözetimsiz Erişim (Şifre ile)
+                        </span>
+                        <div className="text-[10.5px] text-slate-500 mt-0.5">
+                          Başında kimse yokken belirlediğiniz şifreyle bağlanabilirsiniz.
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={unattEnabled}
+                        onChange={(e) => setUnattEnabled(e.target.checked)}
+                        className="setting-check shrink-0"
+                      />
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="password"
+                        value={unattPw}
+                        onChange={(e) => setUnattPw(e.target.value)}
+                        placeholder={
+                          settings.unattended_password_hash
+                            ? "Yeni şifre belirle (opsiyonel)"
+                            : "En az 6 karakterli şifre"
+                        }
+                        className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700/90 text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const err = await onSetUnattended(unattPw, unattEnabled);
+                          setFeedback(err ?? "Gözetimsiz erişim güncellendi.");
+                          if (!err) setUnattPw("");
+                        }}
+                        className="px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer shrink-0"
+                      >
+                        Kaydet
+                      </button>
+                    </div>
+                    {feedback && <div className="text-[11px] text-emerald-400">{feedback}</div>}
+                  </section>
+                </div>
+
+                <section className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-4 flex flex-col min-h-[220px]">
+                  <div className="flex items-center justify-between gap-2 mb-3 shrink-0">
+                    <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Güvenilen Cihaz Parmak İzleri (TOFU)
+                    </h4>
+                    <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-mono text-[10px]">
+                      {trustedList.length}
+                    </span>
+                  </div>
+                  {trustedList.length === 0 ? (
+                    <div className="flex-1 flex items-center justify-center text-center text-slate-500 text-[11px] px-4">
+                      Henüz sabitlenmiş cihaz kimliği yok.
+                    </div>
+                  ) : (
+                    <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+                      {trustedList.map(([key, tp]) => (
+                        <div
+                          key={key}
+                          className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg bg-slate-900 border border-slate-800"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-slate-200 font-mono truncate">{tp.target_key}</div>
+                            <div className="text-[10px] text-emerald-400 font-mono mt-0.5 truncate">
+                              İz: {tp.fingerprint} · ID: {tp.device_id}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void onRemoveTrusted(key)}
+                            className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-red-400 cursor-pointer shrink-0"
+                            title="Güveni kaldır"
+                          >
+                            <IconTrash />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </div>
+            )}
+
+            {/* TAB: KURULUM & SÜRÜM */}
+            {activeTab === "sistem" && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                <section className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-4 flex flex-col justify-between gap-4">
+                  <div className="space-y-3">
+                    <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Kurulum ve Servis
+                    </h4>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-300">Çalışma Modu</span>
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full text-[10.5px] font-medium ${
+                          installStatus.running_from_installed
+                            ? "bg-emerald-500/15 text-emerald-300"
+                            : "bg-amber-500/15 text-amber-300"
+                        }`}
+                      >
+                        {installStatus.running_from_installed
+                          ? installStatus.scope === "system"
+                            ? "Kurulu (Sistem / Servis)"
+                            : "Kurulu (Kullanıcı)"
+                          : "Taşınabilir Tek Dosya"}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">Otomatik Başlatma</span>
+                      <span
+                        className={
+                          installStatus.autostart_enabled ? "text-emerald-400" : "text-slate-500"
+                        }
+                      >
+                        {installStatus.autostart_enabled
+                          ? installStatus.service_installed
+                            ? "Etkin (Yönetici Görevi + Run)"
+                            : "Etkin (Açılışta --minimized)"
+                          : "Kapalı"}
+                      </span>
+                    </div>
+                    {installStatus.install_path && (
+                      <div className="font-mono text-[10px] text-slate-400 bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 break-all">
+                        {installStatus.install_path}
+                      </div>
+                    )}
+                    {feedback && <div className="text-[11px] text-emerald-400">{feedback}</div>}
+                  </div>
+                  <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-800/80">
+                    {installStatus.is_installed && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const msg = await onUninstall();
+                          if (msg) setFeedback(msg);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-red-900/60 hover:bg-red-700 text-red-100 text-[11px] font-medium cursor-pointer"
+                      >
+                        Sistemden Kaldır
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={onOpenInstall}
+                      className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold cursor-pointer"
+                    >
+                      {installStatus.is_installed ? "Kurulumu Güncelle" : "Bu Cihaza Kur..."}
+                    </button>
+                  </div>
+                </section>
+
+                <section className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-4 flex flex-col justify-between gap-4">
+                  <div className="space-y-3">
+                    <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Sürüm ve Otomatik Güncelleme
+                    </h4>
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-slate-100 font-semibold">
+                          MYL AI DESK{" "}
+                          <span className="font-mono text-sky-300">
+                            v{updateInfo?.current_version ?? "0.2.31"}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">
+                          {updFeedback ||
+                            (updateInfo?.update_available
+                              ? `Yeni sürüm hazır: v${updateInfo.latest_version}`
+                              : "GitHub Releases üzerinden tek tıkla güncelleme.")}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={checkingUpd}
+                        onClick={async () => {
+                          setCheckingUpd(true);
+                          setUpdFeedback(null);
+                          try {
+                            const info = await onCheckUpdate();
+                            setUpdFeedback(
+                              info.update_available
+                                ? `Yeni sürüm bulundu: v${info.latest_version}`
+                                : `Uygulama güncel (v${info.current_version}).`,
+                            );
+                          } catch (e) {
+                            setUpdFeedback(`Kontrol edilemedi: ${String(e)}`);
+                          } finally {
+                            setCheckingUpd(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        {checkingUpd ? "Kontrol..." : "Güncellemeleri Kontrol Et"}
+                      </button>
+                      {updateInfo?.update_available && updateInfo.download_url && (
+                        <button
+                          type="button"
+                          onClick={() => void onInstallUpdate(updateInfo)}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer"
+                        >
+                          v{updateInfo.latest_version} Kur
+                        </button>
+                      )}
                     </div>
                   </div>
-                  <button
-                    onClick={() => void onRemoveTrusted(key)}
-                    className="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-red-400 cursor-pointer"
-                    title="Güveni kaldır"
-                  >
-                    <IconTrash />
-                  </button>
+                  <label className="flex items-center justify-between gap-3 pt-3 border-t border-slate-800/80 cursor-pointer">
+                    <div>
+                      <span className="text-slate-200 font-medium">Otomatik Güncelleme</span>
+                      <div className="text-[10.5px] text-slate-500 mt-0.5 leading-relaxed">
+                        Yeni sürüm geldiğinde 20 sn geri sayımla otomatik güncellenir; uygulama simge
+                        durumundayken veya saat yanındayken sistem bildirimi gönderilir.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.auto_update ?? false}
+                      onChange={(e) => patch({ auto_update: e.target.checked })}
+                      className="setting-check shrink-0"
+                    />
+                  </label>
+                </section>
+              </div>
+            )}
+
+            {/* TAB: KURUMSAL PORTAL */}
+            {activeTab === "portal" && (
+              <section className="bg-slate-950/80 border border-slate-800/90 rounded-xl p-4 space-y-3.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
+                  <div className="flex items-center gap-2.5">
+                    <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Captive Portal Otomatik Giriş (FortiGate)
+                    </h4>
+                    {cpStatus && (
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                          cpStatus.state === "online" || cpStatus.state === "authenticated"
+                            ? "bg-emerald-500/15 text-emerald-300"
+                            : cpStatus.state === "disabled"
+                              ? "bg-slate-700/60 text-slate-400"
+                              : cpStatus.state === "paused_lockout" ||
+                                  cpStatus.state === "auth_failed" ||
+                                  cpStatus.state === "captcha_blocked"
+                                ? "bg-red-500/15 text-red-300"
+                                : "bg-amber-500/15 text-amber-300"
+                        }`}
+                      >
+                        {cpStatus.state === "online"
+                          ? "İnternet Açık"
+                          : cpStatus.state === "authenticated"
+                            ? "Otomatik Giriş OK"
+                            : cpStatus.state === "disabled"
+                              ? "Kapalı"
+                              : cpStatus.state === "paused_lockout"
+                                ? "Duraklatıldı"
+                                : cpStatus.state === "captcha_blocked"
+                                  ? "CAPTCHA"
+                                  : cpStatus.state === "auth_failed"
+                                    ? "Giriş Reddedildi"
+                                    : "Kontrol Ediliyor"}
+                      </span>
+                    )}
+                  </div>
+                  <label className="flex items-center gap-2.5 cursor-pointer">
+                    <span className="text-slate-200 font-medium">Etkin</span>
+                    <input
+                      type="checkbox"
+                      checked={cpEnabled}
+                      onChange={(e) => setCpEnabled(e.target.checked)}
+                      className="setting-check"
+                    />
+                  </label>
                 </div>
-              ))}
-            </div>
-          )}
-        </section>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="space-y-1">
+                    <span className="text-slate-400">Kullanıcı Adı / T.C. Kimlik No</span>
+                    <input
+                      value={cpUsername}
+                      onChange={(e) => setCpUsername(e.target.value)}
+                      placeholder="Örn: 12345678901"
+                      autoComplete="off"
+                      className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700/90 text-slate-100"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-400">Portal Şifresi</span>
+                    <input
+                      type="password"
+                      value={cpPassword}
+                      onChange={(e) => setCpPassword(e.target.value)}
+                      placeholder={
+                        cpHasPassword
+                          ? "Kayıtlı şifre korunuyor (değiştirmek için yazın)"
+                          : "Portal şifreniz"
+                      }
+                      autoComplete="new-password"
+                      className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700/90 text-slate-100"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-400">
+                      Özel Portal Adresi (Boş = Otomatik Algıla)
+                    </span>
+                    <input
+                      value={cpPortalUrl}
+                      onChange={(e) => setCpPortalUrl(e.target.value)}
+                      placeholder="http://10.10.18.254:1000/login?"
+                      className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700/90 text-slate-100 font-mono text-[11px]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-400">Kontrol Aralığı (sn)</span>
+                    <input
+                      type="number"
+                      min={20}
+                      max={600}
+                      value={cpInterval}
+                      onChange={(e) => setCpInterval(Number(e.target.value))}
+                      className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700/90 text-slate-100 font-mono"
+                    />
+                  </label>
+                </div>
+
+                {cpStatus && (
+                  <div className="rounded-lg bg-slate-900/90 border border-slate-800 px-3 py-2 space-y-1 text-[10.5px]">
+                    <div className="text-slate-300">{cpStatus.message}</div>
+                    <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-slate-500 font-mono">
+                      <span>Başarılı giriş: {cpStatus.auth_count}</span>
+                      {cpStatus.last_auth_ms && (
+                        <span>
+                          Son giriş:{" "}
+                          {new Date(cpStatus.last_auth_ms).toLocaleTimeString("tr-TR")}
+                        </span>
+                      )}
+                      {cpStatus.keepalive_active && (
+                        <span className="text-emerald-400">Keepalive aktif</span>
+                      )}
+                    </div>
+                    {cpStatus.last_portal_url && (
+                      <div className="text-[10px] text-slate-500 font-mono break-all">
+                        Portal: {cpStatus.last_portal_url}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
+                  <span className="text-[10px] text-slate-500">
+                    Bilgiler yalnızca bu cihazda AES-256-GCM şifreli kasada saklanır.
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={cpTesting || cpSaving}
+                      onClick={() => void handleTestCaptive()}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      {cpTesting ? "Test ediliyor..." : "Şimdi Test Et / Giriş Yap"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={cpSaving || cpTesting}
+                      onClick={() => void handleSaveCaptive()}
+                      className="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      {cpSaving ? "Kaydediliyor..." : "Şifreli Kaydet"}
+                    </button>
+                  </div>
+                </div>
+
+                {cpFeedback && (
+                  <div className="text-[11px] text-emerald-400">{cpFeedback}</div>
+                )}
+              </section>
+            )}
+          </div>
+        </div>
       </div>
     </div>
   );

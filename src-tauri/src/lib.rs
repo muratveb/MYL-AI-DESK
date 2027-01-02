@@ -31,6 +31,19 @@ pub struct QuitFlag(pub Arc<AtomicBool>);
 
 pub struct PendingUpdateState(pub Arc<tokio::sync::RwLock<Option<updater::UpdateInfo>>>);
 
+pub struct AutoUpdateCancelState(pub Arc<tokio::sync::RwLock<Option<String>>>);
+
+fn is_window_in_background(app: &tauri::AppHandle) -> bool {
+    match app.get_webview_window("main") {
+        None => true,
+        Some(win) => {
+            let visible = win.is_visible().unwrap_or(false);
+            let minimized = win.is_minimized().unwrap_or(false);
+            !visible || minimized
+        }
+    }
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -351,14 +364,18 @@ pub fn run() {
     let app_state = Arc::new(AppState::init(data_dir).expect("Failed to initialize AppState"));
     let quit_flag = Arc::new(AtomicBool::new(false));
     let pending_update = Arc::new(tokio::sync::RwLock::new(None::<updater::UpdateInfo>));
+    let auto_update_cancel = Arc::new(tokio::sync::RwLock::new(None::<String>));
     let tray_quit_flag = Arc::clone(&quit_flag);
     let tray_state = Arc::clone(&app_state);
     let tray_pending = Arc::clone(&pending_update);
+    let upd_quit_flag = Arc::clone(&quit_flag);
+    let upd_cancel = Arc::clone(&auto_update_cancel);
 
     tauri::Builder::default()
         .manage(Arc::clone(&app_state))
         .manage(QuitFlag(Arc::clone(&quit_flag)))
         .manage(PendingUpdateState(Arc::clone(&pending_update)))
+        .manage(AutoUpdateCancelState(Arc::clone(&auto_update_cancel)))
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let allow_quit = window
@@ -505,6 +522,8 @@ pub fn run() {
             let upd_pending = Arc::clone(&pending_update);
             let upd_item = m_update.clone();
             let upd_tray = tray_handle.clone();
+            let upd_quit = Arc::clone(&upd_quit_flag);
+            let upd_cancel_ref = Arc::clone(&upd_cancel);
             tauri::async_runtime::spawn(async move {
                 let mut last_notified: Option<String> = None;
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -529,6 +548,79 @@ pub fn run() {
                             let _ = w.request_user_attention(Some(
                                 tauri::UserAttentionType::Informational,
                             ));
+                        }
+
+                        // Show native OS / tray toast ONLY when the window is minimized or hidden in tray.
+                        if is_window_in_background(&upd_app) {
+                            let auto_enabled = upd_state.current_settings().auto_update;
+                            let cancelled = upd_cancel_ref.read().await.as_deref()
+                                == Some(info.latest_version.as_str());
+                            let can_auto = auto_enabled
+                                && !cancelled
+                                && info.download_url.is_some()
+                                && !updater::should_skip_background_auto_update(
+                                    &upd_state.data_dir,
+                                    &info.current_version,
+                                    &info.latest_version,
+                                );
+
+                            if can_auto {
+                                updater::show_tray_update_notification(
+                                    &upd_state.data_dir,
+                                    &format!(
+                                        "MYL AI DESK — Otomatik Güncelleme (v{})",
+                                        info.latest_version
+                                    ),
+                                    &format!(
+                                        "Yeni sürüm (v{}) algılandı. Uygulama 20 saniye içinde otomatik güncellenip yeniden başlatılacak.",
+                                        info.latest_version
+                                    ),
+                                );
+                                let app_bg = upd_app.clone();
+                                let st_bg = Arc::clone(&upd_state);
+                                let quit_bg = Arc::clone(&upd_quit);
+                                let cancel_bg = Arc::clone(&upd_cancel_ref);
+                                let info_bg = info.clone();
+                                tokio::spawn(async move {
+                                    for _ in 0..20 {
+                                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                                        if !st_bg.current_settings().auto_update
+                                            || cancel_bg.read().await.as_deref()
+                                                == Some(info_bg.latest_version.as_str())
+                                            || updater::is_update_in_progress()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    if let Some(url) = info_bg.download_url {
+                                        updater::record_background_auto_update_attempt(
+                                            &st_bg.data_dir,
+                                            &info_bg.current_version,
+                                            &info_bg.latest_version,
+                                        );
+                                        let _ = updater::download_and_apply_update(
+                                            url,
+                                            info_bg.latest_version,
+                                            app_bg,
+                                            st_bg,
+                                            quit_bg,
+                                        )
+                                        .await;
+                                    }
+                                });
+                            } else {
+                                updater::show_tray_update_notification(
+                                    &upd_state.data_dir,
+                                    &format!(
+                                        "MYL AI DESK — Yeni Güncelleme (v{})",
+                                        info.latest_version
+                                    ),
+                                    &format!(
+                                        "Yeni sürüm hazır (v{}). Saat yanındaki simgeden veya uygulamayı açarak güncelleyebilirsiniz.",
+                                        info.latest_version
+                                    ),
+                                );
+                            }
                         }
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(180)).await;
@@ -576,6 +668,7 @@ pub fn run() {
             commands::check_peers_online_status,
             commands::check_app_update,
             commands::install_app_update,
+            commands::cancel_auto_update,
             commands::connect_remote,
             commands::disconnect_remote,
             commands::send_input,

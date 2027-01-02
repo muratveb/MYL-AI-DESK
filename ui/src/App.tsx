@@ -829,6 +829,7 @@ export default function App() {
                 onClick={() => {
                   setAutoUpdateCancelledVer(updateInfo.latest_version);
                   setAutoUpdateSecs(null);
+                  void api.cancelAutoUpdate(updateInfo.latest_version);
                 }}
                 className="px-2 py-1 rounded text-amber-200 hover:bg-white/10 cursor-pointer"
               >
@@ -1193,6 +1194,7 @@ export default function App() {
                   if (autoUpdateSecs !== null) {
                     setAutoUpdateCancelledVer(updateInfo.latest_version);
                     setAutoUpdateSecs(null);
+                    void api.cancelAutoUpdate(updateInfo.latest_version);
                   } else {
                     setUpdateDismissed(true);
                   }
@@ -1219,6 +1221,7 @@ export default function App() {
                     e.stopPropagation();
                     setAutoUpdateCancelledVer(updateInfo.latest_version);
                     setAutoUpdateSecs(null);
+                    void api.cancelAutoUpdate(updateInfo.latest_version);
                   }}
                   className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10.5px] font-medium cursor-pointer"
                 >

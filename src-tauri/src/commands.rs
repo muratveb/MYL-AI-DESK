@@ -1117,6 +1117,15 @@ pub async fn install_app_update(
 }
 
 #[tauri::command]
+pub async fn cancel_auto_update(
+    version: String,
+    cancel: State<'_, crate::AutoUpdateCancelState>,
+) -> Result<(), String> {
+    *cancel.0.write().await = Some(version);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn get_captive_portal_state(
     state: State<'_, Arc<AppState>>,
 ) -> Result<crate::captive_portal::CaptivePortalView, String> {

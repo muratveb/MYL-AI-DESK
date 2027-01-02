@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -6,6 +7,149 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::state::AppState;
+
+static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+const AUTO_UPDATE_GUARD_FILE: &str = ".auto_update_attempt.json";
+const AUTO_UPDATE_GUARD_WINDOW_MS: u64 = 30 * 60 * 1000;
+
+pub fn is_update_in_progress() -> bool {
+    UPDATE_IN_PROGRESS.load(Ordering::SeqCst)
+}
+
+struct UpdateInProgressGuard;
+
+impl Drop for UpdateInProgressGuard {
+    fn drop(&mut self) {
+        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AutoUpdateAttemptRecord {
+    from: String,
+    to: String,
+    ts_ms: u64,
+}
+
+fn auto_update_guard_path(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join(AUTO_UPDATE_GUARD_FILE)
+}
+
+pub fn should_skip_background_auto_update(data_dir: &Path, from: &str, to: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(auto_update_guard_path(data_dir)) else {
+        return false;
+    };
+    let Ok(rec) = serde_json::from_str::<AutoUpdateAttemptRecord>(&raw) else {
+        return false;
+    };
+    if rec.from != from || rec.to != to {
+        return false;
+    }
+    crate::state::now_ms().saturating_sub(rec.ts_ms) < AUTO_UPDATE_GUARD_WINDOW_MS
+}
+
+pub fn record_background_auto_update_attempt(data_dir: &Path, from: &str, to: &str) {
+    let rec = AutoUpdateAttemptRecord {
+        from: from.to_string(),
+        to: to.to_string(),
+        ts_ms: crate::state::now_ms(),
+    };
+    if let Ok(json) = serde_json::to_string(&rec) {
+        let _ = std::fs::create_dir_all(data_dir);
+        let _ = std::fs::write(auto_update_guard_path(data_dir), json);
+    }
+}
+
+#[allow(dead_code)]
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[allow(dead_code)]
+fn ps_single_quote(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_windows_toast_script(title: &str, body: &str, icon_path: &str) -> String {
+    let title_xml = ps_single_quote(&escape_xml(title));
+    let body_xml = ps_single_quote(&escape_xml(body));
+    let icon_ps = ps_single_quote(icon_path);
+    format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+$appId = 'com.myl.aidesk'
+$icon = '{icon_ps}'
+$regPath = "HKCU:\Software\Classes\AppUserModelId\$appId"
+if (-not (Test-Path $regPath)) {{
+    New-Item -Path $regPath -Force | Out-Null
+}}
+Set-ItemProperty -Path $regPath -Name 'DisplayName' -Value 'MYL AI DESK' -Force
+if ($icon -and (Test-Path $icon)) {{
+    Set-ItemProperty -Path $regPath -Name 'IconUri' -Value $icon -Force
+}}
+Set-ItemProperty -Path $regPath -Name 'IconBackgroundColor' -Value '0F172A' -Force
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+$xmlStr = '<toast><visual><binding template="ToastGeneric"><text>{title_xml}</text><text>{body_xml}</text></binding></visual></toast>'
+$doc = New-Object Windows.Data.Xml.Dom.XmlDocument
+$doc.LoadXml($xmlStr)
+$toast = [Windows.UI.Notifications.ToastNotification]::new($doc)
+$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId)
+$notifier.Show($toast)
+"#
+    )
+}
+
+#[cfg(windows)]
+pub fn show_tray_update_notification(data_dir: &Path, title: &str, body: &str) {
+    let icon_path = data_dir.join("app-icon.png");
+    if !icon_path.exists() {
+        let _ = std::fs::create_dir_all(data_dir);
+        let _ = std::fs::write(&icon_path, include_bytes!("../icons/128x128.png"));
+    }
+    let script = build_windows_toast_script(title, body, &icon_path.to_string_lossy());
+    std::thread::spawn(move || {
+        use base64::Engine as _;
+        use std::os::windows::process::CommandExt;
+        let utf16: Vec<u8> = script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+        let _ = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .creation_flags(0x0800_0000)
+            .spawn();
+    });
+}
+
+#[cfg(target_os = "macos")]
+pub fn show_tray_update_notification(_data_dir: &Path, title: &str, body: &str) {
+    let t = title.replace('\\', "\\\\").replace('"', "\\\"");
+    let b = body.replace('\\', "\\\\").replace('"', "\\\"");
+    let expr = format!(
+        "display notification \"{b}\" with title \"{t}\" sound name \"default\""
+    );
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &expr])
+            .spawn();
+    });
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn show_tray_update_notification(_data_dir: &Path, _title: &str, _body: &str) {}
 
 pub const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/muratveb/MYL-AI-DESK/releases/latest";
@@ -203,6 +347,13 @@ pub async fn download_and_apply_update(
     if !trimmed.starts_with("https://") {
         return Err("Güvenlik nedeniyle yalnızca HTTPS güncelleme bağlantıları kabul edilir.".into());
     }
+    if UPDATE_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Güncelleme zaten devam ediyor.".into());
+    }
+    let _in_progress_guard = UpdateInProgressGuard;
     let _ = app.emit(
         "update-progress",
         UpdateProgress {
@@ -741,5 +892,51 @@ mod tests {
             out.status.code(),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tray_toast_script_passes_powershell_parser() {
+        use std::os::windows::process::CommandExt;
+        let script = build_windows_toast_script(
+            "MYL AI DESK — Otomatik Güncelleme (v0.2.31)",
+            "Yeni sürüm 'hazır' <test> & uygulama 20 sn içinde güncellenecek.",
+            r"C:\Users\O'Brien\AppData\Roaming\MYL AI DESK\app-icon.png",
+        );
+        let tmp = std::env::temp_dir().join(format!("myl_toast_parse_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let script_path = tmp.join("toast.ps1");
+        std::fs::write(&script_path, &script).unwrap();
+        let check_cmd = format!(
+            "$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('{}',[ref]$null,[ref]$e); if($e){{$e|ForEach-Object{{Write-Output $_.Message}}; exit 2}}",
+            script_path.display().to_string().replace('\'', "''"),
+        );
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", &check_cmd])
+            .creation_flags(0x0800_0000)
+            .output()
+            .expect("powershell AST check");
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            out.status.success(),
+            "Toast PowerShell parser failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn background_auto_update_loop_guard_blocks_repeat_within_window() {
+        let tmp = std::env::temp_dir().join(format!("myl_upd_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+
+        assert!(!should_skip_background_auto_update(&tmp, "0.2.30", "0.2.31"));
+        record_background_auto_update_attempt(&tmp, "0.2.30", "0.2.31");
+        assert!(should_skip_background_auto_update(&tmp, "0.2.30", "0.2.31"));
+        assert!(!should_skip_background_auto_update(&tmp, "0.2.30", "0.2.32"));
+        assert!(!should_skip_background_auto_update(&tmp, "0.2.31", "0.2.32"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
