@@ -2,8 +2,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
 use desk_capture::ScreenCapturer;
 use desk_core::{
     ControlMessage, FRAME_CODEC_JPEG, FRAME_CODEC_JPEG_RECT, InputEvent, MonitorInfo, MonitorRect,
@@ -23,61 +21,30 @@ use crate::client::{
 };
 use crate::state::{AppState, now_ms};
 
-/// Public anon-key WebSocket endpoint for the project's Supabase Realtime broker (eu-central-1, TCP/WSS 443).
-/// Broadcast channels carry only ephemeral encrypted/session frames with zero DB writes.
-pub const SUPABASE_RT_URL: &str = "wss://ntjgrmuuezjrlbmsmmuw.supabase.co/realtime/v1/websocket?apikey=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im50amdybXV1ZXpqcmxibXNtbXV3Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTg3MDQwODksImV4cCI6MjExNDI4MDA4OX0.ZBvJqj-3f9yZqbIGqyFjlR6HtRz5SBKe8l41h1RP5m0&vsn=1.0.0";
+/// Cloudflare Workers + SQLite Durable Objects binary WebSocket relay (TCP/WSS 443, zero egress fee).
+pub const CF_RELAY_WS_BASE: &str = "wss://myl-ai-desk-relay.mylaidesk.workers.dev";
 
-const MAX_SAFE_JPEG_BYTES: usize = 145_000; // base64 ~193 KB (safely under 250 KB Realtime payload limit)
+/// Cloudflare Durable Objects supports up to 32 MiB messages, so full crisp 1080p 4:4:4 frames fit
+/// inside a single binary WebSocket frame with zero slicing or Base64 overhead.
+const MAX_SAFE_JPEG_BYTES: usize = 1_200_000;
+
+const TAG_WS_READY: u8 = 0x01;
+const TAG_WS_HELLO: u8 = 0x02;
+const TAG_CTRL_JSON: u8 = 0x10;
+const TAG_CURSOR: u8 = 0x11;
+const TAG_VIDEO_FRAME: u8 = 0x20;
 
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
 type WsRecv = futures_util::stream::SplitStream<WsStream>;
 
-fn ctrl_topic(tid: &str) -> String {
-    format!("realtime:myl-c-{tid}")
+fn ctrl_room(tid: &str) -> String {
+    format!("c-{tid}")
 }
 
-fn vid_topic(tid: &str) -> String {
-    format!("realtime:myl-v-{tid}")
-}
-
-fn phx_join_msg(topic: &str) -> String {
-    serde_json::json!({
-        "topic": topic,
-        "event": "phx_join",
-        "payload": {
-            "config": {
-                "broadcast": { "self": false, "ack": false }
-            }
-        },
-        "ref": "1"
-    })
-    .to_string()
-}
-
-fn phx_heartbeat_msg(seq: u64) -> String {
-    serde_json::json!({
-        "topic": "phoenix",
-        "event": "heartbeat",
-        "payload": {},
-        "ref": format!("hb{seq}")
-    })
-    .to_string()
-}
-
-fn phx_broadcast_msg<T: Serialize>(topic: &str, event: &str, payload: &T, ref_id: &str) -> String {
-    serde_json::json!({
-        "topic": topic,
-        "event": "broadcast",
-        "payload": {
-            "type": "broadcast",
-            "event": event,
-            "payload": payload
-        },
-        "ref": ref_id
-    })
-    .to_string()
+fn vid_room(tid: &str) -> String {
+    format!("v-{tid}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,114 +52,109 @@ struct CtrlBatchPayload {
     msgs: Vec<ControlMessage>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct VideoFramePayload {
-    s: u64,
-    c: u8,
-    w: u16,
-    h: u16,
-    #[serde(default)]
-    rx: u16,
-    #[serde(default)]
-    ry: u16,
-    #[serde(default)]
-    rw: u16,
-    #[serde(default)]
-    rh: u16,
-    d: String,
+fn encode_ctrl_batch(msgs: Vec<ControlMessage>) -> Option<Vec<u8>> {
+    let payload = CtrlBatchPayload { msgs };
+    let json = serde_json::to_vec(&payload).ok()?;
+    let mut out = Vec::with_capacity(1 + json.len());
+    out.push(TAG_CTRL_JSON);
+    out.extend_from_slice(&json);
+    Some(out)
 }
 
-fn extract_broadcast(raw: &str) -> Option<(String, serde_json::Value)> {
-    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
-    if val.get("event")?.as_str()? != "broadcast" {
+fn decode_ctrl_batch(bytes: &[u8]) -> Option<CtrlBatchPayload> {
+    if bytes.first().copied()? != TAG_CTRL_JSON {
         return None;
     }
-    let p = val.get("payload")?;
-    let ev = p.get("event")?.as_str()?.to_string();
-    let data = p.get("payload").cloned().unwrap_or(serde_json::Value::Null);
-    Some((ev, data))
+    serde_json::from_slice(&bytes[1..]).ok()
 }
 
-fn frame_payload_to_raw_channel_bytes(f: &VideoFramePayload) -> Option<Vec<u8>> {
-    let jpeg = B64.decode(&f.d).ok()?;
-    if f.c == FRAME_CODEC_JPEG_RECT && f.rw > 0 && f.rh > 0 {
-        let mut out = Vec::with_capacity(13 + jpeg.len());
+fn encode_cursor(shape: &str) -> Vec<u8> {
+    let raw = shape.as_bytes();
+    let mut out = Vec::with_capacity(1 + raw.len());
+    out.push(TAG_CURSOR);
+    out.extend_from_slice(raw);
+    out
+}
+
+fn decode_cursor(bytes: &[u8]) -> Option<String> {
+    if bytes.first().copied()? != TAG_CURSOR {
+        return None;
+    }
+    std::str::from_utf8(&bytes[1..]).ok().map(|s| s.to_string())
+}
+
+fn encode_video_frame(seq: u64, frame: &desk_capture::CapturedFrame) -> Vec<u8> {
+    let jpeg = &frame.jpeg_bytes;
+    if let Some(r) = frame.dirty_rect {
+        let mut out = Vec::with_capacity(22 + jpeg.len());
+        out.push(TAG_VIDEO_FRAME);
+        out.extend_from_slice(&seq.to_le_bytes());
         out.push(FRAME_CODEC_JPEG_RECT);
-        out.extend_from_slice(&f.w.to_le_bytes());
-        out.extend_from_slice(&f.h.to_le_bytes());
-        out.extend_from_slice(&f.rx.to_le_bytes());
-        out.extend_from_slice(&f.ry.to_le_bytes());
-        out.extend_from_slice(&f.rw.to_le_bytes());
-        out.extend_from_slice(&f.rh.to_le_bytes());
-        out.extend_from_slice(&jpeg);
-        Some(out)
+        out.extend_from_slice(&frame.width.to_le_bytes());
+        out.extend_from_slice(&frame.height.to_le_bytes());
+        out.extend_from_slice(&r.x.to_le_bytes());
+        out.extend_from_slice(&r.y.to_le_bytes());
+        out.extend_from_slice(&r.width.to_le_bytes());
+        out.extend_from_slice(&r.height.to_le_bytes());
+        out.extend_from_slice(jpeg);
+        out
     } else {
-        let mut out = Vec::with_capacity(5 + jpeg.len());
+        let mut out = Vec::with_capacity(14 + jpeg.len());
+        out.push(TAG_VIDEO_FRAME);
+        out.extend_from_slice(&seq.to_le_bytes());
         out.push(FRAME_CODEC_JPEG);
-        out.extend_from_slice(&f.w.to_le_bytes());
-        out.extend_from_slice(&f.h.to_le_bytes());
-        out.extend_from_slice(&jpeg);
-        Some(out)
+        out.extend_from_slice(&frame.width.to_le_bytes());
+        out.extend_from_slice(&frame.height.to_le_bytes());
+        out.extend_from_slice(jpeg);
+        out
     }
 }
 
-async fn connect_and_join(topic: &str) -> Result<(WsSink, WsRecv), String> {
+fn decode_video_frame(bytes: &[u8]) -> Option<(u64, Vec<u8>)> {
+    if bytes.len() < 14 || bytes[0] != TAG_VIDEO_FRAME {
+        return None;
+    }
+    let seq = u64::from_le_bytes(bytes[1..9].try_into().ok()?);
+    let codec = bytes[9];
+    match codec {
+        FRAME_CODEC_JPEG => Some((seq, bytes[9..].to_vec())),
+        FRAME_CODEC_JPEG_RECT => {
+            if bytes.len() < 22 {
+                return None;
+            }
+            let rw = u16::from_le_bytes([bytes[18], bytes[19]]);
+            let rh = u16::from_le_bytes([bytes[20], bytes[21]]);
+            if rw == 0 || rh == 0 {
+                return None;
+            }
+            Some((seq, bytes[9..].to_vec()))
+        }
+        _ => None,
+    }
+}
+
+async fn connect_room(room: &str, role: &str) -> Result<(WsSink, WsRecv), String> {
     // Corporate proxies require HTTP CONNECT tunnel; fall back to reqwest-based http_tunnel when set.
     if desk_net::detect_system_proxy_url().is_some() {
         return Err("Sistem proxy algılandı; HTTPS-443 yedek tünel kullanılacak".into());
     }
+    let url = format!("{CF_RELAY_WS_BASE}/ws/{room}/{role}");
     let (ws, _resp) = tokio::time::timeout(
         Duration::from_secs(4),
-        tokio_tungstenite::connect_async_with_config(SUPABASE_RT_URL, None, true),
+        tokio_tungstenite::connect_async_with_config(&url, None, true),
     )
     .await
     .map_err(|_| "WSS bağlantı zaman aşımı".to_string())?
     .map_err(|e| format!("WSS bağlanamadı: {e}"))?;
 
-    let (mut sink, mut recv) = ws.split();
-    sink.send(Message::Text(phx_join_msg(topic).into()))
-        .await
-        .map_err(|e| format!("WSS join gönderilemedi: {e}"))?;
-
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err("WSS join yanıt zaman aşımı".into());
-        }
-        match tokio::time::timeout(rem, recv.next()).await {
-            Ok(Some(Ok(Message::Text(txt)))) => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
-                    && v.get("event").and_then(|e| e.as_str()) == Some("phx_reply")
-                    && v.get("ref").and_then(|r| r.as_str()) == Some("1")
-                {
-                    let status = v
-                        .get("payload")
-                        .and_then(|p| p.get("status"))
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("");
-                    if status == "ok" {
-                        return Ok((sink, recv));
-                    } else {
-                        return Err(format!("WSS join reddedildi: {status}"));
-                    }
-                }
-            }
-            Ok(Some(Ok(Message::Ping(_)))) | Ok(Some(Ok(Message::Pong(_)))) => {}
-            Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
-                return Err("WSS join sırasında kapandı".into());
-            }
-            Ok(Some(Err(e))) => return Err(format!("WSS join hatası: {e}")),
-            _ => return Err("WSS join yanıt alınamadı".into()),
-        }
-    }
+    Ok(ws.split())
 }
 
-/// Attempts to run the host side of a remote desktop session over persistent dual Supabase Realtime
-/// WebSockets (independent `ctrl_ws` + `vid_ws`).
+/// Attempts to run the host side of a remote desktop session over persistent dual Cloudflare
+/// binary WebSockets (independent `ctrl_ws` + `vid_ws`).
 ///
 /// Returns `true` if the WSS handshake succeeded and the session ran to completion over WSS.
-/// Returns `false` if WSS was unreachable or the peer is older (`<= v0.2.7`), allowing seamless
+/// Returns `false` if WSS was unreachable or the peer is older (`<= v0.2.29`), allowing seamless
 /// fallback to the PHP `HTTPS-443` tunnel.
 #[allow(clippy::too_many_arguments)]
 pub async fn try_run_ws_host_session(
@@ -205,10 +167,13 @@ pub async fn try_run_ws_host_session(
     app: AppHandle,
     state: Arc<AppState>,
 ) -> Result<(bool, Option<Box<dyn ScreenCapturer>>), String> {
-    let c_topic = ctrl_topic(&tunnel_id);
-    let v_topic = vid_topic(&tunnel_id);
+    let c_room = ctrl_room(&tunnel_id);
+    let v_room = vid_room(&tunnel_id);
 
-    let (ctrl_res, vid_res) = tokio::join!(connect_and_join(&c_topic), connect_and_join(&v_topic));
+    let (ctrl_res, vid_res) = tokio::join!(
+        connect_room(&c_room, "host"),
+        connect_room(&v_room, "host")
+    );
     let (mut ctrl_sink, mut ctrl_recv) = match ctrl_res {
         Ok(pair) => pair,
         Err(e) => {
@@ -224,9 +189,9 @@ pub async fn try_run_ws_host_session(
         }
     };
 
-    // Announce readiness and wait up to 2.5s for client's ws_hello.
-    let ready_pkt = phx_broadcast_msg(&c_topic, "ws_ready", &serde_json::json!({}), "rdy0");
-    let _ = ctrl_sink.send(Message::Text(ready_pkt.clone().into())).await;
+    // Announce readiness and wait up to 2.5s for client's TAG_WS_HELLO.
+    let ready_pkt = Message::Binary(vec![TAG_WS_READY].into());
+    let _ = ctrl_sink.send(ready_pkt.clone()).await;
 
     let mut hello_ok = false;
     let handshake_deadline = Instant::now() + Duration::from_millis(2500);
@@ -239,18 +204,16 @@ pub async fn try_run_ws_host_session(
             .min(handshake_deadline)
             .saturating_duration_since(Instant::now());
         match tokio::time::timeout(rem, ctrl_recv.next()).await {
-            Ok(Some(Ok(Message::Text(txt)))) => {
-                if let Some((ev, _)) = extract_broadcast(&txt)
-                    && ev == "ws_hello"
-                {
-                    let _ = ctrl_sink.send(Message::Text(ready_pkt.clone().into())).await;
+            Ok(Some(Ok(Message::Binary(bin)))) => {
+                if bin.first().copied() == Some(TAG_WS_HELLO) {
+                    let _ = ctrl_sink.send(ready_pkt.clone()).await;
                     hello_ok = true;
                     break;
                 }
             }
             Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
             Err(_) => {
-                let _ = ctrl_sink.send(Message::Text(ready_pkt.clone().into())).await;
+                let _ = ctrl_sink.send(ready_pkt.clone()).await;
                 next_announce = Instant::now() + Duration::from_millis(300);
             }
             _ => {}
@@ -312,7 +275,6 @@ pub async fn try_run_ws_host_session(
     let cap_auto_detect = Arc::clone(&auto_detect_link);
     let cap_pending_res = Arc::clone(&pending_resolution);
     let cap_ctrl_sink = Arc::clone(&ctrl_sink);
-    let cap_c_topic = c_topic.clone();
 
     let capture_task = tokio::spawn(async move {
         let mut cap = capturer;
@@ -492,14 +454,9 @@ pub async fn try_run_ws_host_session(
                 && last_cursor != Some(shape)
             {
                 last_cursor = Some(shape);
-                let pkt = phx_broadcast_msg(
-                    &cap_c_topic,
-                    "cursor",
-                    &serde_json::json!({ "s": shape }),
-                    "cur",
-                );
+                let pkt = encode_cursor(shape);
                 let mut s = cap_ctrl_sink.lock().await;
-                let _ = s.send(Message::Text(pkt.into())).await;
+                let _ = s.send(Message::Binary(pkt.into())).await;
             }
 
             match res {
@@ -545,16 +502,14 @@ pub async fn try_run_ws_host_session(
         }
     });
 
-    // Task 2: Video WebSocket sender (with 25s Phoenix heartbeat)
+    // Task 2: Video WebSocket sender (with 25s edge auto-response ping/pong keepalive)
     let mut vid_stop = stop_rx.clone();
-    let v_topic_send = v_topic.clone();
     let vid_sent_seq = Arc::clone(&sent_seq);
     let vid_last_ms = Arc::clone(&last_sent_at_ms);
     let vid_adapt = Arc::clone(&adapt_level);
     let vid_streak = Arc::clone(&good_streak);
     let video_send_task = tokio::spawn(async move {
         let mut seq = 0u64;
-        let mut hb_seq = 0u64;
         let mut hb_tick = tokio::time::interval(Duration::from_secs(25));
         hb_tick.tick().await;
         loop {
@@ -572,25 +527,9 @@ pub async fn try_run_ws_host_session(
                             continue;
                         }
                         seq += 1;
-                        let b64 = B64.encode(&frame.jpeg_bytes);
-                        let (c, rx, ry, rw, rh) = match frame.dirty_rect {
-                            Some(r) => (FRAME_CODEC_JPEG_RECT, r.x, r.y, r.width, r.height),
-                            None => (FRAME_CODEC_JPEG, 0, 0, 0, 0),
-                        };
-                        let payload = VideoFramePayload {
-                            s: seq,
-                            c,
-                            w: frame.width,
-                            h: frame.height,
-                            rx,
-                            ry,
-                            rw,
-                            rh,
-                            d: b64,
-                        };
-                        let msg = phx_broadcast_msg(&v_topic_send, "frame", &payload, &format!("f{seq}"));
+                        let pkt = encode_video_frame(seq, frame);
                         let t0 = Instant::now();
-                        if vid_sink.send(Message::Text(msg.into())).await.is_err() {
+                        if vid_sink.send(Message::Binary(pkt.into())).await.is_err() {
                             failed = true;
                             break;
                         }
@@ -615,8 +554,7 @@ pub async fn try_run_ws_host_session(
                     }
                 }
                 _ = hb_tick.tick() => {
-                    hb_seq += 1;
-                    if vid_sink.send(Message::Text(phx_heartbeat_msg(hb_seq).into())).await.is_err() {
+                    if vid_sink.send(Message::Text("ping".into())).await.is_err() {
                         break;
                     }
                 }
@@ -628,19 +566,17 @@ pub async fn try_run_ws_host_session(
         let _ = vid_sink.close().await;
     });
 
-    // Task 3: Phoenix heartbeat for control socket
+    // Task 3: Edge auto-response keepalive ping for control socket
     let ctrl_sink_hb = Arc::clone(&ctrl_sink);
     let mut hb_stop = stop_rx.clone();
     let ctrl_hb_task = tokio::spawn(async move {
-        let mut hb_seq = 0u64;
         let mut hb_tick = tokio::time::interval(Duration::from_secs(25));
         hb_tick.tick().await;
         loop {
             tokio::select! {
                 _ = hb_tick.tick() => {
-                    hb_seq += 1;
                     let mut s = ctrl_sink_hb.lock().await;
-                    if s.send(Message::Text(phx_heartbeat_msg(hb_seq).into())).await.is_err() {
+                    if s.send(Message::Text("ping".into())).await.is_err() {
                         break;
                     }
                 }
@@ -660,7 +596,6 @@ pub async fn try_run_ws_host_session(
         #[cfg(windows)]
         {
             let sink_cw = Arc::clone(&ctrl_sink);
-            let topic_cw = c_topic.clone();
             let seq_cw = Arc::clone(&host_clip_seq);
             let mut cw_stop = stop_rx.clone();
             let allow_cb = permissions.allow_clipboard;
@@ -675,13 +610,11 @@ pub async fn try_run_ws_host_session(
                         _ = tick.tick() => {
                             let s = crate::clipboard_files::clipboard_seq_number();
                             if s != 0 && s != seq_cw.swap(s, Ordering::Relaxed) {
-                                let msg = CtrlBatchPayload {
-                                    msgs: vec![ControlMessage::HostClipboardChanged],
-                                };
-                                let pkt = phx_broadcast_msg(&topic_cw, "ctrl", &msg, "hcb");
-                                let mut sink = sink_cw.lock().await;
-                                if sink.send(Message::Text(pkt.into())).await.is_err() {
-                                    break;
+                                if let Some(pkt) = encode_ctrl_batch(vec![ControlMessage::HostClipboardChanged]) {
+                                    let mut sink = sink_cw.lock().await;
+                                    if sink.send(Message::Binary(pkt.into())).await.is_err() {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -700,14 +633,12 @@ pub async fn try_run_ws_host_session(
         let ws_item = tokio::select! {
             item = ctrl_recv.next() => item,
             _ = ctrl_stop.changed() => {
-                let disc = CtrlBatchPayload {
-                    msgs: vec![ControlMessage::Disconnect {
-                        reason: "Oturum ana bilgisayar tarafından sonlandırıldı.".into(),
-                    }],
-                };
-                let pkt = phx_broadcast_msg(&c_topic, "ctrl", &disc, "disc");
-                let mut s = ctrl_sink.lock().await;
-                let _ = s.send(Message::Text(pkt.into())).await;
+                if let Some(pkt) = encode_ctrl_batch(vec![ControlMessage::Disconnect {
+                    reason: "Oturum ana bilgisayar tarafından sonlandırıldı.".into(),
+                }]) {
+                    let mut s = ctrl_sink.lock().await;
+                    let _ = s.send(Message::Binary(pkt.into())).await;
+                }
                 break;
             }
         };
@@ -715,18 +646,12 @@ pub async fn try_run_ws_host_session(
         let Some(Ok(ws_msg)) = ws_item else {
             break;
         };
-        let txt = match ws_msg {
-            Message::Text(t) => t,
+        let bin = match ws_msg {
+            Message::Binary(b) => b,
             Message::Close(_) => break,
             _ => continue,
         };
-        let Some((ev, data)) = extract_broadcast(&txt) else {
-            continue;
-        };
-        if ev != "ctrl" {
-            continue;
-        }
-        let Ok(batch) = serde_json::from_value::<CtrlBatchPayload>(data) else {
+        let Some(batch) = decode_ctrl_batch(&bin) else {
             continue;
         };
 
@@ -757,16 +682,14 @@ pub async fn try_run_ws_host_session(
                                 Ok(()) => (true, "Ctrl + Alt + Delete uygulandı.".into()),
                                 Err(e) => (false, e.to_string()),
                             };
-                            let ack = CtrlBatchPayload {
-                                msgs: vec![ControlMessage::ActionResult {
-                                    action: "send_sas".into(),
-                                    ok,
-                                    message,
-                                }],
-                            };
-                            let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "sas");
-                            let mut s = ctrl_sink.lock().await;
-                            let _ = s.send(Message::Text(pkt.into())).await;
+                            if let Some(pkt) = encode_ctrl_batch(vec![ControlMessage::ActionResult {
+                                action: "send_sas".into(),
+                                ok,
+                                message,
+                            }]) {
+                                let mut s = ctrl_sink.lock().await;
+                                let _ = s.send(Message::Binary(pkt.into())).await;
+                            }
                         }
                         if wake {
                             input_wake.notify_one();
@@ -805,7 +728,6 @@ pub async fn try_run_ws_host_session(
                 ControlMessage::RemoteRestart => {
                     if permissions.allow_input {
                         let sink_r = Arc::clone(&ctrl_sink);
-                        let topic_r = c_topic.clone();
                         tokio::spawn(async move {
                             let res = tokio::task::spawn_blocking(
                                 crate::clipboard_files::perform_local_restart,
@@ -824,28 +746,22 @@ pub async fn try_run_ws_host_session(
                                     (false, format!("Yeniden başlatma görevi hatası: {e}"))
                                 }
                             };
-                            let ack = CtrlBatchPayload {
-                                msgs: vec![ControlMessage::ActionResult {
-                                    action: "restart".into(),
-                                    ok,
-                                    message,
-                                }],
-                            };
-                            let pkt = phx_broadcast_msg(&topic_r, "ctrl", &ack, "rst");
-                            let mut s = sink_r.lock().await;
-                            let _ = s.send(Message::Text(pkt.into())).await;
-                        });
-                    } else {
-                        let ack = CtrlBatchPayload {
-                            msgs: vec![ControlMessage::ActionResult {
+                            if let Some(pkt) = encode_ctrl_batch(vec![ControlMessage::ActionResult {
                                 action: "restart".into(),
-                                ok: false,
-                                message: "Bu oturumda yeniden başlatma izni yok.".into(),
-                            }],
-                        };
-                        let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "rst");
+                                ok,
+                                message,
+                            }]) {
+                                let mut s = sink_r.lock().await;
+                                let _ = s.send(Message::Binary(pkt.into())).await;
+                            }
+                        });
+                    } else if let Some(pkt) = encode_ctrl_batch(vec![ControlMessage::ActionResult {
+                        action: "restart".into(),
+                        ok: false,
+                        message: "Bu oturumda yeniden başlatma izni yok.".into(),
+                    }]) {
                         let mut s = ctrl_sink.lock().await;
-                        let _ = s.send(Message::Text(pkt.into())).await;
+                        let _ = s.send(Message::Binary(pkt.into())).await;
                     }
                 }
                 ControlMessage::FileClipStart {
@@ -864,17 +780,14 @@ pub async fn try_run_ws_host_session(
                             &filename,
                             total_size,
                         )
+                        && let Some(pkt) = encode_ctrl_batch(vec![ControlMessage::FileClipAck {
+                            batch_id,
+                            ok: false,
+                            message: e,
+                        }])
                     {
-                        let ack = CtrlBatchPayload {
-                            msgs: vec![ControlMessage::FileClipAck {
-                                batch_id,
-                                ok: false,
-                                message: e,
-                            }],
-                        };
-                        let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "fack");
                         let mut s = ctrl_sink.lock().await;
-                        let _ = s.send(Message::Text(pkt.into())).await;
+                        let _ = s.send(Message::Binary(pkt.into())).await;
                     }
                 }
                 ControlMessage::FileClipChunk {
@@ -894,29 +807,29 @@ pub async fn try_run_ws_host_session(
                                     || chunks_since_ack >= 2
                                 {
                                     chunks_since_ack = 0;
-                                    let ack = CtrlBatchPayload {
-                                        msgs: vec![ControlMessage::FileClipChunkAck {
+                                    if let Some(pkt) =
+                                        encode_ctrl_batch(vec![ControlMessage::FileClipChunkAck {
                                             batch_id,
                                             file_idx,
                                             next_offset: receipt.next_offset,
-                                        }],
-                                    };
-                                    let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "cack");
-                                    let mut s = ctrl_sink.lock().await;
-                                    let _ = s.send(Message::Text(pkt.into())).await;
+                                        }])
+                                    {
+                                        let mut s = ctrl_sink.lock().await;
+                                        let _ = s.send(Message::Binary(pkt.into())).await;
+                                    }
                                 }
                             }
                             Err(e) => {
-                                let ack = CtrlBatchPayload {
-                                    msgs: vec![ControlMessage::FileClipAck {
+                                if let Some(pkt) =
+                                    encode_ctrl_batch(vec![ControlMessage::FileClipAck {
                                         batch_id,
                                         ok: false,
                                         message: e,
-                                    }],
-                                };
-                                let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "fack");
-                                let mut s = ctrl_sink.lock().await;
-                                let _ = s.send(Message::Text(pkt.into())).await;
+                                    }])
+                                {
+                                    let mut s = ctrl_sink.lock().await;
+                                    let _ = s.send(Message::Binary(pkt.into())).await;
+                                }
                             }
                         }
                     }
@@ -943,17 +856,15 @@ pub async fn try_run_ws_host_session(
                                     Ordering::Relaxed,
                                 );
                                 let count = ready.paths.len();
-                                let ack = CtrlBatchPayload {
-                                    msgs: vec![ControlMessage::FileClipAck {
+                                if let Some(pkt) =
+                                    encode_ctrl_batch(vec![ControlMessage::FileClipAck {
                                         batch_id: ready.batch_id,
                                         ok: true,
                                         message: format!("{count} dosya panoya kopyalandı."),
-                                    }],
-                                };
-                                let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "fack");
+                                    }])
                                 {
                                     let mut s = ctrl_sink.lock().await;
-                                    let _ = s.send(Message::Text(pkt.into())).await;
+                                    let _ = s.send(Message::Binary(pkt.into())).await;
                                 }
                                 if ready.auto_paste && permissions.allow_input {
                                     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -999,16 +910,16 @@ pub async fn try_run_ws_host_session(
                             }
                             Ok(None) => {}
                             Err(e) => {
-                                let ack = CtrlBatchPayload {
-                                    msgs: vec![ControlMessage::FileClipAck {
+                                if let Some(pkt) =
+                                    encode_ctrl_batch(vec![ControlMessage::FileClipAck {
                                         batch_id,
                                         ok: false,
                                         message: e,
-                                    }],
-                                };
-                                let pkt = phx_broadcast_msg(&c_topic, "ctrl", &ack, "fack");
-                                let mut s = ctrl_sink.lock().await;
-                                let _ = s.send(Message::Text(pkt.into())).await;
+                                    }])
+                                {
+                                    let mut s = ctrl_sink.lock().await;
+                                    let _ = s.send(Message::Binary(pkt.into())).await;
+                                }
                             }
                         }
                     }
@@ -1040,12 +951,10 @@ pub async fn try_run_ws_host_session(
                     quality_notify.notify_one();
                 }
                 ControlMessage::Ping { ts_ms } => {
-                    let pong = CtrlBatchPayload {
-                        msgs: vec![ControlMessage::Pong { ts_ms }],
-                    };
-                    let pkt = phx_broadcast_msg(&c_topic, "ctrl", &pong, "pong");
-                    let mut s = ctrl_sink.lock().await;
-                    let _ = s.send(Message::Text(pkt.into())).await;
+                    if let Some(pkt) = encode_ctrl_batch(vec![ControlMessage::Pong { ts_ms }]) {
+                        let mut s = ctrl_sink.lock().await;
+                        let _ = s.send(Message::Binary(pkt.into())).await;
+                    }
                 }
                 ControlMessage::FrameAck { seq } => {
                     acked_seq.fetch_max(seq, Ordering::Relaxed);
@@ -1074,7 +983,7 @@ pub async fn try_run_ws_host_session(
     Ok((true, None))
 }
 
-/// Attempts to connect the client side over persistent dual Supabase Realtime WebSockets (WSS-443).
+/// Attempts to connect the client side over persistent dual Cloudflare binary WebSockets (WSS-443).
 /// Returns `Some(SessionStarted)` on success, or `None` if WSS fails or peer is older (falls back to PHP HTTPS-443).
 #[allow(clippy::too_many_arguments)]
 pub async fn try_connect_ws_client_session(
@@ -1094,16 +1003,19 @@ pub async fn try_connect_ws_client_session(
     state: Arc<AppState>,
     app: AppHandle,
 ) -> Option<SessionStarted> {
-    let c_topic = ctrl_topic(&tunnel_id);
-    let v_topic = vid_topic(&tunnel_id);
+    let c_room = ctrl_room(&tunnel_id);
+    let v_room = vid_room(&tunnel_id);
 
-    let (ctrl_res, vid_res) = tokio::join!(connect_and_join(&c_topic), connect_and_join(&v_topic));
+    let (ctrl_res, vid_res) = tokio::join!(
+        connect_room(&c_room, "client"),
+        connect_room(&v_room, "client")
+    );
     let (mut ctrl_sink, mut ctrl_recv) = ctrl_res.ok()?;
-    let (_vid_sink, mut vid_recv) = vid_res.ok()?;
+    let (mut vid_sink_keep, mut vid_recv) = vid_res.ok()?;
 
-    // Handshake: send ws_hello every 250ms up to 2.5s waiting for host's ws_ready.
-    let hello_pkt = phx_broadcast_msg(&c_topic, "ws_hello", &serde_json::json!({}), "hi0");
-    let _ = ctrl_sink.send(Message::Text(hello_pkt.clone().into())).await;
+    // Handshake: send TAG_WS_HELLO every 250ms up to 2.5s waiting for host's TAG_WS_READY.
+    let hello_pkt = Message::Binary(vec![TAG_WS_HELLO].into());
+    let _ = ctrl_sink.send(hello_pkt.clone()).await;
 
     let mut ready = false;
     let deadline = Instant::now() + Duration::from_millis(2500);
@@ -1111,18 +1023,16 @@ pub async fn try_connect_ws_client_session(
     while Instant::now() < deadline {
         let rem = next_hello.min(deadline).saturating_duration_since(Instant::now());
         match tokio::time::timeout(rem, ctrl_recv.next()).await {
-            Ok(Some(Ok(Message::Text(txt)))) => {
-                if let Some((ev, _)) = extract_broadcast(&txt)
-                    && ev == "ws_ready"
-                {
-                    let _ = ctrl_sink.send(Message::Text(hello_pkt.clone().into())).await;
+            Ok(Some(Ok(Message::Binary(bin)))) => {
+                if bin.first().copied() == Some(TAG_WS_READY) {
+                    let _ = ctrl_sink.send(hello_pkt.clone()).await;
                     ready = true;
                     break;
                 }
             }
             Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
             Err(_) => {
-                let _ = ctrl_sink.send(Message::Text(hello_pkt.clone().into())).await;
+                let _ = ctrl_sink.send(hello_pkt.clone()).await;
                 next_hello = Instant::now() + Duration::from_millis(250);
             }
             _ => {}
@@ -1132,6 +1042,7 @@ pub async fn try_connect_ws_client_session(
     if !ready {
         info!("WSS client handshake timed out (older host?); falling back to HTTPS-443");
         let _ = ctrl_sink.close().await;
+        let _ = vid_sink_keep.close().await;
         return None;
     }
 
@@ -1161,19 +1072,10 @@ pub async fn try_connect_ws_client_session(
 
     let join = tokio::spawn(async move {
         // Task 1: control writer with order-preserving MouseMove & FrameAck coalescing
-        // (keeps well below Supabase's 100 msg/s broadcast limit while keeping clicks/keys instant!)
-        let c_topic_send = c_topic.clone();
         let send_task = tokio::spawn(async move {
-            let mut seq = 0u64;
-            let mut hb_seq = 0u64;
-            let init_ping = CtrlBatchPayload {
-                msgs: vec![ControlMessage::Ping { ts_ms: now_ms() }],
-            };
-            let _ = ctrl_sink
-                .send(Message::Text(
-                    phx_broadcast_msg(&c_topic_send, "ctrl", &init_ping, "p0").into(),
-                ))
-                .await;
+            if let Some(pkt) = encode_ctrl_batch(vec![ControlMessage::Ping { ts_ms: now_ms() }]) {
+                let _ = ctrl_sink.send(Message::Binary(pkt.into())).await;
+            }
             let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
             ping_interval.tick().await;
             let mut hb_tick = tokio::time::interval(Duration::from_secs(25));
@@ -1230,8 +1132,7 @@ pub async fn try_connect_ws_client_session(
                         if compact.is_empty() {
                             continue;
                         }
-                        // Never merge FileClipStart/Chunk/Commit messages into one Broadcast frame
-                        // so every Supabase Realtime frame stays strictly under the 250 KB limit.
+                        // Send every FileClipStart/Chunk/Commit in its own WebSocket frame for prompt ACKs.
                         let is_file_clip = |m: &ControlMessage| {
                             matches!(
                                 m,
@@ -1248,29 +1149,16 @@ pub async fn try_connect_ws_client_session(
                                 is_disc = true;
                             }
                             if is_file_clip(&m) {
-                                if !normal_buf.is_empty() {
-                                    seq += 1;
-                                    let pkt = phx_broadcast_msg(
-                                        &c_topic_send,
-                                        "ctrl",
-                                        &CtrlBatchPayload {
-                                            msgs: std::mem::take(&mut normal_buf),
-                                        },
-                                        &format!("c{seq}"),
-                                    );
-                                    if ctrl_sink.send(Message::Text(pkt.into())).await.is_err() {
-                                        send_failed = true;
-                                        break;
-                                    }
+                                if !normal_buf.is_empty()
+                                    && let Some(pkt) = encode_ctrl_batch(std::mem::take(&mut normal_buf))
+                                    && ctrl_sink.send(Message::Binary(pkt.into())).await.is_err()
+                                {
+                                    send_failed = true;
+                                    break;
                                 }
-                                seq += 1;
-                                let pkt = phx_broadcast_msg(
-                                    &c_topic_send,
-                                    "ctrl",
-                                    &CtrlBatchPayload { msgs: vec![m] },
-                                    &format!("f{seq}"),
-                                );
-                                if ctrl_sink.send(Message::Text(pkt.into())).await.is_err() {
+                                if let Some(pkt) = encode_ctrl_batch(vec![m])
+                                    && ctrl_sink.send(Message::Binary(pkt.into())).await.is_err()
+                                {
                                     send_failed = true;
                                     break;
                                 }
@@ -1278,17 +1166,12 @@ pub async fn try_connect_ws_client_session(
                                 normal_buf.push(m);
                             }
                         }
-                        if !send_failed && !normal_buf.is_empty() {
-                            seq += 1;
-                            let pkt = phx_broadcast_msg(
-                                &c_topic_send,
-                                "ctrl",
-                                &CtrlBatchPayload { msgs: normal_buf },
-                                &format!("c{seq}"),
-                            );
-                            if ctrl_sink.send(Message::Text(pkt.into())).await.is_err() {
-                                send_failed = true;
-                            }
+                        if !send_failed
+                            && !normal_buf.is_empty()
+                            && let Some(pkt) = encode_ctrl_batch(normal_buf)
+                            && ctrl_sink.send(Message::Binary(pkt.into())).await.is_err()
+                        {
+                            send_failed = true;
                         }
                         if send_failed || is_disc {
                             break;
@@ -1298,14 +1181,9 @@ pub async fn try_connect_ws_client_session(
                         if let Some(aseq) = pending_ack.take() {
                             ack_count = 0;
                             ack_deadline = None;
-                            seq += 1;
-                            let pkt = phx_broadcast_msg(
-                                &c_topic_send,
-                                "ctrl",
-                                &CtrlBatchPayload { msgs: vec![ControlMessage::FrameAck { seq: aseq }] },
-                                &format!("a{seq}"),
-                            );
-                            if ctrl_sink.send(Message::Text(pkt.into())).await.is_err() {
+                            if let Some(pkt) = encode_ctrl_batch(vec![ControlMessage::FrameAck { seq: aseq }])
+                                && ctrl_sink.send(Message::Binary(pkt.into())).await.is_err()
+                            {
                                 break;
                             }
                         } else {
@@ -1319,20 +1197,14 @@ pub async fn try_connect_ws_client_session(
                             ack_deadline = None;
                             msgs.push(ControlMessage::FrameAck { seq: aseq });
                         }
-                        seq += 1;
-                        let pkt = phx_broadcast_msg(
-                            &c_topic_send,
-                            "ctrl",
-                            &CtrlBatchPayload { msgs },
-                            &format!("p{seq}"),
-                        );
-                        if ctrl_sink.send(Message::Text(pkt.into())).await.is_err() {
+                        if let Some(pkt) = encode_ctrl_batch(msgs)
+                            && ctrl_sink.send(Message::Binary(pkt.into())).await.is_err()
+                        {
                             break;
                         }
                     }
                     _ = hb_tick.tick() => {
-                        hb_seq += 1;
-                        if ctrl_sink.send(Message::Text(phx_heartbeat_msg(hb_seq).into())).await.is_err() {
+                        if ctrl_sink.send(Message::Text("ping".into())).await.is_err() {
                             break;
                         }
                     }
@@ -1348,30 +1220,22 @@ pub async fn try_connect_ws_client_session(
         let state_fb = Arc::clone(&state_task);
         let mut ctrl_read_task = tokio::spawn(async move {
             while let Some(Ok(ws_msg)) = ctrl_recv.next().await {
-                let txt = match ws_msg {
-                    Message::Text(t) => t,
+                let bin = match ws_msg {
+                    Message::Binary(b) => b,
                     Message::Close(_) => return "Bağlantı kapandı.".to_string(),
                     _ => continue,
                 };
-                let Some((ev, data)) = extract_broadcast(&txt) else {
-                    continue;
-                };
-                if ev == "cursor" {
-                    if let Some(shape) = data.get("s").and_then(|v| v.as_str()) {
-                        let _ = app_cursor.emit(
-                            "session-cursor",
-                            SessionCursorEvent {
-                                session_id: sid_cursor.clone(),
-                                cursor: shape.to_string(),
-                            },
-                        );
-                    }
+                if let Some(shape) = decode_cursor(&bin) {
+                    let _ = app_cursor.emit(
+                        "session-cursor",
+                        SessionCursorEvent {
+                            session_id: sid_cursor.clone(),
+                            cursor: shape,
+                        },
+                    );
                     continue;
                 }
-                if ev != "ctrl" {
-                    continue;
-                }
-                let Ok(batch) = serde_json::from_value::<CtrlBatchPayload>(data) else {
+                let Some(batch) = decode_ctrl_batch(&bin) else {
                     continue;
                 };
                 for m in batch.msgs {
@@ -1459,8 +1323,6 @@ pub async fn try_connect_ws_client_session(
         let mut vid_read_task = tokio::spawn(async move {
             let mut frames_in_window = 0u32;
             let mut window_start = Instant::now();
-            let mut _vid_sink_keep = _vid_sink;
-            let mut hb_seq = 0u64;
             let mut hb_tick = tokio::time::interval(Duration::from_secs(25));
             hb_tick.tick().await;
             loop {
@@ -1469,40 +1331,32 @@ pub async fn try_connect_ws_client_session(
                         let Some(Ok(ws_msg)) = item else {
                             break;
                         };
-                        let txt = match ws_msg {
-                            Message::Text(t) => t,
+                        let bin = match ws_msg {
+                            Message::Binary(b) => b,
                             Message::Close(_) => break,
                             _ => continue,
                         };
-                        let Some((ev, data)) = extract_broadcast(&txt) else {
+                        let Some((seq, raw)) = decode_video_frame(&bin) else {
                             continue;
                         };
-                        if ev != "frame" {
-                            continue;
-                        }
-                        let Ok(frame) = serde_json::from_value::<VideoFramePayload>(data) else {
-                            continue;
-                        };
-                        let _ = ctrl_tx_ack.try_send(ControlMessage::FrameAck { seq: frame.s });
-                        if let Some(raw) = frame_payload_to_raw_channel_bytes(&frame) {
-                            frame_sink.send_frame(raw);
-                            frames_in_window += 1;
-                            let elapsed = window_start.elapsed().as_secs_f32();
-                            if elapsed >= 1.0 {
-                                *fps_writer.lock().await = frames_in_window as f32 / elapsed;
-                                frames_in_window = 0;
-                                window_start = Instant::now();
-                            }
+                        let _ = ctrl_tx_ack.try_send(ControlMessage::FrameAck { seq });
+                        frame_sink.send_frame(raw);
+                        frames_in_window += 1;
+                        let elapsed = window_start.elapsed().as_secs_f32();
+                        if elapsed >= 1.0 {
+                            *fps_writer.lock().await = frames_in_window as f32 / elapsed;
+                            frames_in_window = 0;
+                            window_start = Instant::now();
                         }
                     }
                     _ = hb_tick.tick() => {
-                        hb_seq += 1;
-                        if _vid_sink_keep.send(Message::Text(phx_heartbeat_msg(hb_seq).into())).await.is_err() {
+                        if vid_sink_keep.send(Message::Text("ping".into())).await.is_err() {
                             break;
                         }
                     }
                 }
             }
+            let _ = vid_sink_keep.close().await;
         });
 
         // Task 4: 1s stats emitter
@@ -1585,7 +1439,7 @@ pub async fn try_connect_ws_client_session(
         host_id,
         host_alias,
         host_hostname,
-        fingerprint: "WSS-443 · Hızlı WebSocket".to_string(),
+        fingerprint: "WSS-443 · Cloudflare Binary".to_string(),
         monitors,
         permissions,
         transport: TransportKind::Relay,
@@ -1599,53 +1453,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn phoenix_broadcast_roundtrip_works() {
-        let batch = CtrlBatchPayload {
-            msgs: vec![ControlMessage::Ping { ts_ms: 42 }],
-        };
-        let wire = phx_broadcast_msg("realtime:myl-c-abc", "ctrl", &batch, "c1");
-        let (ev, data) = extract_broadcast(&wire).expect("extract broadcast");
-        assert_eq!(ev, "ctrl");
-        let decoded: CtrlBatchPayload = serde_json::from_value(data).expect("decode batch");
+    fn binary_ctrl_batch_roundtrip_works() {
+        let wire = encode_ctrl_batch(vec![ControlMessage::Ping { ts_ms: 42 }]).expect("encode ctrl");
+        assert_eq!(wire[0], TAG_CTRL_JSON);
+        let decoded = decode_ctrl_batch(&wire).expect("decode ctrl");
         assert!(matches!(decoded.msgs.as_slice(), [ControlMessage::Ping { ts_ms: 42 }]));
+        assert!(decode_ctrl_batch(&[TAG_CURSOR, b'a']).is_none());
     }
 
     #[test]
-    fn video_frame_payload_decodes_full_and_dirty_rect() {
-        let full = VideoFramePayload {
-            s: 7,
-            c: FRAME_CODEC_JPEG,
-            w: 1920,
-            h: 1080,
-            rx: 0,
-            ry: 0,
-            rw: 0,
-            rh: 0,
-            d: B64.encode([0xFFu8, 0xD8, 0xFF, 0xD9]),
+    fn binary_cursor_roundtrip_works() {
+        let wire = encode_cursor("pointer");
+        assert_eq!(wire[0], TAG_CURSOR);
+        assert_eq!(decode_cursor(&wire).as_deref(), Some("pointer"));
+        assert!(decode_cursor(&[TAG_CTRL_JSON, b'{', b'}']).is_none());
+    }
+
+    #[test]
+    fn binary_video_frame_roundtrips_full_and_dirty_rect() {
+        let full = desk_capture::CapturedFrame {
+            width: 1920,
+            height: 1080,
+            jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            hash: [0u8; 32],
+            dirty_rect: None,
         };
-        let raw_full = frame_payload_to_raw_channel_bytes(&full).expect("full bytes");
+        let wire_full = encode_video_frame(7, &full);
+        let (seq_full, raw_full) = decode_video_frame(&wire_full).expect("decode full");
+        assert_eq!(seq_full, 7);
         assert_eq!(raw_full[0], FRAME_CODEC_JPEG);
         assert_eq!(u16::from_le_bytes([raw_full[1], raw_full[2]]), 1920);
         assert_eq!(u16::from_le_bytes([raw_full[3], raw_full[4]]), 1080);
         assert_eq!(&raw_full[5..], &[0xFF, 0xD8, 0xFF, 0xD9]);
 
-        let rect = VideoFramePayload {
-            s: 8,
-            c: FRAME_CODEC_JPEG_RECT,
-            w: 1920,
-            h: 1080,
-            rx: 10,
-            ry: 20,
-            rw: 64,
-            rh: 32,
-            d: B64.encode([0xFFu8, 0xD8, 0xAA, 0xD9]),
+        let rect = desk_capture::CapturedFrame {
+            width: 1920,
+            height: 1080,
+            jpeg_bytes: vec![0xFF, 0xD8, 0xAA, 0xD9],
+            hash: [1u8; 32],
+            dirty_rect: Some(desk_capture::DirtyRect {
+                x: 10,
+                y: 20,
+                width: 64,
+                height: 32,
+            }),
         };
-        let raw_rect = frame_payload_to_raw_channel_bytes(&rect).expect("rect bytes");
+        let wire_rect = encode_video_frame(8, &rect);
+        let (seq_rect, raw_rect) = decode_video_frame(&wire_rect).expect("decode rect");
+        assert_eq!(seq_rect, 8);
         assert_eq!(raw_rect[0], FRAME_CODEC_JPEG_RECT);
         assert_eq!(u16::from_le_bytes([raw_rect[5], raw_rect[6]]), 10);
         assert_eq!(u16::from_le_bytes([raw_rect[7], raw_rect[8]]), 20);
         assert_eq!(u16::from_le_bytes([raw_rect[9], raw_rect[10]]), 64);
         assert_eq!(u16::from_le_bytes([raw_rect[11], raw_rect[12]]), 32);
         assert_eq!(&raw_rect[13..], &[0xFF, 0xD8, 0xAA, 0xD9]);
+
+        assert!(decode_video_frame(&[TAG_VIDEO_FRAME, 1, 2, 3]).is_none());
     }
 }

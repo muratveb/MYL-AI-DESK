@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::state::{AppState, FileClipFeedback};
 
 pub const MAX_FILES_PER_BATCH: u32 = 200;
-pub const RELAY_CHUNK_BYTES: usize = 48 * 1024; // ~64 KB base64 JSON (strictly under Supabase 250 KB broadcast cap)
+pub const RELAY_CHUNK_BYTES: usize = 192 * 1024; // Fast binary Cloudflare relay chunks (zero egress fee, 32 MiB cap)
 pub const DIRECT_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -748,7 +748,7 @@ pub async fn sync_clipboard_files_to_session(
         DIRECT_CHUNK_BYTES
     };
     let window_bytes: u64 = if is_relay {
-        (RELAY_CHUNK_BYTES * 3) as u64
+        (RELAY_CHUNK_BYTES * 6) as u64
     } else {
         (DIRECT_CHUNK_BYTES * 12) as u64
     };

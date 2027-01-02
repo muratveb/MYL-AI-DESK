@@ -315,7 +315,7 @@ async fn handle_tunnel_session(
         },
     );
 
-    // Primary fast relay: persistent dual Supabase Realtime WebSockets (20-27 FPS, ~103ms RTT).
+    // Primary fast relay: persistent dual Cloudflare Binary WebSockets (zero egress fee, raw binary).
     // Seamlessly falls back to the PHP HTTPS-443 tunnel below if WSS fails or peer is older (<= v0.2.7).
     let (ws_handled, returned_cap) = crate::ws_relay::try_run_ws_host_session(
         req.tunnel_id.clone(),
@@ -984,7 +984,7 @@ pub async fn connect_via_https_tunnel(
         });
     }
 
-    // Primary fast relay: try persistent dual Supabase Realtime WebSockets (20-27 FPS, ~103ms RTT).
+    // Primary fast relay: try persistent dual Cloudflare Binary WebSockets (zero egress fee, raw binary).
     // If host is older (<= v0.2.7) or WSS is blocked, fall through seamlessly to PHP HTTPS-443.
     if let Some(started) = crate::ws_relay::try_connect_ws_client_session(
         opened.tunnel_id.clone(),
